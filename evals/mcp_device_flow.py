@@ -120,7 +120,10 @@ def run_cli(repo, mode):
         oauth = {"flow": "device", "cimd": False, "scope": "fixture.read", "timeout": 15}
         if mode == "preregistered":
             oauth.update(client_id="fixture-client", client_secret="fixture-client-secret")
-        config = {"mcp_servers": {"fixture": {"url": base + "/mcp", "auth": "oauth", "oauth": oauth}}}
+        config = {"mcp_servers": {"fixture": {"url": base + "/mcp", "auth": "oauth", "oauth": oauth}},
+                  # A fresh home's first boot starts a detached default-plugin installer that outlives
+                  # the CLI and keeps writing under the home, racing this directory's cleanup.
+                  "security": {"allow_lazy_installs": False}}
         (home / "config.yaml").write_text(json.dumps(config))
         previous = {}
         if mode == "persistence":
