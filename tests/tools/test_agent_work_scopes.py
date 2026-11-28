@@ -23,6 +23,7 @@ def test_abort_recovery_checks_the_scope_before_starting_the_worker(monkeypatch,
     started = []
     invocation = b"\x01" * 16
     scope = work_scope.ScopeBus.__new__(work_scope.ScopeBus)
+    scope.bus_id, scope.owner = "fixture-bus", ":1.2"
     verified = []
     monkeypatch.setattr(scope, "verify_owner", lambda: verified.append("owner"))
     monkeypatch.setattr(scope, "scope_identity", lambda name, membership: ("/fixture", invocation))

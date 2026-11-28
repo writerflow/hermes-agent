@@ -2017,11 +2017,11 @@ class TestSystemdCgroupIsolation:
         # These tests replace the process itself. The real child handshake is
         # exercised separately in test_retained_work_scope.py.
         owner, launcher = MagicMock(), MagicMock()
-        owner.recv.side_effect = [b"P", b"V"]
+        owner.recv.return_value = b"P"
         launcher.fileno.return_value = 12
         monkeypatch.setattr("tools.process_registry.socket.socketpair", lambda: (owner, launcher))
         monkeypatch.setattr("tools.process_registry.record_background_intent", lambda *args: 123)
-        monkeypatch.setattr("tools.process_registry.verify_background_birth", lambda *args: None)
+        monkeypatch.setattr("tools.process_registry.verify_background_placement", lambda *args: None)
 
     @pytest.mark.platforms("linux")
     def test_wraps_in_systemd_scope_when_supervisor_and_available(

@@ -9,20 +9,23 @@ from pathlib import Path
 
 import pytest
 
-from tools import process_registry, work_scope
+from tools import process_registry, work_scope, work_scope_placement
 
 
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize("use_pty", [False, True], ids=["pipe", "pty"])
-@pytest.mark.parametrize("outcome", ["refused", "admitted", "write failed", "birth changed"])
+@pytest.mark.parametrize("outcome", [
+    "refused", "admitted", "write failed", "birth changed", "manager changed",
+    "invocation changed", "cgroup changed", "receipt write failed",
+])
 def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, use_pty, outcome):
-    launcher_admits = outcome in {"admitted", "birth changed"}
+    launcher_admits = outcome not in {"refused", "write failed"}
     verified = outcome == "admitted"
     if outcome == "birth changed":
-        read_text = Path.read_text
+        original_read_text = Path.read_text
 
         def read_stat(path, *args, **kwargs):
-            contents = read_text(path, *args, **kwargs)
+            contents = original_read_text(path, *args, **kwargs)
             if path.parent.parent == Path("/proc") and path.name == "stat" and manager_log.exists():
                 prefix, fields = contents.rsplit(")", 1)
                 values = fields.split()
@@ -37,6 +40,39 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
         placement_dir.write_text("not a directory")
     marker = tmp_path / "payload"
     manager_log = tmp_path / "manager"
+    released_record = tmp_path / "released-record"
+    cgroup_root = tmp_path / "cgroups"
+    cgroup_root.mkdir()
+    monkeypatch.setattr(work_scope, "_CGROUP_ROOT", cgroup_root)
+    unit_file = tmp_path / "unit"
+    read_text = Path.read_text
+
+    def read_membership(path, *args, **kwargs):
+        if path.parent.parent == Path("/proc") and path.name == "cgroup" and unit_file.exists():
+            return f"0::/{unit_file.read_text()}\n"
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_membership)
+
+    def bus_read(bus, signature, operation, *args):
+        assert not marker.exists()
+        if operation == "call":
+            method = args[3]
+            return [{"GetId": "bus", "GetNameOwner": ":1.9" if outcome == "manager changed" else ":1.2",
+                     "GetUnit": "/org/freedesktop/systemd1/unit/test"}[method]]
+        return {"InvocationID": [2 if outcome == "invocation changed" else 1] * 16,
+                "ControlGroup": f"/{unit_file.read_text()}", "ActiveState": "active",
+                "OOMPolicy": "continue"}[args[-1]]
+
+    monkeypatch.setattr(work_scope.ScopeBus, "_read", bus_read)
+    write_record = work_scope_placement.atomic_write_text
+
+    def write_with_fault(path, content, **kwargs):
+        if outcome == "receipt write failed" and manager_log.exists():
+            raise OSError("could not save receipt")
+        return write_record(path, content, **kwargs)
+
+    monkeypatch.setattr(work_scope_placement, "atomic_write_text", write_with_fault)
     manager = tmp_path / "systemd-run"
     manager.write_text(f"#!{sys.executable}\n" + f"""
 import os
@@ -66,6 +102,19 @@ if len(command) > 2 and command[2] == {str(Path(work_scope.__file__).resolve())!
             stream.write('checked\\n')
         if not {launcher_admits!r}:
             raise entry.__globals__['ScopeVerificationError']('scope policy refused')
+        unit = args[0]
+        directory = Path({str(cgroup_root)!r}) / unit
+        directory.mkdir()
+        (directory / 'cgroup.procs').write_text(str(os.getpid()) + '\\n')
+        st = directory.stat()
+        if {outcome == 'cgroup changed'!r}:
+            directory.rename(directory.with_suffix('.old'))
+            directory.mkdir()
+            (directory / 'cgroup.procs').write_text(str(os.getpid()) + '\\n')
+        Path({str(unit_file)!r}).write_text(unit)
+        return entry.__globals__['ScopeObservation'](
+            'bus', ':1.2', '01' * 16, '/' + unit, st.st_dev, st.st_ino,
+        )
     entry.__globals__['_verify_scope_launch'] = verify
     sys.exit(entry(command[3], command[4:]))
 os.execv(command[0], command)
@@ -81,7 +130,8 @@ os.execv(command[0], command)
     stops = []
     monkeypatch.setattr(process_registry, "_stop_systemd_unit", lambda name: stops.append(name))
     registry = process_registry.ProcessRegistry()
-    command = f"printf x >> {shlex.quote(str(marker))}; printf 'output\\n'; exit 23"
+    command = (f"cp {shlex.quote(str(placement_dir))}/*.json {shlex.quote(str(released_record))}; "
+               f"printf x >> {shlex.quote(str(marker))}; printf 'output\\n'; exit 23")
 
     if verified:
         session = registry.spawn_local(command, cwd=str(tmp_path), use_pty=use_pty)
@@ -109,6 +159,12 @@ os.execv(command[0], command)
         receipt = json.loads(record_file.read_text())
         assert receipt["attempt_id"] == record_file.stem
         assert receipt["version"] == 1
-        assert receipt["state"] == "unresolved"
+        if verified:
+            assert json.loads(released_record.read_text()) == receipt
+            assert receipt["state"] == "verified"
+            assert receipt["placement"]["invocation"] == "01" * 16
+            assert receipt["placement"]["membership"] == f"/{receipt['unit']}"
+        else:
+            assert receipt["state"] == "unresolved"
         assert record_file.stat().st_mode & 0o777 == 0o600
     assert not stops

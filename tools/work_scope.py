@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import time
+from dataclasses import asdict, dataclass
 from enum import Enum
 from pathlib import Path
 
@@ -28,12 +29,23 @@ class ScopeProbeFailure(Enum):
     UNVERIFIED_POLICY = "scope probe could not verify OOMPolicy=continue"
 
 
+@dataclass(frozen=True)
+class ScopeObservation:
+    bus_id: str
+    manager: str
+    invocation: str
+    membership: str
+    device: int
+    inode: int
+
+
 class ScopeBus:
     """Bounded reads on one selected bus, addressing the manager by its unique name."""
 
-    def __init__(self, route: str, deadline: float):
+    def __init__(self, route: str, deadline: float, *, env: dict[str, str] | None = None):
         self.route = route
         self.deadline = deadline
+        self.env = env
         self.bus_id = self._bus_call("GetId")
         self.owner = self._bus_call("GetNameOwner", "s", SYSTEMD)
         if not isinstance(self.owner, str) or not self.owner.startswith(":"):
@@ -49,7 +61,7 @@ class ScopeBus:
             result = subprocess.run(
                 ["busctl", self.route, "--json=short", *args],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=remaining,
-                check=False,
+                check=False, env=self.env,
             )
             reply = json.loads(result.stdout) if result.returncode == 0 else None
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
@@ -92,8 +104,9 @@ class ScopeBus:
             raise ScopeVerificationError("systemd scope was not active")
         return path, bytes(invocation)
 
-    def verify_scope(self, name: str, membership: str, *, expected_invocation: str | None = None) -> None:
-        """Check the current process and the manager against the same cgroup."""
+    def verify_scope(self, name: str, membership: str, *, expected_invocation: str | None = None,
+                     pid: int | None = None) -> ScopeObservation:
+        """Check a process and the manager against the same cgroup."""
         parts = membership.split("/")
         if parts[0] != "" or any(part in {"", ".", ".."} for part in parts[1:]) or parts[-1] != name:
             raise ScopeVerificationError("invalid cgroup path for scope policy readback")
@@ -111,24 +124,27 @@ class ScopeBus:
                 if self.scope_identity(name, membership) != (path, invocation):
                     raise ScopeVerificationError("systemd scope invocation changed during OOMPolicy verification")
                 self.verify_owner()
-                if not os.path.samestat(os.fstat(fd), directory.stat(follow_symlinks=False)):
+                identity = os.fstat(fd)
+                if not os.path.samestat(identity, directory.stat(follow_symlinks=False)):
                     raise ScopeVerificationError("systemd scope cgroup changed during OOMPolicy verification")
-                _verify_self_in_cgroup(fd)
+                _verify_member_in_cgroup(fd, os.getpid() if pid is None else pid)
+                return ScopeObservation(self.bus_id, self.owner, invocation.hex(), membership,
+                                        identity.st_dev, identity.st_ino)
             finally:
                 os.close(fd)
         except OSError as exc:
             raise ScopeVerificationError("systemd scope cgroup identity was unreadable") from exc
 
 
-def _verify_self_in_cgroup(directory_fd: int) -> None:
+def _verify_member_in_cgroup(directory_fd: int, pid: int) -> None:
     # A path string from /proc/self/cgroup doesn't establish which directory
     # contained us. Read membership relative to the object we verified.
     fd = os.open("cgroup.procs", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory_fd)
     try:
-        pid = f"{os.getpid()}\n".encode("ascii")
+        member = f"{pid}\n".encode("ascii")
         with open(fd, "rb", closefd=False) as members:
-            if not any(line == pid for line in members):
-                raise ScopeVerificationError("current process was not in the verified scope")
+            if not any(line == member for line in members):
+                raise ScopeVerificationError("process was not in the verified scope")
     finally:
         os.close(fd)
 
@@ -141,8 +157,9 @@ def scoped_payload(name: str, command: list[str]) -> list[str]:
     return [*probe_payload(name), *command]
 
 
-def held_scope_payload(name: str, control_fd: int, command: list[str]) -> list[str]:
-    return [*probe_payload(name), "--control-fd", str(control_fd), *command]
+def held_scope_payload(name: str, control_fd: int, command: list[str], *, report_placement: bool = False) -> list[str]:
+    option = "--report-placement-fd" if report_placement else "--control-fd"
+    return [*probe_payload(name), option, str(control_fd), *command]
 
 
 def before_scope_payload(control_fd: int, command: list[str]) -> list[str]:
@@ -164,10 +181,10 @@ def _run_before_scope(control_fd: int, command: list[str]) -> int:
     return 1
 
 
-def _verify_scope_launch(name: str, *, expected_invocation: str | None = None) -> None:
+def _verify_scope_launch(name: str, *, expected_invocation: str | None = None) -> ScopeObservation:
     lines = Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines()
     membership = next((line[3:] for line in lines if line.startswith("0::")), "")
-    ScopeBus("--user", time.monotonic() + 2).verify_scope(
+    return ScopeBus("--user", time.monotonic() + 2).verify_scope(
         name, membership, expected_invocation=expected_invocation,
     )
 
@@ -177,12 +194,15 @@ def _run_scope_launcher(name: str, command: list[str]) -> int:
     # unit. The caller clears any inherited ID before launch.
     invocation = os.environ.get("INVOCATION_ID", "") if command else None
     try:
-        if command[:1] == ["--control-fd"]:
+        if command and command[0] in {"--control-fd", "--report-placement-fd"}:
             with socket.socket(fileno=int(command[1])) as control:
                 os.set_inheritable(control.fileno(), False)
                 control.settimeout(3)
-                _verify_scope_launch(name, expected_invocation=invocation)
-                control.sendall(b"V")
+                observed = _verify_scope_launch(name, expected_invocation=invocation)
+                if command[0] == "--report-placement-fd":
+                    control.sendall(json.dumps(asdict(observed)).encode("ascii") + b"\n")
+                else:
+                    control.sendall(b"V")
                 if control.recv(1) != b"R":
                     return 1
             command = command[2:]
