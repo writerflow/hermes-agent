@@ -72,6 +72,7 @@ def reserve_child_execution(db, conn, session_id, payload, *, epoch, execution_i
 async def worker_child_request(connection, ref, params):
     """worker.persist ``child.reserve``: the parent's full claim and assignment are verified first."""
     import asyncio
+    from gateway.session_authorities import require_serving
     from gateway.session_worker import _SCOPE, _claim, _verify
     if set(params) != _SCOPE | {'epoch', 'sequence', 'operation', 'payload'}:
         raise RuntimeStoreError('invalid_params')
@@ -80,6 +81,7 @@ async def worker_child_request(connection, ref, params):
         raise RuntimeStoreError('permission_denied')
     await asyncio.to_thread(_verify, connection, ref, params, claim)
     authority = connection.authority
+    require_serving(authority)  # retirement can finish while the off-loop reads wait
 
     def reserve():
         refused, limits = None, (0, 0)

@@ -205,6 +205,7 @@ def persist_worker_delegation(db, *, epoch, execution_id, session_id, generation
 async def worker_delegation_request(connection, ref, params):
     """worker.persist delegation-family hook; all authentication stays mandatory."""
     import asyncio
+    from gateway.session_authorities import require_serving
     from gateway.session_worker import _SCOPE, _claim, _verify
     if set(params) != _SCOPE | {'epoch', 'sequence', 'operation', 'payload'}:
         raise RuntimeStoreError('invalid_params')
@@ -213,6 +214,7 @@ async def worker_delegation_request(connection, ref, params):
     if 'worker:adopt' not in connection.actor.capabilities:
         raise RuntimeStoreError('permission_denied')
     await asyncio.to_thread(_verify, connection, ref, params, claim)
+    require_serving(authority)  # retirement can finish while the off-loop reads wait
 
     def persist_and_publish():
         result = persist_worker_delegation(authority.db,
