@@ -9,12 +9,14 @@ import pytest
 
 from tools import process_registry, work_scope, work_scope_placement
 
+_REFUSED_EVENT_READS = {"receipt write failed": True, "empty after refusal": False, "unreadable after refusal": None}
+
 
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize("use_pty", [False, True], ids=["pipe", "pty"])
 @pytest.mark.parametrize("outcome", [
     "refused", "admitted", "write failed", "birth changed", "manager changed",
-    "invocation changed", "cgroup changed", "receipt write failed",
+    "invocation changed", "cgroup changed", *_REFUSED_EVENT_READS,
     "cgroup handle changed", "cgroup handle unreadable", "missing kill file",
     "lost reply", "manager unreadable", "origin changed", "attempt changed", "no pidfd",
     "launch identity changed before request", "launch identity changed before release",
@@ -110,7 +112,12 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
     write_record = work_scope_placement.atomic_write_text
 
     def write_with_fault(path, content, **kwargs):
-        if outcome == "receipt write failed" and json.loads(content)["state"] == "verified":
+        if outcome in _REFUSED_EVENT_READS and json.loads(content)["state"] == "verified":
+            events = cgroup_root / unit_file.read_text() / "cgroup.events"
+            if outcome == "empty after refusal":
+                events.write_text("populated 0\nfrozen 0\n")
+            elif outcome == "unreadable after refusal":
+                events.write_text("not a population reading\n")
             raise OSError("could not save receipt")
         return write_record(path, content, **kwargs)
 
@@ -285,7 +292,7 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
         assert receipt.get("expected_manager") == before_request["expected_manager"]
         assert receipt["attempt_id"] == record_file.stem
         assert receipt["version"] == 1
-        if outcome in {"admitted", "receipt write failed", "launch identity changed before release"}:
+        if outcome in {"admitted", "launch identity changed before release", *_REFUSED_EVENT_READS}:
             observation = receipt["original_cgroup"]
             assert observation["identity"]["membership"] == f"/{receipt['unit']}"
             assert observation["identity"]["file_handle"]["handle"] == "0100000000000000"
@@ -306,9 +313,16 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
             }
         else:
             assert receipt["state"] == "unresolved"
+            if outcome in {"launch identity changed before release", *_REFUSED_EVENT_READS}:
+                assert receipt.get("after_refusal") == {
+                    "launcher_exited": True, "populated": _REFUSED_EVENT_READS.get(outcome, True),
+                }
+                directory = cgroup_root / receipt["unit"]
+                assert (directory / "cgroup.kill").read_text() == ""
+                assert (directory / "cgroup.freeze").read_text() == "0\n"
             if outcome in {"missing job", "job manager changed", "lost reply", "attempt changed"}:
                 assert "job" not in receipt
-            if outcome in {"cgroup changed", "receipt write failed", "refused", "launcher exited after job"}:
+            if outcome in {"cgroup changed", "refused", "launcher exited after job", *_REFUSED_EVENT_READS}:
                 assert receipt["job"]["path"] == "/org/freedesktop/systemd1/job/17"
         assert record_file.stat().st_mode & 0o777 == 0o600
     assert not stops

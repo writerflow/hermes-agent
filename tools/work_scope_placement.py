@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import select
@@ -15,8 +16,11 @@ from pathlib import Path
 from typing import BinaryIO
 
 from hermes_constants import get_routing_process_hermes_home
+from tools import work_scope
 from tools.work_scope import ScopeBus, before_scope_payload, read_cgroup_member_handle
 from utils.files import atomic_write_text
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -175,7 +179,7 @@ def _record_completed_job(intent: tuple[Path, dict], stream: BinaryIO) -> tuple[
 
 def verify_background_placement(
     intent: tuple[Path, dict], control: socket.socket, bus: ScopeBus,
-    files: ExitStack,
+    files: ExitStack, poller,
 ) -> ScopeControls:
     with control.makefile("rb") as stream:
         path, data = _record_completed_job(intent, stream)
@@ -208,16 +212,44 @@ def verify_background_placement(
     # This is historical evidence, not a drain or member-ownership check.
     data = {**data, "original_cgroup": {"identity": placement, "populated": True}}
     _save_placement(path, data)
-    # This records launch-time placement, not a durable handle for cleanup.
-    _save_placement(path, {**data, "state": "verified", "placement": placement})
-    try:
-        _verify_launcher_identity(proc, data)
-        if time.monotonic() >= bus.deadline:
-            raise OSError("scope launch deadline expired")
-    except OSError:
-        _save_placement(path, data)
-        raise
+    _release_background(path, data, control, controls, bus.deadline, poller)
     return controls
+
+
+def _release_background(path, data, control, controls, deadline, poller) -> None:
+    # This records launch-time placement, not a durable handle for cleanup.
+    placement = data["original_cgroup"]["identity"]
+    try:
+        _save_placement(path, {**data, "state": "verified", "placement": placement})
+        _verify_launcher_identity(Path(f"/proc/{data['pid']}"), data)
+        if poller.poll(0) or time.monotonic() >= deadline:
+            raise OSError("held launcher did not remain live within the release deadline")
+        control.sendall(b"R")
+    except (OSError, ValueError, IndexError):
+        # Close the gate before waiting on the original launcher, not its PID.
+        control.close()
+        _record_refused_placement(path, data, controls, deadline, poller)
+        raise
+
+
+def _record_refused_placement(path, data, controls, deadline, poller) -> None:
+    observation: dict[str, bool | None] = {"launcher_exited": None, "populated": None}
+    try:
+        remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+        if any(mask & select.POLLIN for _, mask in poller.poll(remaining_ms)):
+            observation["launcher_exited"] = True
+            handle = data["original_cgroup"]["identity"]["file_handle"]
+            if handle is not None and work_scope._cgroup_file_handle(controls.directory) == handle:
+                populated = controls.populated()
+                if work_scope._cgroup_file_handle(controls.directory) == handle:
+                    observation["populated"] = populated
+    except OSError:
+        pass  # An unreadable original is unknown, never empty.
+    # Neither launcher exit nor a population snapshot proves member ownership.
+    try:
+        _save_placement(path, {**data, "after_refusal": observation})
+    except OSError:
+        logger.warning("Could not save the refused background scope observation")
 
 
 def spawn_verified_background(name, session_id, argv, memory_max, address, spawn, env, kwargs):
@@ -249,10 +281,7 @@ def spawn_verified_background(name, session_id, argv, memory_max, address, spawn
             request = {"attempt_id": attempt, "unit": name, "address": address, "deadline": deadline,
                        "bus_id": bus.bus_id, "owner": bus.owner, "memory_max": memory_max}
             owner.sendall(json.dumps(request).encode("ascii") + b"\n")
-            controls = verify_background_placement(intent, owner, bus, files)
-            if poller.poll(0):
-                raise OSError("held launcher exited before release")
-            owner.sendall(b"R")
+            controls = verify_background_placement(intent, owner, bus, files, poller)
     except BaseException:
         files.close()
         raise
