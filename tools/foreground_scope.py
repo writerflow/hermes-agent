@@ -688,7 +688,7 @@ def scope_unit_of(proc: object) -> str:
     return unit if isinstance(unit, str) else ""
 
 
-def spawn_scoped(argv: list[str], **kwargs) -> subprocess.Popen:
+def spawn_scoped(argv: list[str], *, stdin: int, **kwargs) -> subprocess.Popen:
     """Keep launcher diagnostics and the no-replay latch private from the payload."""
     split = argv.index("--") + 1
     with ExitStack() as files:
@@ -708,7 +708,7 @@ def spawn_scoped(argv: list[str], **kwargs) -> subprocess.Popen:
             # reads from the manager. Do not accept an inherited value as evidence.
             env = {key: value for key, value in kwargs.pop("env").items() if key != "INVOCATION_ID"}
             kwargs.update(stderr=diagnostics, pass_fds=(fd, gate_fd), env=env)
-            proc = subprocess.Popen(cmd, **kwargs)
+            proc = subprocess.Popen(cmd, stdin=stdin, **kwargs)
         proc._hermes_scope_launch = env, process_start_time_stdlib(proc.pid)
         proc._hermes_scope_streams = _LaunchStreams(diagnostics, entered)
         proc._hermes_scope_admission = _HeldAdmission(parent)

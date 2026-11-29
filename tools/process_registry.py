@@ -1348,7 +1348,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
     @staticmethod
     def _wait_for_local_reader(proc: subprocess.Popen) -> None:
         proc.wait()  # health: allow HX006 -- dedicated reaper; stdout EOF can precede exit indefinitely
-        if getattr(proc, "_hermes_scope_adopted", False):
+        if getattr(proc, "_hermes_scope_adopted", False) is True:
             from tools.foreground_scope import finish_adopted_scope
 
             finish_adopted_scope(proc)
@@ -2090,7 +2090,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         if session is None:
             return _not_found(session_id)
         proc = session.process
-        scoped_handoff = proc is not None and getattr(proc, "_hermes_scope_adopted", False)
+        scoped_handoff = getattr(proc, "_hermes_scope_adopted", False) is True
         if session.original_scope_required and not scoped_handoff:
             return {"status": "error", "error": "Cleanup incomplete: original scope handle unavailable",
                     "session_id": session.id}
@@ -2532,7 +2532,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             # release is idempotent, so double-closing is safe.
             session = self._finished[sid]
             self._release_finished_handles(session)
-            if getattr(session.process, "_hermes_scope_adopted", False):
+            if getattr(session.process, "_hermes_scope_adopted", False) is True:
                 from tools.foreground_scope import close_admission
 
                 close_admission(session.process)
