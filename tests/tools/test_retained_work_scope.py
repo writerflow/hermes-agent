@@ -18,7 +18,7 @@ from tools import process_registry, work_scope, work_scope_placement
     "refused", "admitted", "write failed", "birth changed", "manager changed",
     "invocation changed", "cgroup changed", "receipt write failed",
     "cgroup handle changed", "cgroup handle unreadable", "missing kill file",
-    "lost reply", "manager unreadable", "origin changed", "attempt changed",
+    "lost reply", "manager unreadable", "origin changed", "attempt changed", "no pidfd",
 ])
 def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, use_pty, outcome):
     launcher_admits = outcome not in {"refused", "write failed"}
@@ -40,6 +40,10 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     if outcome == "write failed":
         placement_dir.write_text("not a directory")
+    if outcome == "no pidfd":
+        def deny_pidfd(pid):
+            raise OSError("cannot open the held child")
+        monkeypatch.setattr(os, "pidfd_open", deny_pidfd)
     marker = tmp_path / "payload"
     manager_log = tmp_path / "manager"
     request_record = tmp_path / "request-record"
@@ -212,7 +216,7 @@ os.execv(command[0], command)
             pytest.fail("launch did not report the refusal")
         assert not marker.exists()
         assert not registry._running
-    if outcome in {"write failed", "manager unreadable", "origin changed"}:
+    if outcome in {"write failed", "manager unreadable", "origin changed", "no pidfd"}:
         assert not manager_log.exists(), "manager was called without a usable placement record"
         if outcome == "origin changed":
             record_file, = placement_dir.glob("*.json")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import socket
 import time
 import uuid
@@ -175,7 +176,7 @@ def spawn_verified_background(name, session_id, argv, build_scope_argv, spawn, e
     attempt = uuid.uuid4().hex
     try:
         owner, launcher = socket.socketpair()
-        with owner, launcher:
+        with owner, launcher, ExitStack() as child:
             scoped = build_scope_argv(
                 held_scope_payload(name, launcher.fileno(), argv, attempt=attempt), unit_suffix=session_id,
             )
@@ -187,13 +188,23 @@ def spawn_verified_background(name, session_id, argv, build_scope_argv, spawn, e
             if owner.recv(1) != b"P":
                 raise OSError("launcher did not reach the request gate")
             deadline = time.monotonic() + 3
+            # Keep a kernel reference to this child across the /proc reads and
+            # placement. A recycled numeric PID cannot clear a ready pidfd.
+            pidfd = os.pidfd_open(proc.pid)
+            child.callback(os.close, pidfd)
+            poller = select.poll()
+            poller.register(pidfd, select.POLLIN)
             bus_env = {k: env[k] for k in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR") if k in env}
             bus = ScopeBus("--user", deadline, env=bus_env)
             intent = record_background_intent(proc.pid, name, session_id, bus, attempt)
             bus.verify_owner()
             verify_background_origin(intent)
+            if poller.poll(0) or time.monotonic() >= deadline:
+                raise OSError("held launcher did not remain live within the request deadline")
             owner.sendall(b"S" + attempt.encode("ascii"))
             controls = verify_background_placement(intent, owner, bus, files)
+            if poller.poll(0):
+                raise OSError("held launcher exited before release")
             owner.sendall(b"R")
     except BaseException:
         files.close()

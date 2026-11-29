@@ -2018,6 +2018,8 @@ class TestSystemdCgroupIsolation:
         owner.recv.return_value = b"P"
         launcher.fileno.return_value = 12
         monkeypatch.setattr("tools.work_scope_placement.socket.socketpair", lambda: (owner, launcher))
+        # Use the test process for the argv stub's fictitious PID.
+        monkeypatch.setattr(os, "pidfd_open", lambda pid, open_pidfd=os.pidfd_open: open_pidfd(os.getpid()))
         monkeypatch.setattr("tools.work_scope_placement.ScopeBus", MagicMock())
         monkeypatch.setattr("tools.work_scope_placement.record_background_intent", lambda *args: None)
         monkeypatch.setattr("tools.work_scope_placement.verify_background_origin", lambda *args: None)
