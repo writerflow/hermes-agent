@@ -953,6 +953,9 @@ class TestScopeLifecycle:
                     assert session.exited and session.exit_code == 7
                     assert (original / "cgroup.kill").read_bytes() == b""
                     assert not pin_closed, "the populated scope must remain available for explicit stop"
+                    entries = json.loads(pr._checkpoint_path().read_text())
+                    assert any(e["session_id"] == session_id and e["original_scope_required"] is True
+                               for e in entries), "launcher completion must not erase the recovery hold"
                 expected = "already_exited" if route == "yield-exited" else "killed"
                 result = pr.process_registry.kill_process(session_id)
                 assert (original / "cgroup.kill").read_bytes() == (b"1" if drained else b"")
@@ -963,6 +966,8 @@ class TestScopeLifecycle:
                     if drained:
                         assert repeated["exit_code"] == 7
                         assert pin_closed == [True]
+                        assert not any(e["session_id"] == session_id for e in
+                                       json.loads(pr._checkpoint_path().read_text()))
                     else:
                         expected_reason = "original scope stop control write failed" if control_unavailable else "provenance unverified"
                         assert expected_reason in repeated["error"], repeated
@@ -971,6 +976,9 @@ class TestScopeLifecycle:
                         with pr.process_registry._lock:
                             pr.process_registry._prune_if_needed()
                         assert pin_closed == [True]
+                        pr.process_registry._write_checkpoint()
+                        assert any(e["session_id"] == session_id for e in
+                                   json.loads(pr._checkpoint_path().read_text()))
             finally:
                 proc.kill()
                 proc.wait(timeout=5)

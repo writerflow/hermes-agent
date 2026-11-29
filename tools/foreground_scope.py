@@ -750,6 +750,12 @@ def finish_adopted_scope(proc: subprocess.Popen) -> None:
     admission.release_if_empty()
 
 
+def adopted_scope_drained(proc: subprocess.Popen | None) -> bool:
+    admission = getattr(proc, "_hermes_scope_admission", None)
+    # Monotonic: checkpoint writers must not wait on the cleanup fence.
+    return admission is not None and admission._drained
+
+
 def wrapper_diagnostic(proc: subprocess.Popen, returncode: int | None) -> tuple[str, bool]:
     """Return diagnostics and whether they prove the legacy bus-open failure."""
     streams: _LaunchStreams = getattr(proc, "_hermes_scope_streams")

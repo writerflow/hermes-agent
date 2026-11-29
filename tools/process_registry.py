@@ -2162,6 +2162,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             if reason is not None:
                 return {"status": "error", "error": f"Cleanup incomplete: {reason}",
                         "session_id": session.id, "process_running": proc.poll() is None}
+            if was_exited:
+                self._write_checkpoint()
         if was_exited:
             # A double-forked descendant may still be alive in the systemd scope even
             # though the main process exited — stop the scope to reap survivors.

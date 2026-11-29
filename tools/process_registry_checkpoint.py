@@ -22,6 +22,7 @@ class ProcessCheckpointMixin:
         """Write running process metadata to the checkpoint file atomically."""
         from tools.process_registry import _checkpoint_path, _CHECKPOINT_FIELDS
         from tools.environments.sandbox_scope import hosted_scope
+        from tools.foreground_scope import adopted_scope_drained
 
         # A hosted caller only changes its own agent's records, which are never persisted here, so
         # it has no host change to write: it neither takes the lock nor rewrites this host's file.
@@ -37,7 +38,9 @@ class ProcessCheckpointMixin:
                 for s in (*self._running.values(), *self._finished.values()):
                     # A hosted agent's process is not this host's to persist: its record (command,
                     # cwd, owner) stays in memory, whoever triggers the write (scoped or not).
-                    if s.sandbox_key or (s.exited and not (s.original_scope_required and s._scope_stop_pending)):
+                    if s.sandbox_key:
+                        continue
+                    if s.exited and not (s.original_scope_required and not adopted_scope_drained(s.process)):
                         continue
                     # Backfill the start time so recovery can detect PID recycling
                     # even for sessions spawned before this field existed.
