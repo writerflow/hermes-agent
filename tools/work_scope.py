@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import runpy
 import socket
 import struct
 import subprocess
@@ -208,37 +209,58 @@ def scoped_payload(name: str, command: list[str]) -> list[str]:
     return [*probe_payload(name), *command]
 
 
-def held_scope_payload(name: str, control_fd: int, command: list[str], *, attempt: str | None = None) -> list[str]:
-    gate = ["--control-fd", str(control_fd)] if attempt is None else ["--report-placement-fd", str(control_fd), attempt]
-    return [*probe_payload(name), *gate, *command]
+def held_scope_payload(name: str, control_fd: int, command: list[str]) -> list[str]:
+    return [*probe_payload(name), "--control-fd", str(control_fd), *command]
 
 
-def before_scope_payload(control_fd: int, attempt: str, command: list[str]) -> list[str]:
-    return [*probe_payload("--before-scope"), str(control_fd), attempt, *command]
+def before_scope_payload(control_fd: int, attempt: str, unit: str, command: list[str]) -> list[str]:
+    return [*probe_payload("--before-scope"), str(control_fd), attempt, unit, *command]
 
 
-def _run_before_scope(control_fd: int, attempt: str, command: list[str]) -> int:
+def _request_background_job(address: str, bus_id: str, owner: str, name: str, memory_max: int, deadline: float) -> str:
+    # The isolated entry point must not import from the payload's cwd or PYTHONPATH.
+    request = runpy.run_path(str(Path(__file__).resolve().with_name("work_scope_bus.py")))["request_scope_job"]
+    return request(address, bus_id, owner, name, memory_max, deadline)
+
+
+def _run_before_scope(control_fd: int, attempt: str, name: str, command: list[str]) -> int:
     try:
         with socket.socket(fileno=control_fd) as control:
+            os.set_inheritable(control_fd, False)
             control.settimeout(3)
             control.sendall(b"P")
-            authorization = b"S" + attempt.encode("ascii")
             with control.makefile("rb") as stream:
-                if stream.read(len(authorization)) != authorization:
+                authorization = stream.readline(8192)
+                if not authorization.endswith(b"\n"):
                     return 1
-            # Keep the same PID and private socket through systemd-run and
-            # on to the post-placement launcher. That launcher closes it.
-            os.execvpe(command[0], command, os.environ)  # windows-footgun: ok — Linux systemd entry point
-    except OSError:
+            request = json.loads(authorization)
+            if request["attempt_id"] != attempt or request["unit"] != name:
+                return 1
+            address, deadline = request["address"], request["deadline"]
+            bus_id, owner = request["bus_id"], request["owner"]
+            path = _request_background_job(address, bus_id, owner, name, request["memory_max"], deadline)
+            bus = ScopeBus(f"--address={address}", deadline, env={})
+            if (bus.bus_id, bus.owner) != (bus_id, owner):
+                return 1
+            observed = _verify_scope_launch(name, bus=bus, require_handle=True)
+            job = {"bus_id": bus_id, "owner": owner, "unit": name, "path": path, "result": "done"}
+            report = {"attempt_id": attempt, "job": job, "placement": asdict(observed)}
+            control.settimeout(max(0, deadline - time.monotonic()))
+            control.sendall(json.dumps(report).encode("ascii") + b"\n")
+            if control.recv(1) != b"R" or time.monotonic() >= deadline:
+                return 1
+        os.environ["INVOCATION_ID"] = observed.invocation
+        os.execvpe(command[0], command, os.environ)  # windows-footgun: ok — Linux systemd entry point
+    except (OSError, ScopeVerificationError, ValueError, TypeError, KeyError):
         return 1
     return 1
 
 
 def _verify_scope_launch(name: str, *, expected_invocation: str | None = None,
-                         require_handle: bool = False) -> ScopeObservation:
+                         require_handle: bool = False, bus: ScopeBus | None = None) -> ScopeObservation:
     lines = Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines()
     membership = next((line[3:] for line in lines if line.startswith("0::")), "")
-    return ScopeBus("--user", time.monotonic() + 2).verify_scope(
+    return (bus or ScopeBus("--user", time.monotonic() + 2)).verify_scope(
         name, membership, expected_invocation=expected_invocation, require_handle=require_handle,
     )
 
@@ -248,23 +270,15 @@ def _run_scope_launcher(name: str, command: list[str]) -> int:
     # unit. The caller clears any inherited ID before launch.
     invocation = os.environ.get("INVOCATION_ID", "") if command else None
     try:
-        if command and command[0] in {"--control-fd", "--report-placement-fd"}:
+        if command and command[0] == "--control-fd":
             with socket.socket(fileno=int(command[1])) as control:
                 os.set_inheritable(control.fileno(), False)
                 control.settimeout(3)
-                observed = _verify_scope_launch(
-                    name, expected_invocation=invocation, require_handle=command[0] == "--report-placement-fd",
-                )
-                if command[0] == "--report-placement-fd":
-                    report = {"attempt_id": command[2], "placement": asdict(observed)}
-                    control.sendall(json.dumps(report).encode("ascii") + b"\n")
-                    payload = command[3:]
-                else:
-                    control.sendall(b"V")
-                    payload = command[2:]
+                _verify_scope_launch(name, expected_invocation=invocation)
+                control.sendall(b"V")
                 if control.recv(1) != b"R":
                     return 1
-            command = payload
+            command = command[2:]
         else:
             _verify_scope_launch(name, expected_invocation=invocation)
         if command:
@@ -275,6 +289,6 @@ def _run_scope_launcher(name: str, command: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 5 and sys.argv[1] == "--before-scope":
-        sys.exit(_run_before_scope(int(sys.argv[2]), sys.argv[3], sys.argv[4:]))
+    if len(sys.argv) >= 6 and sys.argv[1] == "--before-scope":
+        sys.exit(_run_before_scope(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
     sys.exit(_run_scope_launcher(sys.argv[1], sys.argv[2:]) if len(sys.argv) >= 2 else 1)

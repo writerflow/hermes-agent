@@ -3,8 +3,6 @@
 import json
 import os
 import shlex
-import shutil
-import sys
 from pathlib import Path
 
 import pytest
@@ -20,6 +18,7 @@ from tools import process_registry, work_scope, work_scope_placement
     "cgroup handle changed", "cgroup handle unreadable", "missing kill file",
     "lost reply", "manager unreadable", "origin changed", "attempt changed", "no pidfd",
     "launch identity changed before request", "launch identity changed before release",
+    "missing job", "job manager changed",
 ])
 def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, use_pty, outcome):
     launcher_admits = outcome not in {"refused", "write failed"}
@@ -111,40 +110,48 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
     write_record = work_scope_placement.atomic_write_text
 
     def write_with_fault(path, content, **kwargs):
-        if outcome == "receipt write failed" and manager_log.exists():
+        if outcome == "receipt write failed" and json.loads(content)["state"] == "verified":
             raise OSError("could not save receipt")
         return write_record(path, content, **kwargs)
 
     monkeypatch.setattr(work_scope_placement, "atomic_write_text", write_with_fault)
-    manager = tmp_path / "systemd-run"
-    manager.write_text(f"#!{sys.executable}\n" + f"""
+    launcher = tmp_path / "launcher.py"
+    launcher.write_text(f"""
+import json
 import os
-import re
 import runpy
 import sys
 from pathlib import Path
 
-options, command = sys.argv[1:sys.argv.index('--')], sys.argv[sys.argv.index('--') + 1:]
+entry = runpy.run_path({str(Path(work_scope.__file__).resolve())!r})['_run_before_scope']
 log = Path({str(manager_log)!r})
-log.write_text('requested\\n' if 'OOMPolicy=continue' in options else 'missing policy\\n')
-if {outcome != 'write failed'!r}:
-    import json
+
+def request(address, bus_id, owner, unit, memory_max, deadline):
+    assert (address, bus_id, owner) == ('unix:path=/fixture-bus', 'bus', ':1.2')
+    assert memory_max == 67108864
+    log.write_text('requested\\n')
     record_file, = Path({str(placement_dir)!r}).glob('*.json')
     receipt = json.loads(record_file.read_text())
     assert receipt['state'] == 'unresolved'
     assert receipt['pid'] == os.getpid()
     assert receipt['start_time'] == int(Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19])
-    assert receipt['unit'] == options[options.index('--unit') + 1] + '.scope'
+    assert receipt['unit'] == unit
     Path({str(request_record)!r}).write_text(record_file.read_text())
     with log.open('a') as stream:
         stream.write('intent found\\n')
-if {outcome == 'lost reply'!r}:
-    sys.exit(1)
-if len(command) > 2 and command[2] == {str(Path(work_scope.__file__).resolve())!r}:
-    entry = runpy.run_path(command[2])['_run_scope_launcher']
-    if {outcome == 'attempt changed'!r} and re.fullmatch('[0-9a-f]{{32}}', command[6]):
-        command[6] = '0' * 32
-    def verify(*args, **kwargs):
+    if {outcome == 'lost reply'!r}:
+        raise OSError('reply lost')
+    return '/org/freedesktop/systemd1/job/17'
+
+class Bus:
+    bus_id = 'bus'
+    owner = ':1.2'
+
+    def __init__(self, route, deadline, *, env):
+        assert route == '--address=unix:path=/fixture-bus'
+        assert env == {{}}
+
+def verify(*args, **kwargs):
         assert not Path({str(marker)!r}).exists()
         assert 'INVOCATION_ID' not in os.environ
         with log.open('a') as stream:
@@ -175,15 +182,34 @@ if len(command) > 2 and command[2] == {str(Path(work_scope.__file__).resolve())!
                 'mount_id': 12, 'handle_type': 254, 'handle': '0100000000000000',
             }})
         return observation
-    entry.__globals__['_verify_scope_launch'] = verify
-    sys.exit(entry(command[3], command[4:]))
-os.execv(command[0], command)
+def report_json(value):
+    if {outcome == 'attempt changed'!r}:
+        value['attempt_id'] = '0' * 32
+    if {outcome == 'missing job'!r}:
+        del value['job']
+    if {outcome == 'job manager changed'!r}:
+        value['job']['owner'] = ':1.999'
+    return json.dumps(value)
+
+from types import SimpleNamespace
+entry.__globals__.update(_request_background_job=request, ScopeBus=Bus, _verify_scope_launch=verify,
+                         json=SimpleNamespace(loads=json.loads, dumps=report_json))
+sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
 """, encoding="utf-8")
-    manager.chmod(0o700)
+    before_scope = work_scope_placement.before_scope_payload
+
+    def fixture_launcher(*args):
+        argv = before_scope(*args)
+        argv[2] = str(launcher)
+        return argv
+
+    monkeypatch.setattr(work_scope_placement, "before_scope_payload", fixture_launcher)
+    monkeypatch.setattr(process_registry, "systemd_user_bus_env", lambda env: dict(env))
+    monkeypatch.setattr(process_registry, "_worker_memory_max_bytes", lambda: 67108864)
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/fixture-bus")
     monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
     monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: True)
-    original_which = shutil.which
-    monkeypatch.setattr("shutil.which", lambda name, **kw: str(manager) if name == "systemd-run" else original_which(name, **kw))
+
     monkeypatch.setattr(process_registry, "worker_output_log", lambda _: None)
     monkeypatch.setattr(process_registry.ProcessRegistry, "_spawn_env", staticmethod(lambda _: dict(os.environ)))
     monkeypatch.setenv("INVOCATION_ID", "parent")
@@ -255,6 +281,10 @@ os.execv(command[0], command)
         if verified:
             assert json.loads(released_record.read_text()) == receipt
             assert receipt["state"] == "verified"
+            assert receipt["job"] == {
+                "bus_id": "bus", "owner": ":1.2", "unit": receipt["unit"],
+                "path": "/org/freedesktop/systemd1/job/17", "result": "done",
+            }
             assert receipt["placement"]["invocation"] == "01" * 16
             assert receipt["placement"]["membership"] == f"/{receipt['unit']}"
             assert receipt["placement"]["file_handle"] == {
@@ -262,6 +292,10 @@ os.execv(command[0], command)
             }
         else:
             assert receipt["state"] == "unresolved"
+            if outcome in {"missing job", "job manager changed", "lost reply", "attempt changed"}:
+                assert "job" not in receipt
+            if outcome in {"cgroup changed", "receipt write failed"}:
+                assert receipt["job"]["path"] == "/org/freedesktop/systemd1/job/17"
         assert record_file.stat().st_mode & 0o777 == 0o600
     assert not stops
     assert not open_scope_files()

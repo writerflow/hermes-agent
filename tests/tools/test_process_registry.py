@@ -1977,7 +1977,7 @@ class TestReaderLoopOrphanedPipe:
 # =========================================================================
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only: systemd scopes")
 class TestSystemdCgroupIsolation:
-    """Verify spawn_local wraps the worker in ``systemd-run --user --scope``
+    """Verify spawn_local starts the held scope launcher
     when running under a supervisor and systemd-run is available, and falls
     back to the legacy ``start_new_session`` path otherwise.
 
@@ -1988,8 +1988,10 @@ class TestSystemdCgroupIsolation:
 
     @pytest.fixture()
     def _gateway_identity(self, monkeypatch):
-        """Opt-in: mark this test as running AS the live gateway process."""
+        """Opt in to the gateway identity and a test bus address."""
         monkeypatch.setenv("_HERMES_GATEWAY", "1")
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/fixture-bus")
+        monkeypatch.setattr("tools.process_registry.systemd_user_bus_env", lambda env: dict(env))
         monkeypatch.setattr(
             "gateway.status.get_running_pid",
             lambda *, cleanup_stale=False: os.getpid(),
@@ -2020,7 +2022,9 @@ class TestSystemdCgroupIsolation:
         monkeypatch.setattr("tools.work_scope_placement.socket.socketpair", lambda: (owner, launcher))
         # Use the test process for the argv stub's fictitious PID.
         monkeypatch.setattr(os, "pidfd_open", lambda pid, open_pidfd=os.pidfd_open: open_pidfd(os.getpid()))
-        monkeypatch.setattr("tools.work_scope_placement.ScopeBus", MagicMock())
+        monkeypatch.setattr("tools.work_scope_placement.ScopeBus", MagicMock(
+            return_value=MagicMock(bus_id="bus", owner=":1.2"),
+        ))
         monkeypatch.setattr("tools.work_scope_placement.record_background_intent", lambda *args: None)
         monkeypatch.setattr("tools.work_scope_placement.verify_background_origin", lambda *args: None)
         monkeypatch.setattr("tools.work_scope_placement.verify_background_placement", lambda *args: None)
@@ -2029,7 +2033,7 @@ class TestSystemdCgroupIsolation:
     def test_wraps_in_systemd_scope_when_supervisor_and_available(
         self, registry, monkeypatch, _gateway_identity, verified_launcher
     ):
-        """Check the retained systemd-run scope arguments."""
+        """The scope launcher preserves the command and private pipe session."""
         fake_popen, captured = self._fake_popen_capture()
 
         monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")
@@ -2041,8 +2045,6 @@ class TestSystemdCgroupIsolation:
             "gateway.restart.is_gateway_supervisor_process",
             lambda environ=None: True,
         )
-        # _build_systemd_scope_argv calls shutil.which — point it at a stub.
-        monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
 
         with (
             patch("subprocess.Popen", side_effect=fake_popen),
@@ -2051,41 +2053,11 @@ class TestSystemdCgroupIsolation:
         ):
             session = registry.spawn_local("echo hello", cwd="/tmp")
 
-        argv = captured["argv"][6:]  # after the held starter
-        assert argv[0] == "/usr/bin/systemd-run", argv
-        assert "--user" in argv
-        assert "--scope" in argv
-        assert "--unit" in argv
-        unit_idx = argv.index("--unit")
-        assert argv[unit_idx + 1].startswith("hermes-worker-"), argv
-        assert argv[unit_idx + 1] == f"hermes-worker-{session.id}", (
-            argv
-        )  # _build_systemd_scope_argv uses bare name
-        properties = [
-            argv[index + 1]
-            for index, value in enumerate(argv[:-1])
-            if value == "--property"
-        ]
-        assert "MemoryAccounting=yes" in properties
-        assert "OOMPolicy=continue" in properties
-        memory_max = next(
-            value for value in properties if value.startswith("MemoryMax=")
-        )
-        assert int(memory_max.split("=", 1)[1]) > 0
-        # The original shell command must still be present at the tail,
-        # after the ``--`` separator that prevents systemd-run from
-        # interpreting command flags as its own.
-        assert "--" in argv, "systemd-run argv must use -- to separate command"
-        sep_idx = argv.index("--")
-        assert "/bin/bash" in argv[sep_idx:]
-        assert "set +m; echo hello" in argv[sep_idx:]
-        # systemd-run --scope gives the worker a new cgroup but NOT a new
-        # session (#70716 regression: start_new_session was False, so the
-        # worker kept the parent's session + controlling terminal → SIGTTIN/
-        # SIGTTOU stopped the TUI).  start_new_session=True gives systemd-run
-        # (and the scoped worker below it) a private session.
+        argv = captured["argv"]
+        assert argv[3] == "--before-scope"
+        assert argv[6:] == [f"hermes-worker-{session.id}.scope", "/bin/bash", "-lic", "set +m; echo hello"]
+        # A new cgroup does not provide a private POSIX session (#70716).
         assert captured["start_new_session"] is True
-        # The session must record the unit name so kill_process can stop it.
         assert session.systemd_unit == f"hermes-worker-{session.id}.scope"
 
     def test_falls_back_when_systemd_run_unavailable(self, registry, monkeypatch, _gateway_identity):
@@ -2296,12 +2268,9 @@ class TestSystemdCgroupIsolation:
             patch.object(registry, "_write_checkpoint"):
             session = registry.spawn_local("codex", cwd="/tmp", use_pty=True)
 
-        argv = pty_spawn.call_args.args[0][6:]  # after the held starter
-        assert argv[0] == "/usr/bin/systemd-run"
-        assert "--scope" in argv
-        assert "--unit" in argv
-        assert "--" in argv
-        assert argv[-3:] == ["/bin/bash", "-lic", "set +m; codex"]
+        argv = pty_spawn.call_args.args[0]
+        assert argv[3] == "--before-scope"
+        assert argv[6:] == [f"hermes-worker-{session.id}.scope", "/bin/bash", "-lic", "set +m; codex"]
         assert session.systemd_unit == f"hermes-worker-{session.id}.scope"
 
     @pytest.mark.platforms("linux")
@@ -2335,7 +2304,7 @@ class TestSystemdCgroupIsolation:
                 registry.spawn_local("codex", cwd="/tmp", use_pty=True)
             assert isinstance(exc.value.__cause__, error)
 
-        assert "--scope" in pty_spawn.call_args.args[0]
+        assert pty_spawn.call_args.args[0][3] == "--before-scope"
         stop_unit.assert_not_called()
         pipe_spawn.assert_not_called()
         assert registry.count_running() == 0

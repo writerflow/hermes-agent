@@ -1155,8 +1155,13 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         env = systemd_user_bus_env(env)
         env.pop("INVOCATION_ID", None)
         try:
-            proc, controls, attempt = spawn_verified_background(name, session.id, argv, _build_systemd_scope_argv,
-                                                                spawn, env, kwargs)
+            host = {k: os.environ[k] for k in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR") if k in os.environ}
+            address = systemd_user_bus_env(host).get("DBUS_SESSION_BUS_ADDRESS")
+            if not address:
+                raise OSError("systemd user bus address not available")
+            proc, controls, attempt = spawn_verified_background(
+                name, session.id, argv, _worker_memory_max_bytes(), address, spawn, env, kwargs,
+            )
         except Exception as exc:
             # Closing the gate cannot undo an uncertain move. Do not publish a
             # unit name to the registry or authorize a second launch.

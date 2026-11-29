@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import select
 import socket
 import time
@@ -13,7 +14,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from hermes_constants import get_routing_process_hermes_home
-from tools.work_scope import OOM_POLICY, ScopeBus, before_scope_payload, held_scope_payload, read_cgroup_member_handle
+from tools.work_scope import ScopeBus, before_scope_payload, read_cgroup_member_handle
 from utils.files import atomic_write_text
 
 
@@ -106,8 +107,6 @@ def record_background_intent(pid: int, unit: str, session_id: str, bus: ScopeBus
         "start_time": birth,
         "origin_cgroup": origin,
         "origin_handle": read_cgroup_member_handle(origin, pid),
-        # systemd-run still uses the well-known name. This identifies the
-        # expected recipient, not which manager actually received the request.
         "expected_manager": {"bus_id": bus.bus_id, "owner": bus.owner},
     }
     path = get_routing_process_hermes_home() / "work-scope-placements" / f"{attempt}.json"
@@ -155,6 +154,14 @@ def verify_background_placement(
     message = json.loads(report)
     if not isinstance(message, dict) or message.get("attempt_id") != data["attempt_id"]:
         raise OSError("launcher reported a different placement attempt")
+    job = message.get("job")
+    if (not isinstance(job, dict) or not isinstance(job.get("path"), str)
+            or not re.fullmatch(r"/org/freedesktop/systemd1/job/[0-9]+", job["path"])
+            or job != {**data["expected_manager"], "unit": data["unit"], "path": job["path"], "result": "done"}):
+        raise OSError("launcher did not report the matching completed scope job")
+    # Preserve the matched job even if independent membership verification fails.
+    data = {**data, "job": job}
+    _save_placement(path, data)
     pid, birth = data["pid"], data["start_time"]
     verify_background_birth(pid, birth)
     proc = Path(f"/proc/{pid}")
@@ -177,27 +184,23 @@ def verify_background_placement(
     _save_placement(path, {**data, "state": "verified", "placement": placement})
     try:
         _verify_launcher_identity(proc, data)
+        if time.monotonic() >= bus.deadline:
+            raise OSError("scope launch deadline expired")
     except OSError:
         _save_placement(path, data)
         raise
-    if time.monotonic() >= bus.deadline:
-        raise OSError("scope launch deadline expired")
     return controls
 
 
-def spawn_verified_background(name, session_id, argv, build_scope_argv, spawn, env, kwargs):
+def spawn_verified_background(name, session_id, argv, memory_max, address, spawn, env, kwargs):
     """Hold the child until its original scope controls and receipt are ready."""
     files = ExitStack()
     attempt = uuid.uuid4().hex
     try:
         owner, launcher = socket.socketpair()
         with owner, launcher, ExitStack() as child:
-            scoped = build_scope_argv(
-                held_scope_payload(name, launcher.fileno(), argv, attempt=attempt), unit_suffix=session_id,
-            )
-            scoped[1:1] = ["--property", f"OOMPolicy={OOM_POLICY}"]
             owner.settimeout(3)
-            pending = before_scope_payload(launcher.fileno(), attempt, scoped)
+            pending = before_scope_payload(launcher.fileno(), attempt, name, argv)
             proc = spawn(pending, env=env, pass_fds=(launcher.fileno(),), **kwargs)
             launcher.close()
             if owner.recv(1) != b"P":
@@ -209,14 +212,15 @@ def spawn_verified_background(name, session_id, argv, build_scope_argv, spawn, e
             child.callback(os.close, pidfd)
             poller = select.poll()
             poller.register(pidfd, select.POLLIN)
-            bus_env = {k: env[k] for k in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR") if k in env}
-            bus = ScopeBus("--user", deadline, env=bus_env)
+            bus = ScopeBus(f"--address={address}", deadline, env={})
             intent = record_background_intent(proc.pid, name, session_id, bus, attempt)
             bus.verify_owner()
             verify_background_origin(intent)
             if poller.poll(0) or time.monotonic() >= deadline:
                 raise OSError("held launcher did not remain live within the request deadline")
-            owner.sendall(b"S" + attempt.encode("ascii"))
+            request = {"attempt_id": attempt, "unit": name, "address": address, "deadline": deadline,
+                       "bus_id": bus.bus_id, "owner": bus.owner, "memory_max": memory_max}
+            owner.sendall(json.dumps(request).encode("ascii") + b"\n")
             controls = verify_background_placement(intent, owner, bus, files)
             if poller.poll(0):
                 raise OSError("held launcher exited before release")
