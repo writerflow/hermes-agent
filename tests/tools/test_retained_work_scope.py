@@ -18,7 +18,7 @@ from tools import process_registry, work_scope, work_scope_placement
     "cgroup handle changed", "cgroup handle unreadable", "missing kill file",
     "lost reply", "manager unreadable", "origin changed", "attempt changed", "no pidfd",
     "launch identity changed before request", "launch identity changed before release",
-    "missing job", "job manager changed",
+    "missing job", "job manager changed", "launcher exited after job",
 ])
 def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, use_pty, outcome):
     launcher_admits = outcome not in {"refused", "write failed"}
@@ -156,6 +156,8 @@ def verify(*args, **kwargs):
         assert 'INVOCATION_ID' not in os.environ
         with log.open('a') as stream:
             stream.write('checked\\n')
+        if {outcome == 'launcher exited after job'!r}:
+            os._exit(1)
         if not {launcher_admits!r}:
             raise entry.__globals__['ScopeVerificationError']('scope policy refused')
         unit = args[0]
@@ -183,12 +185,13 @@ def verify(*args, **kwargs):
             }})
         return observation
 def report_json(value):
-    if {outcome == 'attempt changed'!r}:
-        value['attempt_id'] = '0' * 32
-    if {outcome == 'missing job'!r}:
-        del value['job']
-    if {outcome == 'job manager changed'!r}:
-        value['job']['owner'] = ':1.999'
+    if 'job' in value:
+        if {outcome == 'attempt changed'!r}:
+            value['attempt_id'] = '0' * 32
+        if {outcome == 'missing job'!r}:
+            del value['job']
+        if {outcome == 'job manager changed'!r}:
+            value['job']['owner'] = ':1.999'
     return json.dumps(value)
 
 from types import SimpleNamespace
@@ -263,10 +266,13 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
             record_file, = placement_dir.glob("*.json")
             assert json.loads(record_file.read_text())["state"] == "unresolved"
     else:
-        expected_log = "requested\nintent found\n"
-        if outcome != "lost reply":
-            expected_log += "checked\n"
-        assert manager_log.read_text(encoding="utf-8") == expected_log
+        requested = "requested\nintent found\n"
+        log = manager_log.read_text(encoding="utf-8-sig")
+        if outcome in {"attempt changed", "missing job", "job manager changed"}:
+            # The owner may close the channel before the launcher reads back placement.
+            assert log in {requested, requested + "checked\n"}
+        else:
+            assert log == requested + ("" if outcome == "lost reply" else "checked\n")
         record_file, = placement_dir.glob("*.json")
         receipt = json.loads(record_file.read_text())
         before_request = json.loads(request_record.read_text(encoding="utf-8"))
@@ -294,7 +300,7 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
             assert receipt["state"] == "unresolved"
             if outcome in {"missing job", "job manager changed", "lost reply", "attempt changed"}:
                 assert "job" not in receipt
-            if outcome in {"cgroup changed", "receipt write failed"}:
+            if outcome in {"cgroup changed", "receipt write failed", "refused", "launcher exited after job"}:
                 assert receipt["job"]["path"] == "/org/freedesktop/systemd1/job/17"
         assert record_file.stat().st_mode & 0o777 == 0o600
     assert not stops

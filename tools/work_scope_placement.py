@@ -12,6 +12,7 @@ import uuid
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from hermes_constants import get_routing_process_hermes_home
 from tools.work_scope import ScopeBus, before_scope_payload, read_cgroup_member_handle
@@ -142,18 +143,19 @@ def _save_placement(path: Path, data: dict) -> None:
             os.close(fd)
 
 
-def verify_background_placement(
-    intent: tuple[Path, dict], control: socket.socket, bus: ScopeBus,
-    files: ExitStack,
-) -> ScopeControls:
-    with control.makefile("rb") as stream:
-        report = stream.readline(8192)
+def _read_attempt_report(stream: BinaryIO, attempt: str) -> dict:
+    report = stream.readline(8192)
     if not report.endswith(b"\n"):
         raise OSError("launcher did not confirm placement")
-    path, data = intent
     message = json.loads(report)
-    if not isinstance(message, dict) or message.get("attempt_id") != data["attempt_id"]:
+    if not isinstance(message, dict) or message.get("attempt_id") != attempt:
         raise OSError("launcher reported a different placement attempt")
+    return message
+
+
+def _record_completed_job(intent: tuple[Path, dict], stream: BinaryIO) -> tuple[Path, dict]:
+    path, data = intent
+    message = _read_attempt_report(stream, data["attempt_id"])
     job = message.get("job")
     if (not isinstance(job, dict) or not isinstance(job.get("path"), str)
             or not re.fullmatch(r"/org/freedesktop/systemd1/job/[0-9]+", job["path"])
@@ -162,6 +164,20 @@ def verify_background_placement(
     # Preserve the matched job even if independent membership verification fails.
     data = {**data, "job": job}
     _save_placement(path, data)
+    return path, data
+
+
+def verify_background_placement(
+    intent: tuple[Path, dict], control: socket.socket, bus: ScopeBus,
+    files: ExitStack,
+) -> ScopeControls:
+    with control.makefile("rb") as stream:
+        path, data = _record_completed_job(intent, stream)
+        remaining = bus.deadline - time.monotonic()
+        if remaining <= 0:
+            raise OSError("scope launch deadline expired")
+        control.settimeout(remaining)
+        message = _read_attempt_report(stream, data["attempt_id"])
     pid, birth = data["pid"], data["start_time"]
     verify_background_birth(pid, birth)
     proc = Path(f"/proc/{pid}")

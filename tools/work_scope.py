@@ -239,12 +239,15 @@ def _run_before_scope(control_fd: int, attempt: str, name: str, command: list[st
             address, deadline = request["address"], request["deadline"]
             bus_id, owner = request["bus_id"], request["owner"]
             path = _request_background_job(address, bus_id, owner, name, request["memory_max"], deadline)
+            job = {"bus_id": bus_id, "owner": owner, "unit": name, "path": path, "result": "done"}
+            # Report the terminal job before policy readback can fail or the launcher exits.
+            control.settimeout(max(0, deadline - time.monotonic()))
+            control.sendall(json.dumps({"attempt_id": attempt, "job": job}).encode("ascii") + b"\n")
             bus = ScopeBus(f"--address={address}", deadline, env={})
             if (bus.bus_id, bus.owner) != (bus_id, owner):
                 return 1
             observed = _verify_scope_launch(name, bus=bus, require_handle=True)
-            job = {"bus_id": bus_id, "owner": owner, "unit": name, "path": path, "result": "done"}
-            report = {"attempt_id": attempt, "job": job, "placement": asdict(observed)}
+            report = {"attempt_id": attempt, "placement": asdict(observed)}
             control.settimeout(max(0, deadline - time.monotonic()))
             control.sendall(json.dumps(report).encode("ascii") + b"\n")
             if control.recv(1) != b"R" or time.monotonic() >= deadline:
