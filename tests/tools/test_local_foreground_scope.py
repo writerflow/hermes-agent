@@ -766,7 +766,7 @@ class TestScopeLifecycle:
 
         def reply(args, **kwargs):
             nonlocal read_scope
-            destination, target, interface, member, *parameters = args[args.index("call") + 1:]
+            destination, target, _interface, member, *parameters = args[args.index("call") + 1:]
             if member == "GetId":
                 signature, value = "s", "b" * 32 if read_scope and change == "bus" else bus_id
             elif member == "GetNameOwner":
@@ -1065,8 +1065,8 @@ class TestScopeLifecycle:
                 admission._original = fs._PinnedScope(
                     "boot", (proc.pid, 10), (1, 11), ("bus", ":1.2", "/scope", "12" * 16, 1),
                     (17, 1), -1, events.fileno(), freeze.fileno(), stop.fileno(), ExitStack())
-                setattr(proc, "_hermes_scope_admission", admission)
-                setattr(proc, "_hermes_scope_unit", f"test-{i}.scope")
+                proc._hermes_scope_admission = admission
+                proc._hermes_scope_unit = f"test-{i}.scope"
 
             assert base.kill_live_foreground_processes(now=True) == len(procs)
             assert all(proc.wait(timeout=5) < 0 for proc in procs)
@@ -1089,8 +1089,8 @@ class TestScopeLifecycle:
             files.enter_context(parent)
             files.enter_context(child)
             admission = fs._HeldAdmission(parent)
-            setattr(proc, "_hermes_scope_admission", admission)
-            setattr(proc, "_hermes_scope_unit", "held.scope")
+            proc._hermes_scope_admission = admission
+            proc._hermes_scope_unit = "held.scope"
             monkeypatch.setitem(base._live_foreground, id(proc), (env, proc))
             with ThreadPoolExecutor(max_workers=1) as pool:
                 with admission._fence:
@@ -1128,8 +1128,8 @@ class TestScopeLifecycle:
             admission._original = fs._PinnedScope(
                 "boot", (proc.pid, 10), (1, 11), ("bus", ":1.2", "/scope", "12" * 16, 1),
                 (17, 1), -1, events.fileno(), freeze.fileno(), stop.fileno(), ExitStack())
-            setattr(proc, "_hermes_scope_admission", admission)
-            setattr(proc, "_hermes_scope_unit", "held.scope")
+            proc._hermes_scope_admission = admission
+            proc._hermes_scope_unit = "held.scope"
             monkeypatch.setitem(base._live_foreground, id(proc), (env, proc))
 
             def write_control(fd, value):

@@ -5,6 +5,7 @@ Each test forces one interleaving where another caller treated an earlier step a
 """
 
 import shlex
+import subprocess
 import sys
 import threading
 import time
@@ -186,6 +187,36 @@ def test_wait_returns_the_final_tail_when_the_reader_drains_slowly(tmp_path, mon
     finally:
         release.set()
         registry.kill_all(source="test")
+
+
+@pytest.mark.platforms("posix")
+def test_local_reader_keeps_the_child_tracked_after_stdout_eof(tmp_path, monkeypatch):
+    registry = ProcessRegistry()
+    waiting_for_child = threading.Event()
+    child = "import os, sys; os.close(1); sys.stdin.buffer.read(1); sys.exit(23)"
+    with subprocess.Popen(
+        [sys.executable, "-c", child], cwd=tmp_path, stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, text=True,
+    ) as proc:
+        stdin = proc.stdin
+        assert stdin is not None
+        actual_wait = proc.wait
+
+        def observe_wait(*args, **kwargs):
+            waiting_for_child.set()
+            return actual_wait(*args, **kwargs)
+
+        monkeypatch.setattr(proc, "wait", observe_wait)
+        try:
+            session = registry.adopt_local(proc, command=child, cwd=str(tmp_path))
+            assert waiting_for_child.wait(10), "reader did not reach wait after EOF"
+            assert registry.poll(session.id)["status"] == "running"
+        finally:
+            stdin.close()
+            actual_wait(timeout=10)
+        result = registry.wait(session.id, timeout=10)
+        assert result["status"] == "exited"
+        assert result["exit_code"] == 23
 
 
 def test_kill_with_a_failed_scope_stop_keeps_the_session_running(monkeypatch):

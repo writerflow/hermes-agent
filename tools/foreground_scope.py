@@ -411,7 +411,8 @@ def _verified_frozen_members(scope: _PinnedScope, remaining: Callable[[], float]
     launcher, birth = scope.launcher
     if launcher in members and members[launcher][1] == birth:
         owned.add(launcher)
-    for pid in members:
+    for member_pid in members:
+        pid = member_pid
         chain = set()
         while pid not in owned:
             if pid not in members or pid in chain or remaining() <= 0:
@@ -445,7 +446,7 @@ def _pin_original(proc: subprocess.Popen, unit: str, invocation_id: bytes,
     if not re.fullmatch(rb"[0-9a-f]{32}", invocation_id) or invocation_id == b"0" * 32:
         return None
     try:
-        env, birth = getattr(proc, "_hermes_scope_launch")
+        env, birth = proc._hermes_scope_launch
         if birth is None or process_start_time_stdlib(proc.pid) != birth:
             return None
         parent, anchor_birth = _process_parent_birth(anchor_pid)
@@ -530,7 +531,7 @@ class _HeldAdmission:
         for level, kind, credentials in ancillary:
             if (level, kind, len(credentials)) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS, _CREDENTIALS.size):
                 sender, uid, _ = _CREDENTIALS.unpack(credentials)
-                if (sender, uid) == (pid, os.geteuid()):
+                if (sender, uid) == (pid, os.geteuid()):  # windows-footgun: ok — Linux SCM_CREDENTIALS only
                     anchor_pid, = _ANCHOR_PID.unpack_from(data, 1)
                     if 0 < anchor_pid < 2**31 and anchor_pid != pid:
                         return data[header:], anchor_pid
@@ -708,15 +709,15 @@ def spawn_scoped(argv: list[str], **kwargs) -> subprocess.Popen:
             env = {key: value for key, value in kwargs.pop("env").items() if key != "INVOCATION_ID"}
             kwargs.update(stderr=diagnostics, pass_fds=(fd, gate_fd), env=env)
             proc = subprocess.Popen(cmd, **kwargs)
-        setattr(proc, "_hermes_scope_launch", (env, process_start_time_stdlib(proc.pid)))
-        setattr(proc, "_hermes_scope_streams", _LaunchStreams(diagnostics, entered))
-        setattr(proc, "_hermes_scope_admission", _HeldAdmission(parent))
+        proc._hermes_scope_launch = env, process_start_time_stdlib(proc.pid)
+        proc._hermes_scope_streams = _LaunchStreams(diagnostics, entered)
+        proc._hermes_scope_admission = _HeldAdmission(parent)
         files.pop_all()
     return proc
 
 
 def start_admission(proc: subprocess.Popen, unit: str) -> None:
-    admission: _HeldAdmission = getattr(proc, "_hermes_scope_admission")
+    admission: _HeldAdmission = proc._hermes_scope_admission
     thread = spawn_context_thread(lambda: admission.verify_and_release(proc, unit), name="foreground-scope-admission")
     thread.start()
 
@@ -738,13 +739,13 @@ def force_cleanup_original(proc: object, deadline: float | None) -> None:
 
 
 def stop_adopted_scope(proc: subprocess.Popen, prepare: Callable[[], None]) -> str | None:
-    admission: _HeldAdmission = getattr(proc, "_hermes_scope_admission")
+    admission: _HeldAdmission = proc._hermes_scope_admission
     admission.cancel()
     return admission.cleanup_original(scope_unit_of(proc), timeout=_CLEANUP_TIMEOUT, prepare=prepare)
 
 
 def finish_adopted_scope(proc: subprocess.Popen) -> None:
-    admission: _HeldAdmission = getattr(proc, "_hermes_scope_admission")
+    admission: _HeldAdmission = proc._hermes_scope_admission
     # Reading the original scope is safe here, but normal completion must not
     # stop descendants. Keep a nonempty or unreadable pin for explicit stop.
     admission.release_if_empty()
@@ -758,7 +759,7 @@ def adopted_scope_drained(proc: subprocess.Popen | None) -> bool:
 
 def wrapper_diagnostic(proc: subprocess.Popen, returncode: int | None) -> tuple[str, bool]:
     """Return diagnostics and whether they prove the legacy bus-open failure."""
-    streams: _LaunchStreams = getattr(proc, "_hermes_scope_streams")
+    streams: _LaunchStreams = proc._hermes_scope_streams
     raw = os.pread(streams.stderr.fileno(), _MAX_WRAPPER_STDERR + 1, 0)
     text = raw[:_MAX_WRAPPER_STDERR].decode("utf-8", "replace").removesuffix("\n")
     pre_start = (returncode == 1 and len(raw) <= _MAX_WRAPPER_STDERR
@@ -773,7 +774,7 @@ def close_admission(proc: object) -> None:
 
 
 def close_spawn_streams(proc: subprocess.Popen) -> None:
-    streams: _LaunchStreams = getattr(proc, "_hermes_scope_streams")
+    streams: _LaunchStreams = proc._hermes_scope_streams
     streams.stderr.close()
     streams.entered.close()
 

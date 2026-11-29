@@ -1001,64 +1001,6 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             return "running"
         return "reused"
 
-    def _refresh_detached_session(self, session: Optional[ProcessSession]) -> Optional[ProcessSession]:
-        """Re-attach, close, or prune a recovered host-PID session.
-
-        A completion is not queued here: recovery has no waitable handle, so it
-        never collected an exit status.
-        """
-        if session is None or session.exited or not session.detached or session.pid_scope != "host" or session.output_log:
-            return session  # a log-backed adoption's reader collects the recorded exit itself
-        fate = self._detached_host_fate(session.pid, session.host_start_time)
-        if fate == "running":
-            return session
-        if session.original_scope_required:
-            # Launcher exit says nothing about the descendants of the original scope.
-            self._close_uncollected_detached(session)
-            return session
-        if fate == "gone":
-            return self._prune_uncollected_detached(session)
-        self._close_uncollected_detached(session)
-        return session
-
-    def _close_uncollected_detached(self, session: ProcessSession) -> None:
-        """Close an entry whose original launcher is gone or whose PID was recycled.
-
-        The stranger is not signalled, and no completion is queued: we never
-        collected an exit status for the process we spawned.
-        """
-        with session._lock:
-            if session.exited:
-                return
-            if session.original_scope_required:
-                session._scope_stop_pending = True
-            session.exited = True
-        with self._lock:
-            if session.id in self._running:
-                session.exited_at = time.time()
-                self._running.pop(session.id, None)
-            self._finished[session.id] = session
-        self._write_checkpoint()
-        session._completion_event.set()
-
-    def _prune_uncollected_detached(self, session: ProcessSession) -> Optional[ProcessSession]:
-        """Drop a recovered entry whose PID is gone, without inventing an exit.
-
-        An owned systemd scope stays reachable so kill can still reap it. A
-        scope-less entry is removed: poll/list must not report a collected exit.
-        """
-        with session._lock:
-            session.exited = True
-        with self._lock:
-            self._running.pop(session.id, None)
-            if session.systemd_unit:
-                self._finished[session.id] = session
-            else:
-                self._finished.pop(session.id, None)
-        self._write_checkpoint()
-        session._completion_event.set()
-        return session if session.systemd_unit else None
-
     def _uncollected_gone(self, session: Optional[ProcessSession]) -> bool:
         """True when a detached entry was closed without a collected exit status
         and the PID is no longer alive. List/poll must not report that as exited."""
@@ -1271,7 +1213,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         scoped = getattr(proc, "_hermes_scope_admission", None) is not None
         session.original_scope_required = scoped
         if scoped:
-            setattr(proc, "_hermes_scope_adopted", True)
+            proc._hermes_scope_adopted = True
         try:
             self._track_started(session, self._reader_loop, f"proc-reader-{session.id}")
         except Exception:
@@ -1405,7 +1347,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
 
     @staticmethod
     def _wait_for_local_reader(proc: subprocess.Popen) -> None:
-        proc.wait()
+        proc.wait()  # health: allow HX006 -- dedicated reaper; stdout EOF can precede exit indefinitely
         if getattr(proc, "_hermes_scope_adopted", False):
             from tools.foreground_scope import finish_adopted_scope
 

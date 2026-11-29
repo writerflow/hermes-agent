@@ -1,12 +1,17 @@
 """Running-process checkpoint persistence and PID-safe recovery."""
 
+from __future__ import annotations
+
 import json
 import logging
 import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.redact import redact_sensitive_text
+
+if TYPE_CHECKING:
+    from tools.process_registry import ProcessSession
 
 logger = logging.getLogger("tools.process_registry")
 
@@ -15,6 +20,64 @@ class ProcessCheckpointMixin:
     def _detached_host_fate(self, pid: Optional[int], expected_start: Optional[int]) -> str:
         """Subclass supplies the live PID decision. See ProcessRegistry."""
         raise NotImplementedError
+
+    def _refresh_detached_session(self, session: Optional[ProcessSession]) -> Optional[ProcessSession]:
+        """Re-attach, close, or prune a recovered host-PID session.
+
+        A completion is not queued here: recovery has no waitable handle, so it
+        never collected an exit status.
+        """
+        if session is None or session.exited or not session.detached or session.pid_scope != "host" or session.output_log:
+            return session  # a log-backed adoption's reader collects the recorded exit itself
+        fate = self._detached_host_fate(session.pid, session.host_start_time)
+        if fate == "running":
+            return session
+        if session.original_scope_required:
+            # Launcher exit says nothing about the descendants of the original scope.
+            self._close_uncollected_detached(session)
+            return session
+        if fate == "gone":
+            return self._prune_uncollected_detached(session)
+        self._close_uncollected_detached(session)
+        return session
+
+    def _close_uncollected_detached(self, session: ProcessSession) -> None:
+        """Close an entry whose original launcher is gone or whose PID was recycled.
+
+        The stranger is not signalled, and no completion is queued: we never
+        collected an exit status for the process we spawned.
+        """
+        with session._lock:
+            if session.exited:
+                return
+            if session.original_scope_required:
+                session._scope_stop_pending = True
+            session.exited = True
+        with self._lock:
+            if session.id in self._running:
+                session.exited_at = time.time()
+                self._running.pop(session.id, None)
+            self._finished[session.id] = session
+        self._write_checkpoint()
+        session._completion_event.set()
+
+    def _prune_uncollected_detached(self, session: ProcessSession) -> Optional[ProcessSession]:
+        """Drop a recovered entry whose PID is gone, without inventing an exit.
+
+        An owned systemd scope stays reachable so kill can still reap it. A
+        scope-less entry is removed: poll/list must not report a collected exit.
+        """
+        with session._lock:
+            session.exited = True
+        with self._lock:
+            self._running.pop(session.id, None)
+            if session.systemd_unit:
+                self._finished[session.id] = session
+            else:
+                self._finished.pop(session.id, None)
+        self._write_checkpoint()
+        session._completion_event.set()
+        return session if session.systemd_unit else None
 
     # ----- Checkpoint (crash recovery) -----
 
