@@ -43,12 +43,18 @@ class ScopeControls:
         directory = os.dup(fd)
         files.callback(os.close, directory)
         events = open_file("cgroup.events", os.O_RDONLY)
-        state = dict(row.split() for row in os.pread(events, 4096, 0).splitlines())
-        if any(state.get(key) not in {b"0", b"1"} for key in (b"populated", b"frozen")):
-            raise OSError("scope events were unreadable")
         kill = open_file("cgroup.kill", os.O_WRONLY)
         freeze = open_file("cgroup.freeze", os.O_WRONLY)
         return cls(directory, events, kill, freeze, files)
+
+    def populated(self) -> bool:
+        """Read recursive population from the pinned object, not its path."""
+        rows = [row.split() for row in os.pread(self.events, 4096, 0).splitlines()]
+        state = {key: [row[1:] for row in rows if row and row[0] == key]
+                 for key in (b"populated", b"frozen")}
+        if any(values not in ([[b"0"]], [[b"1"]]) for values in state.values()):
+            raise OSError("scope events were unreadable")
+        return state[b"populated"] == [[b"1"]]
 
     def close(self) -> None:
         self._files.close()
@@ -196,6 +202,12 @@ def verify_background_placement(
     if message.get("placement") != placement:
         raise OSError("owner and launcher scope observations differed")
     _verify_launcher_identity(proc, data)
+    if not controls.populated():
+        raise OSError("scope events did not show the held child")
+    # Keep the identity and recursive population snapshot if the release fails.
+    # This is historical evidence, not a drain or member-ownership check.
+    data = {**data, "original_cgroup": {"identity": placement, "populated": True}}
+    _save_placement(path, data)
     # This records launch-time placement, not a durable handle for cleanup.
     _save_placement(path, {**data, "state": "verified", "placement": placement})
     try:

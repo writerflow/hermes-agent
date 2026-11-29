@@ -18,7 +18,7 @@ from tools import process_registry, work_scope, work_scope_placement
     "cgroup handle changed", "cgroup handle unreadable", "missing kill file",
     "lost reply", "manager unreadable", "origin changed", "attempt changed", "no pidfd",
     "launch identity changed before request", "launch identity changed before release",
-    "missing job", "job manager changed", "launcher exited after job",
+    "missing job", "job manager changed", "launcher exited after job", "empty scope events",
 ])
 def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, use_pty, outcome):
     launcher_admits = outcome not in {"refused", "write failed"}
@@ -170,7 +170,8 @@ def verify(*args, **kwargs):
             directory.mkdir()
             (directory / 'cgroup.procs').write_text(str(os.getpid()) + '\\n')
         (directory / 'cgroup.type').write_text('domain\\n')
-        (directory / 'cgroup.events').write_text('populated 1\\nfrozen 0\\n')
+        populated = 0 if {outcome == 'empty scope events'!r} else 1
+        (directory / 'cgroup.events').write_text(f'populated {{populated}}\\nfrozen 0\\n')
         (directory / 'cgroup.freeze').write_text('0\\n')
         if {outcome != 'missing kill file'!r}:
             (directory / 'cgroup.kill').touch()
@@ -284,6 +285,13 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
         assert receipt.get("expected_manager") == before_request["expected_manager"]
         assert receipt["attempt_id"] == record_file.stem
         assert receipt["version"] == 1
+        if outcome in {"admitted", "receipt write failed", "launch identity changed before release"}:
+            observation = receipt["original_cgroup"]
+            assert observation["identity"]["membership"] == f"/{receipt['unit']}"
+            assert observation["identity"]["file_handle"]["handle"] == "0100000000000000"
+            assert observation["populated"] is True
+        else:
+            assert "original_cgroup" not in receipt
         if verified:
             assert json.loads(released_record.read_text()) == receipt
             assert receipt["state"] == "verified"
