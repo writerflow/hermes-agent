@@ -19,6 +19,7 @@ from tools import process_registry, work_scope, work_scope_placement
     "invocation changed", "cgroup changed", "receipt write failed",
     "cgroup handle changed", "cgroup handle unreadable", "missing kill file",
     "lost reply", "manager unreadable", "origin changed", "attempt changed", "no pidfd",
+    "launch identity changed before request", "launch identity changed before release",
 ])
 def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, use_pty, outcome):
     launcher_admits = outcome not in {"refused", "write failed"}
@@ -48,6 +49,19 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
     manager_log = tmp_path / "manager"
     request_record = tmp_path / "request-record"
     released_record = tmp_path / "released-record"
+    if outcome.startswith("launch identity changed"):
+        readlink = os.readlink
+
+        def read_namespace(path, *args, **kwargs):
+            value = readlink(path, *args, **kwargs)
+            if isinstance(path, Path) and path.match("/proc/*/ns/pid"):
+                records = [json.loads(p.read_text()) for p in placement_dir.glob("*.json")]
+                state = "unresolved" if outcome.endswith("request") else "verified"
+                if any(record["state"] == state for record in records):
+                    return "pid:[123456789]"
+            return value
+
+        monkeypatch.setattr(os, "readlink", read_namespace)
     cgroup_root = tmp_path / "cgroups"
     cgroup_root.mkdir()
     origin = cgroup_root / "origin"
@@ -216,9 +230,10 @@ os.execv(command[0], command)
             pytest.fail("launch did not report the refusal")
         assert not marker.exists()
         assert not registry._running
-    if outcome in {"write failed", "manager unreadable", "origin changed", "no pidfd"}:
+    if outcome in {"write failed", "manager unreadable", "origin changed", "no pidfd",
+                   "launch identity changed before request"}:
         assert not manager_log.exists(), "manager was called without a usable placement record"
-        if outcome == "origin changed":
+        if outcome in {"origin changed", "launch identity changed before request"}:
             record_file, = placement_dir.glob("*.json")
             assert json.loads(record_file.read_text())["state"] == "unresolved"
     else:

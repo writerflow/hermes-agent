@@ -74,6 +74,20 @@ def verify_background_birth(pid: int, birth: int) -> None:
         raise OSError("scope launcher birth changed before release")
 
 
+def _launcher_identity(proc: Path) -> dict:
+    return {
+        "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip(),
+        "pid_namespace": os.readlink(proc / "ns/pid"),
+        "uid": proc.stat().st_uid,
+    }
+
+
+def _verify_launcher_identity(proc: Path, data: dict) -> None:
+    if any(data[key] != value for key, value in _launcher_identity(proc).items()):
+        raise OSError("scope launcher identity changed")
+    verify_background_birth(data["pid"], data["start_time"])
+
+
 def record_background_intent(pid: int, unit: str, session_id: str, bus: ScopeBus, attempt: str) -> tuple[Path, dict]:
     """Persist the held child's origin before it requests placement."""
     proc = Path(f"/proc/{pid}")
@@ -87,9 +101,7 @@ def record_background_intent(pid: int, unit: str, session_id: str, bus: ScopeBus
         "role": "background_tool",
         "session_id": session_id,
         "unit": unit,
-        "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip(),
-        "pid_namespace": os.readlink(proc / "ns/pid"),
-        "uid": proc.stat().st_uid,
+        **_launcher_identity(proc),
         "pid": pid,
         "start_time": birth,
         "origin_cgroup": origin,
@@ -105,11 +117,12 @@ def record_background_intent(pid: int, unit: str, session_id: str, bus: ScopeBus
 
 def verify_background_origin(intent: tuple[Path, dict]) -> None:
     _, data = intent
-    pid, birth = data["pid"], data["start_time"]
-    origin = _unified_membership(Path(f"/proc/{pid}"))
+    pid = data["pid"]
+    proc = Path(f"/proc/{pid}")
+    origin = _unified_membership(proc)
     if origin != data["origin_cgroup"] or read_cgroup_member_handle(origin, pid) != data["origin_handle"]:
         raise OSError("scope launcher source cgroup changed before placement")
-    verify_background_birth(pid, birth)
+    _verify_launcher_identity(proc, data)
 
 
 def _unified_membership(proc: Path) -> str:
@@ -159,12 +172,14 @@ def verify_background_placement(
         raise OSError("scope controls were not pinned")
     if message.get("placement") != placement:
         raise OSError("owner and launcher scope observations differed")
-    if os.readlink(proc / "ns/pid") != data["pid_namespace"] or proc.stat().st_uid != data["uid"]:
-        raise OSError("scope launcher identity changed before release")
-    verify_background_birth(pid, birth)
+    _verify_launcher_identity(proc, data)
     # This records launch-time placement, not a durable handle for cleanup.
     _save_placement(path, {**data, "state": "verified", "placement": placement})
-    verify_background_birth(pid, birth)
+    try:
+        _verify_launcher_identity(proc, data)
+    except OSError:
+        _save_placement(path, data)
+        raise
     if time.monotonic() >= bus.deadline:
         raise OSError("scope launch deadline expired")
     return controls
