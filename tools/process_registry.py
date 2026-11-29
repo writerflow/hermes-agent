@@ -47,8 +47,8 @@ from tools.process_registry_results import load_completed_results, save_complete
 from tools.process_registry_env_log import fallback_exit_code, log_delta_command, parse_log_delta_reply
 from tools.process_registry_wsl import _is_wsl_launcher_command
 from tools.process_registry_wait import max_wait_timeout, process_deadline_floor
-from tools.work_scope import OOM_POLICY, ScopeProbeFailure, before_scope_payload, held_scope_payload, probe_payload
-from tools.work_scope_placement import record_background_intent, verify_background_placement
+from tools.work_scope import OOM_POLICY, ScopeProbeFailure, held_scope_payload, probe_payload
+from tools.work_scope_placement import ScopeControls, release_scope_controls, spawn_verified_background
 
 logger = logging.getLogger(__name__)
 
@@ -588,6 +588,7 @@ class ProcessSession:
     detached: bool = False                      # Recovered from checkpoint (no pipe)
     pid_scope: str = "host"                     # "host" for local/PTY PIDs, "sandbox" for env-local PIDs
     systemd_unit: str = ""                      # transient scope unit name when spawned under systemd-run
+    _scope_controls: ScopeControls | None = None
     wsl_chain: bool = False                     # spawned via wsl[.exe]: the host PID is the short-lived
                                                 # launcher; Linux-side workers outlive it (#120546)
     handoff_note: str = ""                      # why a subagent handed this process to its parent (rides the notice)
@@ -1153,28 +1154,14 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         env = systemd_user_bus_env(env)
         env.pop("INVOCATION_ID", None)
         try:
-            owner, launcher = socket.socketpair()
-            with owner, launcher:
-                scoped = _build_systemd_scope_argv(
-                    held_scope_payload(name, launcher.fileno(), argv, report_placement=True), unit_suffix=session.id,
-                )
-                scoped[1:1] = ["--property", f"OOMPolicy={OOM_POLICY}"]
-                owner.settimeout(3)
-                pending = before_scope_payload(launcher.fileno(), scoped)
-                proc = spawn(pending, env=env, pass_fds=(launcher.fileno(),), **kwargs)
-                launcher.close()
-                if owner.recv(1) != b"P":
-                    raise OSError("launcher did not reach the request gate")
-                intent = record_background_intent(proc.pid, name, session.id)
-                deadline = time.monotonic() + 3
-                owner.sendall(b"S")
-                verify_background_placement(intent, owner, env, deadline)
-                owner.sendall(b"R")
+            proc, controls = spawn_verified_background(name, session.id, argv, _build_systemd_scope_argv,
+                                                       spawn, env, kwargs)
         except Exception as exc:
             # Closing the gate cannot undo an uncertain move. Do not publish a
             # unit name to the registry or authorize a second launch.
             raise RestartSafeScopeUnavailable("background scope placement was not verified") from exc
         session.systemd_unit = name
+        session._scope_controls = controls
         return proc
 
     @staticmethod
@@ -1228,7 +1215,11 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         session.pid = pty_proc.pid
         session.host_start_time = self._safe_host_start_time(session.pid)
         session._pty = pty_proc
-        self._track_started(session, self._pty_reader_loop, f"proc-pty-reader-{session.id}")
+        try:
+            self._track_started(session, self._pty_reader_loop, f"proc-pty-reader-{session.id}")
+        except Exception:
+            release_scope_controls(session)
+            raise
         return session
 
     def spawn_local(
@@ -1287,7 +1278,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         try:
             self._track_started(session, self._log_reader_loop if log else self._reader_loop, f"proc-reader-{session.id}")
         except Exception:
-            self._reap_untracked(session, proc)
+            try:
+                self._reap_untracked(session, proc)
+            finally:
+                release_scope_controls(session)
             raise
         return session
 
@@ -1653,6 +1647,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         kill anything — the child has already exited — it only releases the
         parent's pipe FDs, which is exactly the retained-resource leak.
         """
+        release_scope_controls(session)
         proc = session.process
         if proc is not None:
             for stream in (proc.stdout, proc.stderr, proc.stdin):

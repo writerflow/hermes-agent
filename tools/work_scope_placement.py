@@ -4,15 +4,58 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import time
 import uuid
-from dataclasses import asdict
+from contextlib import ExitStack
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from socket import socket
 
 from hermes_constants import get_routing_process_hermes_home
-from tools.work_scope import ScopeBus
+from tools.work_scope import OOM_POLICY, ScopeBus, before_scope_payload, held_scope_payload
 from utils.files import atomic_write_text
+
+
+@dataclass(frozen=True)
+class ScopeControls:
+    directory: int
+    events: int
+    kill: int
+    freeze: int
+    _files: ExitStack
+
+    @classmethod
+    def pin(cls, fd: int, files: ExitStack) -> ScopeControls:
+        def open_file(name: str, mode: int) -> int:
+            control = os.open(name, mode | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            files.callback(os.close, control)
+            return control
+
+        kind = os.open("cgroup.type", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+        try:
+            if os.read(kind, 64).strip() != b"domain":
+                raise OSError("scope is not a domain cgroup")
+        finally:
+            os.close(kind)
+        directory = os.dup(fd)
+        files.callback(os.close, directory)
+        events = open_file("cgroup.events", os.O_RDONLY)
+        state = dict(row.split() for row in os.pread(events, 4096, 0).splitlines())
+        if any(state.get(key) not in {b"0", b"1"} for key in (b"populated", b"frozen")):
+            raise OSError("scope events were unreadable")
+        kill = open_file("cgroup.kill", os.O_WRONLY)
+        freeze = open_file("cgroup.freeze", os.O_WRONLY)
+        return cls(directory, events, kill, freeze, files)
+
+    def close(self) -> None:
+        self._files.close()
+
+
+def release_scope_controls(session) -> None:
+    with session._lock:
+        controls, session._scope_controls = session._scope_controls, None
+    if controls is not None:
+        controls.close()
 
 
 def _live_child_birth(pid: int) -> int:
@@ -74,8 +117,9 @@ def _save_placement(path: Path, data: dict) -> None:
 
 
 def verify_background_placement(
-    intent: tuple[Path, dict], control: socket, env: dict[str, str], deadline: float,
-) -> None:
+    intent: tuple[Path, dict], control: socket.socket, env: dict[str, str], deadline: float,
+    files: ExitStack,
+) -> ScopeControls:
     with control.makefile("rb") as stream:
         report = stream.readline(8192)
     if not report.endswith(b"\n"):
@@ -87,7 +131,16 @@ def verify_background_placement(
     membership = _unified_membership(proc)
     bus_env = {k: env[k] for k in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR") if k in env}
     bus = ScopeBus("--user", deadline, env=bus_env)
-    placement = asdict(bus.verify_scope(data["unit"], membership, pid=pid, require_handle=True))
+    controls: ScopeControls | None = None
+
+    def pin_controls(fd: int) -> None:
+        nonlocal controls
+        controls = ScopeControls.pin(fd, files)
+
+    placement = asdict(bus.verify_scope(data["unit"], membership, pid=pid, require_handle=True,
+                                       pin_controls=pin_controls))
+    if controls is None:
+        raise OSError("scope controls were not pinned")
     if json.loads(report) != placement:
         raise OSError("owner and launcher scope observations differed")
     if os.readlink(proc / "ns/pid") != data["pid_namespace"] or proc.stat().st_uid != data["uid"]:
@@ -98,3 +151,31 @@ def verify_background_placement(
     verify_background_birth(pid, birth)
     if time.monotonic() >= deadline:
         raise OSError("scope launch deadline expired")
+    return controls
+
+
+def spawn_verified_background(name, session_id, argv, build_scope_argv, spawn, env, kwargs):
+    """Hold the child until its original scope controls and receipt are ready."""
+    files = ExitStack()
+    try:
+        owner, launcher = socket.socketpair()
+        with owner, launcher:
+            scoped = build_scope_argv(
+                held_scope_payload(name, launcher.fileno(), argv, report_placement=True), unit_suffix=session_id,
+            )
+            scoped[1:1] = ["--property", f"OOMPolicy={OOM_POLICY}"]
+            owner.settimeout(3)
+            pending = before_scope_payload(launcher.fileno(), scoped)
+            proc = spawn(pending, env=env, pass_fds=(launcher.fileno(),), **kwargs)
+            launcher.close()
+            if owner.recv(1) != b"P":
+                raise OSError("launcher did not reach the request gate")
+            intent = record_background_intent(proc.pid, name, session_id)
+            deadline = time.monotonic() + 3
+            owner.sendall(b"S")
+            controls = verify_background_placement(intent, owner, env, deadline, files)
+            owner.sendall(b"R")
+    except BaseException:
+        files.close()
+        raise
+    return proc, controls

@@ -17,7 +17,7 @@ from tools import process_registry, work_scope, work_scope_placement
 @pytest.mark.parametrize("outcome", [
     "refused", "admitted", "write failed", "birth changed", "manager changed",
     "invocation changed", "cgroup changed", "receipt write failed",
-    "cgroup handle changed", "cgroup handle unreadable",
+    "cgroup handle changed", "cgroup handle unreadable", "missing kill file",
 ])
 def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, use_pty, outcome):
     launcher_admits = outcome not in {"refused", "write failed"}
@@ -121,6 +121,11 @@ if len(command) > 2 and command[2] == {str(Path(work_scope.__file__).resolve())!
             directory.rename(directory.with_suffix('.old'))
             directory.mkdir()
             (directory / 'cgroup.procs').write_text(str(os.getpid()) + '\\n')
+        (directory / 'cgroup.type').write_text('domain\\n')
+        (directory / 'cgroup.events').write_text('populated 1\\nfrozen 0\\n')
+        (directory / 'cgroup.freeze').write_text('0\\n')
+        if {outcome != 'missing kill file'!r}:
+            (directory / 'cgroup.kill').touch()
         Path({str(unit_file)!r}).write_text(unit)
         observation = entry.__globals__['ScopeObservation'](
             'bus', ':1.2', '01' * 16, '/' + unit, st.st_dev, st.st_ino,
@@ -146,6 +151,22 @@ os.execv(command[0], command)
     stops = []
     monkeypatch.setattr(process_registry, "_stop_systemd_unit", lambda name: stops.append(name))
     registry = process_registry.ProcessRegistry()
+    def open_scope_files():
+        return {path: fd for descriptor in Path("/proc/self/fd").iterdir()
+                if (fd := int(descriptor.name)) >= 0
+                and (path := Path(os.path.realpath(descriptor))).is_relative_to(cgroup_root)}
+
+    if verified:
+        track = registry._track_started
+
+        def track_with_controls(*args, **kwargs):
+            directory = cgroup_root / unit_file.read_text()
+            files = open_scope_files()
+            assert files.keys() == {directory, *(directory / f"cgroup.{name}" for name in ("events", "kill", "freeze"))}
+            assert not any(os.get_inheritable(fd) for fd in files.values())
+            return track(*args, **kwargs)
+
+        monkeypatch.setattr(registry, "_track_started", track_with_controls)
     command = (f"cp {shlex.quote(str(placement_dir))}/*.json {shlex.quote(str(released_record))}; "
                f"printf x >> {shlex.quote(str(marker))}; printf 'output\\n'; exit 23")
 
@@ -187,3 +208,4 @@ os.execv(command[0], command)
             assert receipt["state"] == "unresolved"
         assert record_file.stat().st_mode & 0o777 == 0o600
     assert not stops
+    assert not open_scope_files()
