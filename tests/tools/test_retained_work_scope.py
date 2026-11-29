@@ -382,7 +382,8 @@ def test_checkpoint_keeps_scoped_attempt_without_signalling(monkeypatch, tmp_pat
 
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize("change", ["none", "new handle", "other boot", "symlink parent",
-                                     "no checkpoint", "bad checkpoint", "intent only"])
+                                     "no checkpoint", "bad checkpoint", "intent only",
+                                     "completed job", "unreadable subtree", "population changed"])
 def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, caplog, change):
     attempt = "a" * 32
     unit = "hermes-worker-proc_fixture.scope"
@@ -414,6 +415,14 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
         }},
     }
     receipt = records / f"{attempt}.json"
+    if change in {"completed job", "unreadable subtree", "population changed"}:
+        manager = {"bus_id": "bus-fixture", "owner": ":1.7"}
+        data["expected_manager"] = manager
+        data["job"] = {**manager, "unit": unit, "attempt_id": attempt,
+                       "path": "/org/freedesktop/systemd1/job/17", "result": "done"}
+    if change == "unreadable subtree":
+        (scope / "child").mkdir()  # A sample of the root alone is not enough.
+
     if change == "intent only":
         del data["original_cgroup"]
     receipt.write_text(json.dumps(data))
@@ -424,15 +433,28 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(process_registry, "_checkpoint_path", lambda: checkpoint)
     monkeypatch.setattr(work_scope, "_CGROUP_ROOT", root)
-    monkeypatch.setattr(work_scope, "_cgroup_file_handle", lambda fd: handle)
+    reads = 0
+
+    def read_handle(fd):
+        nonlocal reads
+        reads += 1
+        if change == "population changed" and reads == 2:
+            (scope / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+        return handle
+
+    monkeypatch.setattr(work_scope, "_cgroup_file_handle", read_handle)
     named_stops = []
     monkeypatch.setattr(process_registry, "_stop_systemd_unit", lambda name: named_stops.append(name))
 
     with caplog.at_level("INFO", logger="tools.work_scope_placement"):
         assert process_registry.ProcessRegistry().recover_from_checkpoint() == 0
 
-    expected = ("populated=False, members=0" if change in {"none", "no checkpoint", "bad checkpoint"}
-                else "original cgroup observation unknown")
+    expected = {
+        "none": "original cgroup observed empty; manager job outcome unknown; checkpoint retained",
+        "no checkpoint": "original cgroup observed empty; manager job outcome unknown; checkpoint retained",
+        "bad checkpoint": "original cgroup observed empty; manager job outcome unknown; checkpoint retained",
+        "completed job": "original cgroup observed empty; admission closure unproved; checkpoint retained",
+    }.get(change, "original cgroup observation unknown; checkpoint retained")
     assert sum(attempt in msg and expected in msg for msg in caplog.messages) == 1
     assert not named_stops
     if checkpoint_bytes is None:

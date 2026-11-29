@@ -391,7 +391,7 @@ def _verify_original_object(directory: int, saved: dict) -> None:
         raise OSError("scope is not the original cgroup object")
 
 
-def _observe_saved_object(saved: dict, unit: str, deadline: float) -> tuple[bool, list | None]:
+def _observe_saved_object(saved: dict, unit: str, deadline: float) -> list:
     membership = saved["membership"]
     parts = membership.split("/")
     if (parts[0] or parts[-1] != unit or not 2 <= len(parts) <= 33
@@ -406,7 +406,9 @@ def _observe_saved_object(saved: dict, unit: str, deadline: float) -> tuple[bool
         populated = _scope_populated(events)
         members = _observe_scope_members(directory, events, membership, populated, deadline)
         _verify_original_object(directory, saved)
-        return populated, members
+        if members is None or _scope_populated(events) != populated or time.monotonic() >= deadline:
+            raise OSError("original cgroup observation did not stabilize")
+        return members
 
 
 def _observe_scope_receipt(attempt: str, deadline: float, *, entry: dict | None = None,
@@ -423,14 +425,19 @@ def _observe_scope_receipt(attempt: str, deadline: float, *, entry: dict | None 
             raise ValueError("scope receipt does not match the checkpoint")
         # A current unit or a missing job cannot establish what happened to
         # this request. Use only the result captured on the launch connection.
-        job_status = "done" if _matches_completed_job(data.get("job"), data) else "outcome unknown"
+        job_done = _matches_completed_job(data.get("job"), data)
+        job_status = "done" if job_done else "outcome unknown"
         logger.info("Scope attempt %s: manager job %s; checkpoint retained", attempt, job_status)
-        populated, members = _observe_saved_object(data["original_cgroup"]["identity"], data["unit"], deadline)
+        members = _observe_saved_object(data["original_cgroup"]["identity"], data["unit"], deadline)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, work_scope.ScopeVerificationError):
         logger.info("Scope attempt %s: original cgroup observation unknown; checkpoint retained", attempt)
         return
-    logger.info("Scope attempt %s: original cgroup populated=%s, members=%s; checkpoint retained",
-                attempt, populated, len(members) if members is not None else "unknown")
+    if members:
+        logger.info("Scope attempt %s: original cgroup has %s members; checkpoint retained", attempt, len(members))
+    else:
+        # This read-only pass does not close admission or authorize cleanup.
+        hold = "admission closure unproved" if job_done else "manager job outcome unknown"
+        logger.info("Scope attempt %s: original cgroup observed empty; %s; checkpoint retained", attempt, hold)
 
 
 def observe_checkpoint_scope(entry: dict, deadline: float) -> None:
