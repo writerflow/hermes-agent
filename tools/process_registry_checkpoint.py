@@ -93,24 +93,35 @@ class ProcessCheckpointMixin:
             _CHECKPOINT_DEFAULTS, _WATCHER_ROUTE_KEYS, _stop_systemd_unit,
         )
         from tools.process_registry_output_log import adoptable_log
-        from tools.work_scope_placement import observe_checkpoint_scope
+        from hermes_constants import get_routing_process_hermes_home
+        from tools.work_scope_placement import observe_checkpoint_scope, observe_standalone_scopes
 
         # This host adopts what a crashed predecessor left running, so the jobs it starts must
         # survive its own crash for the next one: they stay out of the owner-death supervisor.
         self._jobs_outlive_host = True
         checkpoint_path = _checkpoint_path()
-        if not checkpoint_path.exists():
-            return 0
         try:
             entries = json.loads(checkpoint_path.read_text(encoding="utf-8-sig"))
-        except Exception:
+        except (OSError, ValueError):
+            entries = None
+        observation_deadline = time.monotonic() + 3
+        # Inventory belongs to the gateway's launch home, not the secondary
+        # profile currently being recovered by a multiplexed gateway.
+        launch_home = checkpoint_path.parent == get_routing_process_hermes_home()
+        if not isinstance(entries, list):
+            if launch_home:
+                observe_standalone_scopes(set(), observation_deadline)
             return 0
         recovered = 0
-        observation_deadline = time.monotonic() + 3
         unresolved_scope_entries: list[dict[str, Any]] = []
+        linked: set[str] = set()
         for entry in entries:
-            if entry.get("scope_placement_id"):
+            if not isinstance(entry, dict):
+                continue
+            if attempt := entry.get("scope_placement_id"):
                 # A successor must reconcile the original object, not adopt or stop it by name.
+                if isinstance(attempt, str):
+                    linked.add(attempt)
                 observe_checkpoint_scope(entry, observation_deadline)
                 continue
             pid, pid_scope = entry.get("pid"), entry.get("pid_scope", "host")
@@ -180,5 +191,7 @@ class ProcessCheckpointMixin:
                     "notify_on_complete": session.notify_on_complete,
                     "parent_session_id": session.parent_session_id,
                 })
+        if launch_home:
+            observe_standalone_scopes(linked, observation_deadline)
         self._write_checkpoint(extra_entries=unresolved_scope_entries)
         return recovered

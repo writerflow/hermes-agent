@@ -379,13 +379,17 @@ def test_checkpoint_keeps_scoped_attempt_without_signalling(monkeypatch, tmp_pat
 
 
 @pytest.mark.platforms("linux")
-@pytest.mark.parametrize("change", ["none", "new handle", "other boot", "symlink parent"])
+@pytest.mark.parametrize("change", ["none", "new handle", "other boot", "symlink parent",
+                                     "no checkpoint", "bad checkpoint", "intent only"])
 def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, caplog, change):
     attempt = "a" * 32
     unit = "hermes-worker-proc_fixture.scope"
     entry = {"session_id": "proc_fixture", "scope_placement_id": attempt, "systemd_unit": unit}
     checkpoint = tmp_path / "processes.json"
-    checkpoint.write_text(json.dumps([entry]))
+    checkpoint_bytes = None if change in {"no checkpoint", "intent only"} else (
+        "{" if change == "bad checkpoint" else json.dumps([entry]))
+    if checkpoint_bytes is not None:
+        checkpoint.write_text(checkpoint_bytes)
     records = tmp_path / "work-scope-placements"
     records.mkdir()
     root = tmp_path / "cgroups"
@@ -408,6 +412,8 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
         }},
     }
     receipt = records / f"{attempt}.json"
+    if change == "intent only":
+        del data["original_cgroup"]
     receipt.write_text(json.dumps(data))
     if change == "symlink parent":
         moved = root / "moved.slice"
@@ -423,8 +429,14 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
     with caplog.at_level("INFO", logger="tools.work_scope_placement"):
         assert process_registry.ProcessRegistry().recover_from_checkpoint() == 0
 
-    expected = "populated=False, members=0" if change == "none" else "original cgroup observation unknown"
-    assert any(attempt in msg and expected in msg for msg in caplog.messages)
+    expected = ("populated=False, members=0" if change in {"none", "no checkpoint", "bad checkpoint"}
+                else "original cgroup observation unknown")
+    assert sum(attempt in msg and expected in msg for msg in caplog.messages) == 1
     assert not named_stops
-    assert json.loads(checkpoint.read_text()) == [entry]
+    if checkpoint_bytes is None:
+        assert not checkpoint.exists()
+    elif change == "bad checkpoint":
+        assert checkpoint.read_text() == checkpoint_bytes
+    else:
+        assert json.loads(checkpoint.read_text()) == [entry]
     assert json.loads(receipt.read_text()) == data

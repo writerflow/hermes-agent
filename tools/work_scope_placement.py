@@ -347,9 +347,10 @@ def _record_refused_placement(path, data, controls, deadline, poller) -> None:
         logger.warning("Could not save the refused background scope observation")
 
 
-def _read_scope_receipt(attempt: str) -> dict:
-    path = get_routing_process_hermes_home() / "work-scope-placements" / f"{attempt}.json"
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+def _read_scope_receipt(attempt: str, directory: int | None = None) -> dict:
+    name = f"{attempt}.json"
+    path = get_routing_process_hermes_home() / "work-scope-placements" / name if directory is None else name
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=directory)
     with os.fdopen(fd, "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise OSError("scope receipt is not a regular file")
@@ -394,24 +395,49 @@ def _observe_saved_object(saved: dict, unit: str, deadline: float) -> tuple[bool
         return populated, members
 
 
-def observe_checkpoint_scope(entry: dict, deadline: float) -> None:
-    """Report a read-only observation; neither adopt nor authorize drain."""
-    attempt = entry.get("scope_placement_id")
+def _observe_scope_receipt(attempt: str, deadline: float, *, entry: dict | None = None,
+                           directory: int | None = None) -> None:
     if (sys.platform != "linux" or time.monotonic() >= deadline
             or not isinstance(attempt, str) or not re.fullmatch(r"[0-9a-f]{32}", attempt)):
         return
     try:
-        data = _read_scope_receipt(attempt)
+        data = _read_scope_receipt(attempt, directory)
         if (data["version"] != 1 or data["role"] != "background_tool" or data["attempt_id"] != attempt
-                or data["session_id"] != entry["session_id"] or data["unit"] != entry["systemd_unit"]
                 or data["boot_id"] != _boot_id()):
-            raise ValueError("scope receipt does not match the checkpoint and boot")
+            raise ValueError("scope receipt does not match the attempt and boot")
+        if entry is not None and (data["session_id"] != entry["session_id"] or data["unit"] != entry["systemd_unit"]):
+            raise ValueError("scope receipt does not match the checkpoint")
         populated, members = _observe_saved_object(data["original_cgroup"]["identity"], data["unit"], deadline)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, work_scope.ScopeVerificationError):
         logger.info("Scope attempt %s: original cgroup observation unknown; checkpoint retained", attempt)
         return
     logger.info("Scope attempt %s: original cgroup populated=%s, members=%s; checkpoint retained",
                 attempt, populated, len(members) if members is not None else "unknown")
+
+
+def observe_checkpoint_scope(entry: dict, deadline: float) -> None:
+    """Report a read-only observation; neither adopt nor authorize drain."""
+    _observe_scope_receipt(entry["scope_placement_id"], deadline, entry=entry)
+
+
+def observe_standalone_scopes(linked: set[str], deadline: float) -> None:
+    """Inspect the launch home's receipts even if registry publication never happened."""
+    if sys.platform != "linux":
+        return
+    path = get_routing_process_hermes_home() / "work-scope-placements"
+    try:
+        with ExitStack() as files:
+            directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            files.callback(os.close, directory)
+            for item in files.enter_context(os.scandir(directory)):
+                if time.monotonic() >= deadline:
+                    logger.info("Standalone scope inventory not fully observed; holds unchanged")
+                    return
+                attempt, suffix = os.path.splitext(item.name)
+                if suffix == ".json" and attempt not in linked:
+                    _observe_scope_receipt(attempt, deadline, directory=directory)
+    except OSError:
+        logger.debug("Standalone scope inventory unavailable; holds unchanged")
 
 
 def spawn_verified_background(name, session_id, argv, memory_max, address, spawn, env, kwargs):
