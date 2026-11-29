@@ -9,7 +9,10 @@ import pytest
 
 from tools import process_registry, work_scope, work_scope_placement
 
-_REFUSED_EVENT_READS = {"receipt write failed": True, "empty after refusal": False, "unreadable after refusal": None}
+_REFUSED_EVENT_READS = {
+    "receipt write failed": True, "empty after refusal": False, "unreadable after refusal": None,
+    "member in a child group": True, "member moved out": True,
+}
 
 
 @pytest.mark.platforms("linux")
@@ -84,8 +87,13 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
     monkeypatch.setattr(work_scope, "_cgroup_file_handle", read_handle, raising=False)
     unit_file = tmp_path / "unit"
     read_text = Path.read_text
+    member_birth = int(Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19])
 
     def read_membership(path, *args, **kwargs):
+        if path.name == "cgroup" and path.parent.parent == Path("/proc/self/fd"):
+            if path.parent.resolve() == Path(f"/proc/{os.getpid()}"):
+                group = f"/{unit_file.read_text()}/child" if outcome == "member in a child group" else "/origin"
+                return f"0::{group}\n"
         if path.parent.parent == Path("/proc") and path.name == "cgroup":
             if unit_file.exists():
                 return f"0::/{unit_file.read_text()}\n"
@@ -116,8 +124,14 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
             events = cgroup_root / unit_file.read_text() / "cgroup.events"
             if outcome == "empty after refusal":
                 events.write_text("populated 0\nfrozen 0\n")
+                (events.parent / "cgroup.procs").write_text("")
             elif outcome == "unreadable after refusal":
                 events.write_text("not a population reading\n")
+            elif outcome in {"member in a child group", "member moved out"}:
+                (events.parent / "cgroup.procs").write_text("")
+                child = events.parent / "child"
+                child.mkdir()
+                (child / "cgroup.procs").write_text(f"{os.getpid()}\n")
             raise OSError("could not save receipt")
         return write_record(path, content, **kwargs)
 
@@ -259,8 +273,9 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
     else:
         try:
             session = registry.spawn_local(command, cwd=str(tmp_path), use_pty=use_pty)
-        except process_registry.RestartSafeScopeUnavailable:
-            pass
+        except process_registry.RestartSafeScopeUnavailable as exc:
+            if outcome in _REFUSED_EVENT_READS:
+                assert isinstance(exc.__cause__, OSError), repr(exc.__cause__)
         else:
             session._reader_thread.join(timeout=5)
             assert not marker.exists(), "payload ran without verified placement"
@@ -314,9 +329,19 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
         else:
             assert receipt["state"] == "unresolved"
             if outcome in {"launch identity changed before release", *_REFUSED_EVENT_READS}:
-                assert receipt.get("after_refusal") == {
-                    "launcher_exited": True, "populated": _REFUSED_EVENT_READS.get(outcome, True),
-                }
+                observation = receipt["after_refusal"]
+                assert observation["launcher_exited"] is True
+                assert observation["populated"] == _REFUSED_EVENT_READS.get(outcome, True)
+                expected_members = None
+                if outcome == "empty after refusal":
+                    expected_members = []
+                elif outcome == "member in a child group":
+                    expected_members = [{
+                        "pid": os.getpid(), "start_time": member_birth,
+                        "pid_namespace": os.readlink("/proc/self/ns/pid"), "uid": os.getuid(),
+                        "membership": f"/{receipt['unit']}/child",
+                    }]
+                assert observation["members"] == expected_members
                 directory = cgroup_root / receipt["unit"]
                 assert (directory / "cgroup.kill").read_text() == ""
                 assert (directory / "cgroup.freeze").read_text() == "0\n"

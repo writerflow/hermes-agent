@@ -10,10 +10,10 @@ import select
 import socket
 import time
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Generator
 
 from hermes_constants import get_routing_process_hermes_home
 from tools import work_scope
@@ -44,7 +44,7 @@ class ScopeControls:
                 raise OSError("scope is not a domain cgroup")
         finally:
             os.close(kind)
-        directory = os.dup(fd)
+        directory = os.open(".", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=fd)
         files.callback(os.close, directory)
         events = open_file("cgroup.events", os.O_RDONLY)
         kill = open_file("cgroup.kill", os.O_WRONLY)
@@ -232,20 +232,98 @@ def _release_background(path, data, control, controls, deadline, poller) -> None
         raise
 
 
+def _scope_tree(fd: int, membership: str, deadline: float, depth: int = 0) -> Generator[tuple[int, str], None, None]:
+    if depth >= 32 or time.monotonic() >= deadline:
+        raise OSError("scope member scan exceeded its bounds")
+    yield fd, membership
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            if time.monotonic() >= deadline:
+                raise OSError("scope member scan timed out")
+            if entry.is_dir(follow_symlinks=False):
+                child = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                try:
+                    yield from _scope_tree(child, f"{membership}/{entry.name}", deadline, depth + 1)
+                finally:
+                    os.close(child)
+
+
+def _scope_member(pid: int, membership: str) -> dict:
+    fd = os.open(f"/proc/{pid}", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        # A pinned proc directory cannot silently follow a recycled numeric PID.
+        proc = Path(f"/proc/self/fd/{fd}")
+        stat = proc / "stat"
+        birth = int(stat.read_text(encoding="utf-8-sig", errors="replace").rsplit(")", 1)[1].split()[19])
+        if _unified_membership(proc) != membership:
+            raise OSError("scope member moved during observation")
+        namespace = os.readlink(proc / "ns/pid")
+        uid = os.fstat(fd).st_uid
+        fields = stat.read_text(encoding="utf-8-sig", errors="replace").rsplit(")", 1)[1].split()
+        if fields[0] in {"Z", "X"} or int(fields[19]) != birth:
+            raise OSError("scope member identity changed during observation")
+        return {"pid": pid, "start_time": birth, "pid_namespace": namespace,
+                "uid": uid, "membership": membership}
+    finally:
+        os.close(fd)
+
+
+def _scan_scope_members(directory: int, membership: str, deadline: float) -> tuple[dict, dict]:
+    groups, members = {}, {}
+    with ExitStack() as files:
+        root = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=directory)
+        files.callback(os.close, root)
+        device = os.fstat(root).st_dev
+        tree = files.enter_context(closing(_scope_tree(root, membership, deadline)))
+        for fd, group in tree:
+            st = os.fstat(fd)
+            if st.st_dev != device or len(groups) >= 1024:
+                raise OSError("scope member scan left its bounds")
+            groups[group] = st.st_ino
+            for pid in _scope_pids(fd):
+                if pid <= 0 or pid in members or len(members) >= 1024 or time.monotonic() >= deadline:
+                    raise OSError("scope process list changed or exceeded its bounds")
+                members[pid] = _scope_member(pid, group)
+    return groups, members
+
+
+def _scope_pids(fd: int) -> list[int]:
+    procs = os.open("cgroup.procs", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+    with os.fdopen(procs, "rb") as stream:
+        rows = stream.read(32768)
+    if len(rows) == 32768 or (rows and not rows.endswith(b"\n")):
+        raise OSError("scope process list was incomplete")
+    return [int(row) for row in rows.splitlines()]
+
+
+def _observe_refused_members(controls: ScopeControls, membership: str, populated: bool, deadline: float) -> list | None:
+    try:
+        snapshot = _scan_scope_members(controls.directory, membership, deadline)
+        _, members = snapshot
+        if (bool(members) == populated and snapshot == _scan_scope_members(controls.directory, membership, deadline)
+                and controls.populated() == populated and time.monotonic() < deadline):
+            return [members[pid] for pid in sorted(members)]
+    except (OSError, ValueError, IndexError):
+        pass  # A vanished or inconsistent member must not be treated as absence.
+    return None
+
+
 def _record_refused_placement(path, data, controls, deadline, poller) -> None:
-    observation: dict[str, bool | None] = {"launcher_exited": None, "populated": None}
+    observation: dict[str, bool | list | None] = {"launcher_exited": None, "populated": None, "members": None}
     try:
         remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
         if any(mask & select.POLLIN for _, mask in poller.poll(remaining_ms)):
             observation["launcher_exited"] = True
-            handle = data["original_cgroup"]["identity"]["file_handle"]
+            original = data["original_cgroup"]["identity"]
+            handle = original["file_handle"]
             if handle is not None and work_scope._cgroup_file_handle(controls.directory) == handle:
                 populated = controls.populated()
+                members = _observe_refused_members(controls, original["membership"], populated, deadline)
                 if work_scope._cgroup_file_handle(controls.directory) == handle:
-                    observation["populated"] = populated
+                    observation.update(populated=populated, members=members)
     except OSError:
         pass  # An unreadable original is unknown, never empty.
-    # Neither launcher exit nor a population snapshot proves member ownership.
+    # An unfrozen observation, even if empty, is not permission to clean up.
     try:
         _save_placement(path, {**data, "after_refusal": observation})
     except OSError:
