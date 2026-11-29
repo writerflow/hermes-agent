@@ -1,0 +1,65 @@
+{
+ "description": "a link to a parent row that does not exist stays in links but not in ancestors",
+ "expected": {
+  "ancestors": [
+   {
+    "body": null,
+    "id": "t_p",
+    "priority": 0,
+    "status": "ready",
+    "title": "Parent"
+   }
+  ],
+  "card": {
+   "assignee": null,
+   "body": null,
+   "id": "t_c",
+   "priority": 0,
+   "status": "ready",
+   "title": "Card"
+  },
+  "children": [],
+  "links": [
+   [
+    "t_ghost",
+    "t_c"
+   ],
+   [
+    "t_p",
+    "t_c"
+   ]
+  ],
+  "schema": "hermes.kanban.priority_authority/1"
+ },
+ "rows": {
+  "task_links": [
+   [
+    "t_p",
+    "t_c"
+   ],
+   [
+    "t_ghost",
+    "t_c"
+   ]
+  ],
+  "tasks": [
+   {
+    "assignee": null,
+    "body": null,
+    "id": "t_c",
+    "priority": 0,
+    "status": "ready",
+    "title": "Card"
+   },
+   {
+    "assignee": null,
+    "body": null,
+    "id": "t_p",
+    "priority": 0,
+    "status": "ready",
+    "title": "Parent"
+   }
+  ]
+ },
+ "task_id": "t_c"
+}

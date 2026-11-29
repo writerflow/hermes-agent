@@ -1,0 +1,65 @@
+{
+ "description": "NULL body and assignee on card and ancestor",
+ "expected": {
+  "ancestors": [
+   {
+    "body": null,
+    "id": "t_p",
+    "priority": 0,
+    "status": "ready",
+    "title": "Parent"
+   }
+  ],
+  "card": {
+   "assignee": null,
+   "body": null,
+   "id": "t_c",
+   "priority": 0,
+   "status": "ready",
+   "title": "Card"
+  },
+  "children": [],
+  "links": [
+   [
+    "t_p",
+    "t_c"
+   ]
+  ],
+  "schema": "hermes.kanban.priority_authority/1"
+ },
+ "rows": {
+  "task_links": [
+   [
+    "t_p",
+    "t_c"
+   ]
+  ],
+  "tasks": [
+   {
+    "assignee": null,
+    "body": null,
+    "id": "t_p",
+    "priority": 0,
+    "status": "ready",
+    "title": "Parent"
+   },
+   {
+    "assignee": null,
+    "body": null,
+    "id": "t_c",
+    "priority": 0,
+    "status": "ready",
+    "title": "Card"
+   },
+   {
+    "assignee": "owen",
+    "body": "has body",
+    "id": "t_a",
+    "priority": 0,
+    "status": "ready",
+    "title": "Assigned"
+   }
+  ]
+ },
+ "task_id": "t_c"
+}

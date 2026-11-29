@@ -1,0 +1,74 @@
+{
+ "description": "one parent, one child",
+ "expected": {
+  "ancestors": [
+   {
+    "body": null,
+    "id": "t_p",
+    "priority": 0,
+    "status": "done",
+    "title": "Parent"
+   }
+  ],
+  "card": {
+   "assignee": null,
+   "body": null,
+   "id": "t_c",
+   "priority": 300,
+   "status": "ready",
+   "title": "Card"
+  },
+  "children": [
+   {
+    "id": "t_k",
+    "status": "todo"
+   }
+  ],
+  "links": [
+   [
+    "t_p",
+    "t_c"
+   ]
+  ],
+  "schema": "hermes.kanban.priority_authority/1"
+ },
+ "rows": {
+  "task_links": [
+   [
+    "t_p",
+    "t_c"
+   ],
+   [
+    "t_c",
+    "t_k"
+   ]
+  ],
+  "tasks": [
+   {
+    "assignee": null,
+    "body": null,
+    "id": "t_p",
+    "priority": 0,
+    "status": "done",
+    "title": "Parent"
+   },
+   {
+    "assignee": null,
+    "body": null,
+    "id": "t_c",
+    "priority": 300,
+    "status": "ready",
+    "title": "Card"
+   },
+   {
+    "assignee": null,
+    "body": null,
+    "id": "t_k",
+    "priority": 0,
+    "status": "todo",
+    "title": "Child"
+   }
+  ]
+ },
+ "task_id": "t_c"
+}

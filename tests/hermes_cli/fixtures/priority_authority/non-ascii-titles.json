@@ -1,0 +1,57 @@
+{
+ "description": "non-ASCII titles and bodies",
+ "expected": {
+  "ancestors": [
+   {
+    "body": "café\nline2\t\"quoted\" \\ back",
+    "id": "t_p",
+    "priority": 0,
+    "status": "ready",
+    "title": "Père — 日本語 🚀"
+   }
+  ],
+  "card": {
+   "assignee": null,
+   "body": "‮RTL‬",
+   "id": "t_c",
+   "priority": 0,
+   "status": "ready",
+   "title": "Zażółć gęślą jaźń"
+  },
+  "children": [],
+  "links": [
+   [
+    "t_p",
+    "t_c"
+   ]
+  ],
+  "schema": "hermes.kanban.priority_authority/1"
+ },
+ "rows": {
+  "task_links": [
+   [
+    "t_p",
+    "t_c"
+   ]
+  ],
+  "tasks": [
+   {
+    "assignee": null,
+    "body": "café\nline2\t\"quoted\" \\ back",
+    "id": "t_p",
+    "priority": 0,
+    "status": "ready",
+    "title": "Père — 日本語 🚀"
+   },
+   {
+    "assignee": null,
+    "body": "‮RTL‬",
+    "id": "t_c",
+    "priority": 0,
+    "status": "ready",
+    "title": "Zażółć gęślą jaźń"
+   }
+  ]
+ },
+ "task_id": "t_c"
+}

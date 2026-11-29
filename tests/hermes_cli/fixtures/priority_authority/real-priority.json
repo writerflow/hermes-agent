@@ -1,0 +1,57 @@
+{
+ "description": "REAL priorities",
+ "expected": {
+  "ancestors": [
+   {
+    "body": null,
+    "id": "t_p",
+    "priority": 2.5,
+    "status": "ready",
+    "title": "Parent"
+   }
+  ],
+  "card": {
+   "assignee": null,
+   "body": null,
+   "id": "t_c",
+   "priority": 1.5,
+   "status": "ready",
+   "title": "Card"
+  },
+  "children": [],
+  "links": [
+   [
+    "t_p",
+    "t_c"
+   ]
+  ],
+  "schema": "hermes.kanban.priority_authority/1"
+ },
+ "rows": {
+  "task_links": [
+   [
+    "t_p",
+    "t_c"
+   ]
+  ],
+  "tasks": [
+   {
+    "assignee": null,
+    "body": null,
+    "id": "t_p",
+    "priority": 2.5,
+    "status": "ready",
+    "title": "Parent"
+   },
+   {
+    "assignee": null,
+    "body": null,
+    "id": "t_c",
+    "priority": 1.5,
+    "status": "ready",
+    "title": "Card"
+   }
+  ]
+ },
+ "task_id": "t_c"
+}

@@ -1,0 +1,31 @@
+{
+ "description": "card with no parents or children",
+ "expected": {
+  "ancestors": [],
+  "card": {
+   "assignee": null,
+   "body": "body",
+   "id": "t_a",
+   "priority": 0,
+   "status": "ready",
+   "title": "Alone"
+  },
+  "children": [],
+  "links": [],
+  "schema": "hermes.kanban.priority_authority/1"
+ },
+ "rows": {
+  "task_links": [],
+  "tasks": [
+   {
+    "assignee": null,
+    "body": "body",
+    "id": "t_a",
+    "priority": 0,
+    "status": "ready",
+    "title": "Alone"
+   }
+  ]
+ },
+ "task_id": "t_a"
+}

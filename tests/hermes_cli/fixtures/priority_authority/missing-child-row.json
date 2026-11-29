@@ -1,0 +1,53 @@
+{
+ "description": "a link to a child row that does not exist is not listed in children",
+ "expected": {
+  "ancestors": [],
+  "card": {
+   "assignee": null,
+   "body": null,
+   "id": "t_c",
+   "priority": 0,
+   "status": "ready",
+   "title": "Card"
+  },
+  "children": [
+   {
+    "id": "t_k",
+    "status": "ready"
+   }
+  ],
+  "links": [],
+  "schema": "hermes.kanban.priority_authority/1"
+ },
+ "rows": {
+  "task_links": [
+   [
+    "t_c",
+    "t_k"
+   ],
+   [
+    "t_c",
+    "t_ghost_child"
+   ]
+  ],
+  "tasks": [
+   {
+    "assignee": null,
+    "body": null,
+    "id": "t_c",
+    "priority": 0,
+    "status": "ready",
+    "title": "Card"
+   },
+   {
+    "assignee": null,
+    "body": null,
+    "id": "t_k",
+    "priority": 0,
+    "status": "ready",
+    "title": "Child"
+   }
+  ]
+ },
+ "task_id": "t_c"
+}

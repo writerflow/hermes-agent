@@ -1,0 +1,103 @@
+{
+ "description": "great-grandparent -> grandparent -> parent -> card",
+ "expected": {
+  "ancestors": [
+   {
+    "body": null,
+    "id": "t_g1",
+    "priority": 0,
+    "status": "review",
+    "title": "G1"
+   },
+   {
+    "body": null,
+    "id": "t_g2",
+    "priority": 0,
+    "status": "ready",
+    "title": "G2"
+   },
+   {
+    "body": "x",
+    "id": "t_g3",
+    "priority": 0,
+    "status": "ready",
+    "title": "G3"
+   }
+  ],
+  "card": {
+   "assignee": null,
+   "body": null,
+   "id": "t_c",
+   "priority": 10,
+   "status": "ready",
+   "title": "Card"
+  },
+  "children": [],
+  "links": [
+   [
+    "t_g1",
+    "t_c"
+   ],
+   [
+    "t_g2",
+    "t_g1"
+   ],
+   [
+    "t_g3",
+    "t_g2"
+   ]
+  ],
+  "schema": "hermes.kanban.priority_authority/1"
+ },
+ "rows": {
+  "task_links": [
+   [
+    "t_g3",
+    "t_g2"
+   ],
+   [
+    "t_g2",
+    "t_g1"
+   ],
+   [
+    "t_g1",
+    "t_c"
+   ]
+  ],
+  "tasks": [
+   {
+    "assignee": null,
+    "body": "x",
+    "id": "t_g3",
+    "priority": 0,
+    "status": "ready",
+    "title": "G3"
+   },
+   {
+    "assignee": null,
+    "body": null,
+    "id": "t_g2",
+    "priority": 0,
+    "status": "ready",
+    "title": "G2"
+   },
+   {
+    "assignee": null,
+    "body": null,
+    "id": "t_g1",
+    "priority": 0,
+    "status": "review",
+    "title": "G1"
+   },
+   {
+    "assignee": null,
+    "body": null,
+    "id": "t_c",
+    "priority": 10,
+    "status": "ready",
+    "title": "Card"
+   }
+  ]
+ },
+ "task_id": "t_c"
+}

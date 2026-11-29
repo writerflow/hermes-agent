@@ -1,0 +1,111 @@
+{
+ "description": "two parents share one grandparent",
+ "expected": {
+  "ancestors": [
+   {
+    "body": null,
+    "id": "t_l",
+    "priority": 0,
+    "status": "ready",
+    "title": "Left"
+   },
+   {
+    "body": null,
+    "id": "t_r",
+    "priority": 0,
+    "status": "blocked",
+    "title": "Right"
+   },
+   {
+    "body": null,
+    "id": "t_top",
+    "priority": 0,
+    "status": "ready",
+    "title": "Top"
+   }
+  ],
+  "card": {
+   "assignee": null,
+   "body": null,
+   "id": "t_c",
+   "priority": 7,
+   "status": "ready",
+   "title": "Card"
+  },
+  "children": [],
+  "links": [
+   [
+    "t_l",
+    "t_c"
+   ],
+   [
+    "t_r",
+    "t_c"
+   ],
+   [
+    "t_top",
+    "t_l"
+   ],
+   [
+    "t_top",
+    "t_r"
+   ]
+  ],
+  "schema": "hermes.kanban.priority_authority/1"
+ },
+ "rows": {
+  "task_links": [
+   [
+    "t_top",
+    "t_l"
+   ],
+   [
+    "t_top",
+    "t_r"
+   ],
+   [
+    "t_l",
+    "t_c"
+   ],
+   [
+    "t_r",
+    "t_c"
+   ]
+  ],
+  "tasks": [
+   {
+    "assignee": null,
+    "body": null,
+    "id": "t_top",
+    "priority": 0,
+    "status": "ready",
+    "title": "Top"
+   },
+   {
+    "assignee": null,
+    "body": null,
+    "id": "t_l",
+    "priority": 0,
+    "status": "ready",
+    "title": "Left"
+   },
+   {
+    "assignee": null,
+    "body": null,
+    "id": "t_r",
+    "priority": 0,
+    "status": "blocked",
+    "title": "Right"
+   },
+   {
+    "assignee": null,
+    "body": null,
+    "id": "t_c",
+    "priority": 7,
+    "status": "ready",
+    "title": "Card"
+   }
+  ]
+ },
+ "task_id": "t_c"
+}
