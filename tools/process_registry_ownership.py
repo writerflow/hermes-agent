@@ -83,6 +83,10 @@ class ProcessOwnershipMixin:
         descendants) so nothing leaks untracked."""
         from tools.process_registry import _stop_systemd_unit
 
+        if getattr(session, "scope_placement_id", ""):
+            self._release_job_group(session)
+            return  # The saved launch attempt still needs original-scope reconciliation.
+
         with suppress(Exception):
             if session.systemd_unit:
                 # Scope teardown is the authoritative cleanup for the worker cgroup;

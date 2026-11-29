@@ -86,6 +86,25 @@ def _sleeper() -> subprocess.Popen:
                             stdin=subprocess.DEVNULL, start_new_session=True)
 
 
+def test_force_sweep_leaves_scope_awaiting_reconciliation(monkeypatch, tmp_path):
+    from tools import process_registry
+
+    unit = "hermes-worker-proc_fixture.scope"
+    checkpoint = tmp_path / "processes.json"
+    checkpoint.write_text(json.dumps([{
+        "owner_pid": 12345, "pid": 12346, "host_start_time": 1,
+        "systemd_unit": unit, "scope_placement_id": "a" * 32,
+    }]))
+    signals = []
+    monkeypatch.setattr(process_registry.ProcessRegistry, "_host_pid_is_ours", lambda *_: True)
+    monkeypatch.setattr(process_registry.ProcessRegistry, "_terminate_host_pid", lambda *args: signals.append(args))
+    monkeypatch.setattr(process_registry, "_stop_systemd_unit", lambda name: signals.append(name) or True)
+
+    result = force_stop._sweep_left_behind([tmp_path], 12345)
+    assert not signals, "the sweep signalled a process or scope before cleanup was cleared"
+    assert result == (0, 0, [unit])
+
+
 def test_force_sweeps_the_background_processes_a_killed_gateway_left_behind(monkeypatch, tmp_path, capsys,
                                                                             no_record):
     """A SIGKILLed gateway never runs ``process_registry.kill_all``: the processes its checkpoint

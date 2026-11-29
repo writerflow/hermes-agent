@@ -2241,7 +2241,7 @@ class TestSystemdCgroupIsolation:
     def test_systemd_post_spawn_failure_never_kills_gateway_process_group(
         self, registry, monkeypatch, _gateway_identity, verified_launcher
     ):
-        """Cleanup must not killpg: scope teardown is the authoritative path."""
+        """Reader failure does not authorize a scope stop or a group signal."""
         fake_popen, _captured = self._fake_popen_capture()
         fake_proc = fake_popen(["placeholder"])
 
@@ -2267,9 +2267,7 @@ class TestSystemdCgroupIsolation:
             with pytest.raises(RuntimeError, match="reader failed"):
                 registry.spawn_local("echo hello", cwd="/tmp")
 
-        stop_unit.assert_called_once()
-        assert stop_unit.call_args.args[0].startswith("hermes-worker-proc_")
-        assert stop_unit.call_args.args[0].endswith(".scope")
+        stop_unit.assert_not_called()
         killpg.assert_not_called()
 
     @pytest.mark.platforms("linux")

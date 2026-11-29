@@ -186,6 +186,21 @@ class TestReapUntrackedGroupGuard:
     be recycled onto an unrelated process that leads its own group, and the old
     raw killpg arm would have tree-killed the stranger."""
 
+    def test_failed_registration_does_not_stop_scope_by_name(self, monkeypatch):
+        from unittest.mock import Mock
+        from tools import process_registry
+
+        registry = process_registry.ProcessRegistry()
+        session = process_registry.ProcessSession(
+            id="proc_fixture", command="true", systemd_unit="hermes-worker-proc_fixture.scope",
+            scope_placement_id="a" * 32,
+        )
+        signals = []
+        monkeypatch.setattr(registry, "_terminate_host_pid", lambda *args: signals.append(args))
+        monkeypatch.setattr(process_registry, "_stop_systemd_unit", lambda unit: signals.append(unit))
+        registry._reap_untracked(session, Mock(spec=subprocess.Popen, pid=12345))
+        assert not signals
+
     def test_termination_delegates_with_recorded_identity(self, monkeypatch):
         """The shared terminate path receives the pid AND the start time
         recorded at spawn; no group primitive is consulted or signalled."""

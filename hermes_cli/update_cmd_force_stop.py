@@ -76,6 +76,9 @@ def _sweep_one(record: dict) -> tuple[bool, str | None]:
     it was ours and is gone; *leftover*: its scope that is still not stopped after SIGKILL.
     A PID whose start time does not match the recorded one was recycled and is never signalled."""
     from tools.process_registry import ProcessRegistry, _stop_systemd_unit
+    if record.get("scope_placement_id"):
+        # A checkpoint identifies the attempt, not a scope safe to signal.
+        return False, record.get("systemd_unit") or "unreconciled background scope"
     pid, born = record.get("pid"), record.get("host_start_time")
     ours = isinstance(pid, int) and born is not None and ProcessRegistry._host_pid_is_ours(pid, born)
     if ours:

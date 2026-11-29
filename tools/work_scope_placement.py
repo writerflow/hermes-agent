@@ -198,4 +198,4 @@ def spawn_verified_background(name, session_id, argv, build_scope_argv, spawn, e
     except BaseException:
         files.close()
         raise
-    return proc, controls
+    return proc, controls, attempt

@@ -588,6 +588,7 @@ class ProcessSession:
     detached: bool = False                      # Recovered from checkpoint (no pipe)
     pid_scope: str = "host"                     # "host" for local/PTY PIDs, "sandbox" for env-local PIDs
     systemd_unit: str = ""                      # transient scope unit name when spawned under systemd-run
+    scope_placement_id: str = ""                # held scope receipt; never use legacy name-based cleanup
     _scope_controls: ScopeControls | None = None
     wsl_chain: bool = False                     # spawned via wsl[.exe]: the host PID is the short-lived
                                                 # launcher; Linux-side workers outlive it (#120546)
@@ -678,7 +679,7 @@ _WATCHER_ROUTE_KEYS = ("platform", "chat_id", "user_id", "user_name", "thread_id
 # Session fields persisted verbatim in the crash-recovery checkpoint (plus
 # ``session_id``; ``command`` is redacted and ``owner_task_id`` defaulted on write).
 _CHECKPOINT_FIELDS = (
-    "command", "pid", "pid_scope", "host_start_time", "systemd_unit", "wsl_chain", "cwd",
+    "command", "pid", "pid_scope", "host_start_time", "systemd_unit", "scope_placement_id", "wsl_chain", "cwd",
     "started_at", "task_id", "owner_task_id", "session_key",
     *(f"watcher_{k}" for k in _WATCHER_ROUTE_KEYS), "watcher_interval",
     "parent_session_id", "notify_on_complete", "completion_output_chars", "watch_patterns",
@@ -1154,13 +1155,14 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         env = systemd_user_bus_env(env)
         env.pop("INVOCATION_ID", None)
         try:
-            proc, controls = spawn_verified_background(name, session.id, argv, _build_systemd_scope_argv,
-                                                       spawn, env, kwargs)
+            proc, controls, attempt = spawn_verified_background(name, session.id, argv, _build_systemd_scope_argv,
+                                                                spawn, env, kwargs)
         except Exception as exc:
             # Closing the gate cannot undo an uncertain move. Do not publish a
             # unit name to the registry or authorize a second launch.
             raise RestartSafeScopeUnavailable("background scope placement was not verified") from exc
         session.systemd_unit = name
+        session.scope_placement_id = attempt
         session._scope_controls = controls
         return proc
 
@@ -2168,15 +2170,12 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         session = self.get(session_id)
         if session is None:
             return _not_found(session_id)
+        if session.scope_placement_id:
+            # A launch receipt proves placement, not ownership of every current member.
+            return {"status": "error", "error": "Kill incomplete: original scope has not been cleared for cleanup",
+                    "session_id": session.id, "scope_stop_failed": session.systemd_unit}
         if session.exited:
-            # A double-forked descendant may still be alive in the systemd scope even
-            # though the main process exited — stop the scope to reap survivors.
-            # See #70716.
-            # If the worker was spawned in its own systemd scope (#70716), stop the entire unit to reap any
-            # double-forked descendants that were reparented inside the scope and survived the PID signal
-            # above (reviewer gap #2). ``systemctl --user stop`` sends SIGTERM to every process in the
-            # cgroup and escalates to SIGKILL after TimeoutStopSec. This is additive — the PID-based kill
-            # above already handled the main process; this catches stragglers.
+            # Legacy scopes may still have double-forked descendants after the leader exits (#70716).
             scope_stopped = self._stop_scope(session)
             with session._lock:
                 result = self._exit_snapshot(session, "already_exited")

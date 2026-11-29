@@ -55,6 +55,7 @@ class ProcessCheckpointMixin:
                 if extra_entries:
                     tracked_ids = {item.get("session_id") for item in entries}
                     entries.extend(item for item in extra_entries if item.get("session_id") not in tracked_ids)
+                written = {item.get("session_id") for item in entries}
                 known = {*self._running, *self._finished}
             from hermes_cli.active_sessions import _FileLock
             from utils import atomic_json_write
@@ -63,21 +64,23 @@ class ProcessCheckpointMixin:
             # its own table; a worker's output-log handoff is its only path to the next one, so a
             # writer keeps the handoffs it does not track (read-merge-write under one file lock).
             with _FileLock(path.with_name(path.name + ".lock")):
-                entries.extend(self._foreign_handoffs(path, known))
+                entries.extend(self._foreign_handoffs(path, known, written))
                 atomic_json_write(path, entries)
         except Exception as e:
             logger.debug("Failed to write checkpoint file: %s", e, exc_info=True)
 
-    def _foreign_handoffs(self, path, known) -> list[dict[str, Any]]:
-        """On-disk worker handoffs this registry never tracked whose log still decides an outcome:
-        the process is alive (same start time) or its recorded exit is waiting to be read."""
+    def _foreign_handoffs(self, path, known, written) -> list[dict[str, Any]]:
+        """Keep recoverable worker logs and attempts still awaiting scope reconciliation."""
         from pathlib import Path
         from tools.process_registry_output_log import _exit_path, adoptable_log
         try:
             on_disk = json.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             return []
-        return [entry for entry in on_disk if isinstance(entry, dict) and entry.get("session_id") not in known
+        scope_entries = [entry for entry in on_disk if isinstance(entry, dict) and entry.get("scope_placement_id")
+                         and entry.get("session_id") not in written]
+        return scope_entries + [entry for entry in on_disk if isinstance(entry, dict)
+                and not entry.get("scope_placement_id") and entry.get("session_id") not in known
                 and (log := adoptable_log(entry.get("output_log"))) and Path(log).exists()
                 and (_exit_path(log).exists() or self._detached_host_fate(
                     entry.get("pid"), entry.get("host_start_time")) == "running")]
@@ -104,6 +107,9 @@ class ProcessCheckpointMixin:
         recovered = 0
         unresolved_scope_entries: list[dict[str, Any]] = []
         for entry in entries:
+            if entry.get("scope_placement_id"):
+                # A successor must reconcile the original object, not adopt or stop it by name.
+                continue
             pid, pid_scope = entry.get("pid"), entry.get("pid_scope", "host")
             if not pid:
                 continue

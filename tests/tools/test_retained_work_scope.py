@@ -198,6 +198,9 @@ os.execv(command[0], command)
         assert session.exit_code == 23
         assert "output" in session.output_buffer
         assert marker.read_text() == "x"
+        result = registry.kill_process(session.id)
+        assert not stops, "stop used the unit name, not the original scope"
+        assert result["status"] == "error"
     else:
         try:
             session = registry.spawn_local(command, cwd=str(tmp_path), use_pty=use_pty)
@@ -243,3 +246,27 @@ os.execv(command[0], command)
         assert record_file.stat().st_mode & 0o777 == 0o600
     assert not stops
     assert not open_scope_files()
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("fate", ["dead", "reused", "no pid"])
+def test_checkpoint_keeps_scoped_attempt_without_signalling(monkeypatch, tmp_path, fate):
+    checkpoint = tmp_path / "processes.json"
+    entry = {
+        "session_id": "proc_fixture",
+        "scope_placement_id": "f" * 32,
+        "systemd_unit": "hermes-worker-proc_fixture.scope",
+        "pid": None if fate == "no pid" else 12345,
+    }
+    checkpoint.write_text(json.dumps([entry]))
+    registry = process_registry.ProcessRegistry()
+    stops = []
+    monkeypatch.setattr(process_registry, "_checkpoint_path", lambda: checkpoint)
+    monkeypatch.setattr(process_registry, "_stop_systemd_unit", lambda name: stops.append(name) or True)
+    monkeypatch.setattr(registry, "_detached_host_fate", lambda *args: fate)
+
+    assert registry.recover_from_checkpoint() == 0
+    assert not stops, "recovery stopped a scope by name"
+    assert json.loads(checkpoint.read_text()) == [entry]
+    registry._write_checkpoint()
+    assert json.loads(checkpoint.read_text()) == [entry]
