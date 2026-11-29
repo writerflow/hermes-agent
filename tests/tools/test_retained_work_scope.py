@@ -376,3 +376,55 @@ def test_checkpoint_keeps_scoped_attempt_without_signalling(monkeypatch, tmp_pat
     assert json.loads(checkpoint.read_text()) == [entry]
     registry._write_checkpoint()
     assert json.loads(checkpoint.read_text()) == [entry]
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("change", ["none", "new handle", "other boot", "symlink parent"])
+def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, caplog, change):
+    attempt = "a" * 32
+    unit = "hermes-worker-proc_fixture.scope"
+    entry = {"session_id": "proc_fixture", "scope_placement_id": attempt, "systemd_unit": unit}
+    checkpoint = tmp_path / "processes.json"
+    checkpoint.write_text(json.dumps([entry]))
+    records = tmp_path / "work-scope-placements"
+    records.mkdir()
+    root = tmp_path / "cgroups"
+    parent = root / "work.slice"
+    scope = parent / unit
+    scope.mkdir(parents=True)
+    (scope / "cgroup.type").write_text("domain\n")
+    (scope / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+    (scope / "cgroup.procs").write_text("")
+    st = scope.stat()
+    handle = {"mount_id": 12, "handle_type": 254, "handle": "0100000000000000"}
+    saved_handle = {**handle, "handle": "0200000000000000"} if change == "new handle" else handle
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    data = {
+        "version": 1, "attempt_id": attempt, "session_id": "proc_fixture", "role": "background_tool",
+        "unit": unit, "state": "unresolved", "boot_id": "other" if change == "other boot" else boot,
+        "original_cgroup": {"identity": {
+            "device": st.st_dev, "inode": st.st_ino, "file_handle": saved_handle,
+            "membership": f"/work.slice/{unit}",
+        }},
+    }
+    receipt = records / f"{attempt}.json"
+    receipt.write_text(json.dumps(data))
+    if change == "symlink parent":
+        moved = root / "moved.slice"
+        parent.rename(moved)
+        parent.symlink_to(moved, target_is_directory=True)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(process_registry, "_checkpoint_path", lambda: checkpoint)
+    monkeypatch.setattr(work_scope, "_CGROUP_ROOT", root)
+    monkeypatch.setattr(work_scope, "_cgroup_file_handle", lambda fd: handle)
+    named_stops = []
+    monkeypatch.setattr(process_registry, "_stop_systemd_unit", lambda name: named_stops.append(name))
+
+    with caplog.at_level("INFO", logger="tools.work_scope_placement"):
+        assert process_registry.ProcessRegistry().recover_from_checkpoint() == 0
+
+    expected = "populated=False, members=0" if change == "none" else "original cgroup observation unknown"
+    assert any(attempt in msg and expected in msg for msg in caplog.messages)
+    assert not named_stops
+    assert json.loads(checkpoint.read_text()) == [entry]
+    assert json.loads(receipt.read_text()) == data

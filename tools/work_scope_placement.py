@@ -8,6 +8,8 @@ import os
 import re
 import select
 import socket
+import stat
+import sys
 import time
 import uuid
 from contextlib import ExitStack, closing
@@ -38,12 +40,7 @@ class ScopeControls:
             files.callback(os.close, control)
             return control
 
-        kind = os.open("cgroup.type", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
-        try:
-            if os.read(kind, 64).strip() != b"domain":
-                raise OSError("scope is not a domain cgroup")
-        finally:
-            os.close(kind)
+        _require_domain(fd)
         directory = os.open(".", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=fd)
         files.callback(os.close, directory)
         events = open_file("cgroup.events", os.O_RDONLY)
@@ -53,15 +50,28 @@ class ScopeControls:
 
     def populated(self) -> bool:
         """Read recursive population from the pinned object, not its path."""
-        rows = [row.split() for row in os.pread(self.events, 4096, 0).splitlines()]
-        state = {key: [row[1:] for row in rows if row and row[0] == key]
-                 for key in (b"populated", b"frozen")}
-        if any(values not in ([[b"0"]], [[b"1"]]) for values in state.values()):
-            raise OSError("scope events were unreadable")
-        return state[b"populated"] == [[b"1"]]
+        return _scope_populated(self.events)
 
     def close(self) -> None:
         self._files.close()
+
+
+def _require_domain(directory: int) -> None:
+    kind = os.open("cgroup.type", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+    try:
+        if os.read(kind, 64).strip() != b"domain":
+            raise OSError("scope is not a domain cgroup")
+    finally:
+        os.close(kind)
+
+
+def _scope_populated(events: int) -> bool:
+    rows = [row.split() for row in os.pread(events, 4096, 0).splitlines()]
+    state = {key: [row[1:] for row in rows if row and row[0] == key]
+             for key in (b"populated", b"frozen")}
+    if any(values not in ([[b"0"]], [[b"1"]]) for values in state.values()):
+        raise OSError("scope events were unreadable")
+    return state[b"populated"] == [[b"1"]]
 
 
 def release_scope_controls(session) -> None:
@@ -88,10 +98,17 @@ def verify_background_birth(pid: int, birth: int) -> None:
 
 def _launcher_identity(proc: Path) -> dict:
     return {
-        "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip(),
+        "boot_id": _boot_id(),
         "pid_namespace": os.readlink(proc / "ns/pid"),
         "uid": proc.stat().st_uid,
     }
+
+
+def _boot_id() -> str:
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    if not boot:
+        raise OSError("boot identity was unreadable")
+    return boot
 
 
 def _verify_launcher_identity(proc: Path, data: dict) -> None:
@@ -296,12 +313,12 @@ def _scope_pids(fd: int) -> list[int]:
     return [int(row) for row in rows.splitlines()]
 
 
-def _observe_refused_members(controls: ScopeControls, membership: str, populated: bool, deadline: float) -> list | None:
+def _observe_scope_members(directory: int, events: int, membership: str, populated: bool, deadline: float) -> list | None:
     try:
-        snapshot = _scan_scope_members(controls.directory, membership, deadline)
+        snapshot = _scan_scope_members(directory, membership, deadline)
         _, members = snapshot
-        if (bool(members) == populated and snapshot == _scan_scope_members(controls.directory, membership, deadline)
-                and controls.populated() == populated and time.monotonic() < deadline):
+        if (bool(members) == populated and snapshot == _scan_scope_members(directory, membership, deadline)
+                and _scope_populated(events) == populated and time.monotonic() < deadline):
             return [members[pid] for pid in sorted(members)]
     except (OSError, ValueError, IndexError):
         pass  # A vanished or inconsistent member must not be treated as absence.
@@ -318,7 +335,7 @@ def _record_refused_placement(path, data, controls, deadline, poller) -> None:
             handle = original["file_handle"]
             if handle is not None and work_scope._cgroup_file_handle(controls.directory) == handle:
                 populated = controls.populated()
-                members = _observe_refused_members(controls, original["membership"], populated, deadline)
+                members = _observe_scope_members(controls.directory, controls.events, original["membership"], populated, deadline)
                 if work_scope._cgroup_file_handle(controls.directory) == handle:
                     observation.update(populated=populated, members=members)
     except OSError:
@@ -328,6 +345,73 @@ def _record_refused_placement(path, data, controls, deadline, poller) -> None:
         _save_placement(path, {**data, "after_refusal": observation})
     except OSError:
         logger.warning("Could not save the refused background scope observation")
+
+
+def _read_scope_receipt(attempt: str) -> dict:
+    path = get_routing_process_hermes_home() / "work-scope-placements" / f"{attempt}.json"
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise OSError("scope receipt is not a regular file")
+        data = json.loads(stream.read(32768))
+    if not isinstance(data, dict):
+        raise ValueError("invalid scope receipt")
+    return data
+
+
+def _open_original_directory(parts: list[str], files: ExitStack) -> int:
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    parent = os.open(work_scope._CGROUP_ROOT, flags)
+    files.callback(os.close, parent)
+    for part in parts:
+        parent = os.open(part, flags, dir_fd=parent)
+        files.callback(os.close, parent)
+    return parent
+
+
+def _verify_original_object(directory: int, saved: dict) -> None:
+    current = os.fstat(directory)
+    if ((current.st_dev, current.st_ino) != (saved["device"], saved["inode"])
+            or work_scope._cgroup_file_handle(directory) != saved["file_handle"]):
+        raise OSError("scope is not the original cgroup object")
+
+
+def _observe_saved_object(saved: dict, unit: str, deadline: float) -> tuple[bool, list | None]:
+    membership = saved["membership"]
+    parts = membership.split("/")
+    if (parts[0] or parts[-1] != unit or not 2 <= len(parts) <= 33
+            or any(part in {"", ".", ".."} for part in parts[1:]) or not saved["file_handle"]):
+        raise ValueError("invalid saved scope identity")
+    with ExitStack() as files:
+        directory = _open_original_directory(parts[1:], files)
+        _verify_original_object(directory, saved)
+        _require_domain(directory)
+        events = os.open("cgroup.events", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+        files.callback(os.close, events)
+        populated = _scope_populated(events)
+        members = _observe_scope_members(directory, events, membership, populated, deadline)
+        _verify_original_object(directory, saved)
+        return populated, members
+
+
+def observe_checkpoint_scope(entry: dict, deadline: float) -> None:
+    """Report a read-only observation; neither adopt nor authorize drain."""
+    attempt = entry.get("scope_placement_id")
+    if (sys.platform != "linux" or time.monotonic() >= deadline
+            or not isinstance(attempt, str) or not re.fullmatch(r"[0-9a-f]{32}", attempt)):
+        return
+    try:
+        data = _read_scope_receipt(attempt)
+        if (data["version"] != 1 or data["role"] != "background_tool" or data["attempt_id"] != attempt
+                or data["session_id"] != entry["session_id"] or data["unit"] != entry["systemd_unit"]
+                or data["boot_id"] != _boot_id()):
+            raise ValueError("scope receipt does not match the checkpoint and boot")
+        populated, members = _observe_saved_object(data["original_cgroup"]["identity"], data["unit"], deadline)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, work_scope.ScopeVerificationError):
+        logger.info("Scope attempt %s: original cgroup observation unknown; checkpoint retained", attempt)
+        return
+    logger.info("Scope attempt %s: original cgroup populated=%s, members=%s; checkpoint retained",
+                attempt, populated, len(members) if members is not None else "unknown")
 
 
 def spawn_verified_background(name, session_id, argv, memory_max, address, spawn, env, kwargs):

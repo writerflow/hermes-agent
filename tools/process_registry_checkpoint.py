@@ -93,6 +93,7 @@ class ProcessCheckpointMixin:
             _CHECKPOINT_DEFAULTS, _WATCHER_ROUTE_KEYS, _stop_systemd_unit,
         )
         from tools.process_registry_output_log import adoptable_log
+        from tools.work_scope_placement import observe_checkpoint_scope
 
         # This host adopts what a crashed predecessor left running, so the jobs it starts must
         # survive its own crash for the next one: they stay out of the owner-death supervisor.
@@ -105,10 +106,12 @@ class ProcessCheckpointMixin:
         except Exception:
             return 0
         recovered = 0
+        observation_deadline = time.monotonic() + 3
         unresolved_scope_entries: list[dict[str, Any]] = []
         for entry in entries:
             if entry.get("scope_placement_id"):
                 # A successor must reconcile the original object, not adopt or stop it by name.
+                observe_checkpoint_scope(entry, observation_deadline)
                 continue
             pid, pid_scope = entry.get("pid"), entry.get("pid_scope", "host")
             if not pid:
