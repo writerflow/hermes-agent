@@ -159,7 +159,7 @@ def test_predicate_refusals(board, go):
     t = board.create(priority=5)
     snap = board.snapshot(t)
     board.sql("UPDATE tasks SET priority=8 WHERE id=?", (t,))
-    rc, res, _, _ = go(t, priority=900, snapshot=snap)
+    rc, res, _, _ = go(t, priority=900, expect_priority=5, snapshot=snap)
     assert (rc, res["outcome"]) == (1, "conflict")
     assert res["current"] == {"priority": 8, "status": "ready"}
 
@@ -491,12 +491,12 @@ def test_invalid_authority_exits_2_and_never_opens_the_board(board, monkeypatch,
     snap = board.snapshot(t)
     argv = board.argv(t, priority=900)
     cases = _bad_authority_cases()
+    missing = board.argv(t, priority=900, authority=str(tmp_path / "nope.json"))
     os.chmod(board.db, 0)
     try:
         for name, make in sorted(cases.items()):
             rc, out, _ = run_cli(monkeypatch, capsys, argv, make(snap, t))
             assert rc == 2 and out.strip() == "", name
-        missing = board.argv(t, priority=900, authority=str(tmp_path / "nope.json"))
         rc, out, _ = run_cli(monkeypatch, capsys, missing, None)
         assert rc == 2 and out.strip() == "", "missing authority file"
     finally:
