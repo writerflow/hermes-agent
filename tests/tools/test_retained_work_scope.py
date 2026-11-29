@@ -261,15 +261,26 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
                f"printf x >> {shlex.quote(str(marker))}; printf 'output\\n'; exit 23")
 
     if verified:
+        import fcntl
+
         session = registry.spawn_local(command, cwd=str(tmp_path), use_pty=use_pty)
         session._reader_thread.join(timeout=5)
         assert not session._reader_thread.is_alive()
         assert session.exit_code == 23
         assert "output" in session.output_buffer
         assert marker.read_text() == "x"
+        attempt_record = placement_dir / f"{session.scope_placement_id}.json"
+        with attempt_record.with_suffix(".lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert registry.kill_process(session.id)["status"] == "error"
+            assert attempt_record.read_bytes() == released_record.read_bytes()
         result = registry.kill_process(session.id)
         assert not stops, "stop used the unit name, not the original scope"
         assert result["status"] == "error"
+        assert json.loads(attempt_record.read_text()).get("drain_pending") is True
+        assert registry.kill_process(session.id)["status"] == "error"  # Still not drained.
+        assert not stops
+        assert (cgroup_root / session.systemd_unit / "cgroup.kill").read_bytes() == b""
     else:
         try:
             session = registry.spawn_local(command, cwd=str(tmp_path), use_pty=use_pty)
@@ -315,7 +326,9 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
         else:
             assert "original_cgroup" not in receipt
         if verified:
-            assert json.loads(released_record.read_text()) == receipt
+            assert json.loads(released_record.read_text()) == {
+                key: value for key, value in receipt.items() if key != "drain_pending"
+            }
             assert receipt["state"] == "verified"
             assert receipt["job"] == {
                 "bus_id": "bus", "owner": ":1.2", "unit": receipt["unit"],

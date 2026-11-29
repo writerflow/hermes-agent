@@ -48,7 +48,7 @@ from tools.process_registry_env_log import fallback_exit_code, log_delta_command
 from tools.process_registry_wsl import _is_wsl_launcher_command
 from tools.process_registry_wait import max_wait_timeout, process_deadline_floor
 from tools.work_scope import OOM_POLICY, ScopeProbeFailure, held_scope_payload, probe_payload
-from tools.work_scope_placement import ScopeControls, release_scope_controls, spawn_verified_background
+from tools.work_scope_placement import ScopeControls, release_scope_controls, request_background_drain, spawn_verified_background
 
 logger = logging.getLogger(__name__)
 
@@ -2176,6 +2176,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         if session is None:
             return _not_found(session_id)
         if session.scope_placement_id:
+            request_background_drain(session.scope_placement_id, session.id, session.systemd_unit)
             # A launch receipt proves placement, not ownership of every current member.
             return {"status": "error", "error": "Kill incomplete: original scope has not been cleared for cleanup",
                     "session_id": session.id, "scope_stop_failed": session.systemd_unit}

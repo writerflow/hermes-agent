@@ -22,6 +22,9 @@ from tools import work_scope
 from tools.work_scope import ScopeBus, before_scope_payload, read_cgroup_member_handle
 from utils.files import atomic_write_text
 
+if sys.platform == "linux":
+    import fcntl
+
 logger = logging.getLogger(__name__)
 
 
@@ -168,6 +171,37 @@ def _save_placement(path: Path, data: dict) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
+
+
+def _lock_background_attempt(path: Path, files: ExitStack, *, create: bool = False) -> None:
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    if create:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        flags |= os.O_CREAT | os.O_EXCL
+    # Never replace or unlink this inode while the receipt can be used.
+    fd = os.open(path.with_suffix(".lock"), flags, 0o600)
+    files.callback(os.close, fd)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        raise OSError("scope attempt lock is not a regular file")
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def request_background_drain(attempt: str, session_id: str, unit: str) -> None:
+    """Close this attempt's managed admission without authorizing signals."""
+    if sys.platform != "linux" or not re.fullmatch(r"[0-9a-f]{32}", attempt):
+        return
+    path = get_routing_process_hermes_home() / "work-scope-placements" / f"{attempt}.json"
+    try:
+        with ExitStack() as files:
+            _lock_background_attempt(path, files)
+            data = _read_scope_receipt(attempt)
+            if (data["version"], data["role"], data["attempt_id"], data["boot_id"],
+                    data["session_id"], data["unit"]) != (1, "background_tool", attempt, _boot_id(), session_id, unit):
+                raise ValueError("scope receipt does not match the stop request")
+            if data.get("drain_pending") is not True:
+                _save_placement(path, {**data, "drain_pending": True})
+    except (OSError, ValueError, KeyError):
+        logger.info("Scope attempt %s: could not record drain request; checkpoint retained", attempt)
 
 
 def _read_attempt_report(stream: BinaryIO, attempt: str) -> dict:
@@ -471,7 +505,7 @@ def spawn_verified_background(name, session_id, argv, memory_max, address, spawn
     attempt = uuid.uuid4().hex
     try:
         owner, launcher = socket.socketpair()
-        with owner, launcher, ExitStack() as child:
+        with ExitStack() as child, owner, launcher:
             owner.settimeout(3)
             pending = before_scope_payload(launcher.fileno(), attempt, name, argv)
             proc = spawn(pending, env=env, pass_fds=(launcher.fileno(),), **kwargs)
@@ -486,6 +520,8 @@ def spawn_verified_background(name, session_id, argv, memory_max, address, spawn
             poller = select.poll()
             poller.register(pidfd, select.POLLIN)
             bus = ScopeBus(f"--address={address}", deadline, env={})
+            path = get_routing_process_hermes_home() / "work-scope-placements" / f"{attempt}.json"
+            _lock_background_attempt(path, child, create=True)
             intent = record_background_intent(proc.pid, name, session_id, bus, attempt)
             bus.verify_owner()
             verify_background_origin(intent)
