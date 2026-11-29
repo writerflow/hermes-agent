@@ -17,6 +17,7 @@ from tools import process_registry, work_scope, work_scope_placement
 @pytest.mark.parametrize("outcome", [
     "refused", "admitted", "write failed", "birth changed", "manager changed",
     "invocation changed", "cgroup changed", "receipt write failed",
+    "cgroup handle changed", "cgroup handle unreadable",
 ])
 def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, use_pty, outcome):
     launcher_admits = outcome not in {"refused", "write failed"}
@@ -44,6 +45,15 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
     cgroup_root = tmp_path / "cgroups"
     cgroup_root.mkdir()
     monkeypatch.setattr(work_scope, "_CGROUP_ROOT", cgroup_root)
+
+    def read_handle(fd):
+        assert Path(os.readlink(f"/proc/self/fd/{fd}")).parent == cgroup_root
+        if outcome == "cgroup handle unreadable":
+            raise OSError("no cgroup handle")
+        return {"mount_id": 12, "handle_type": 254,
+                "handle": "0200000000000000" if outcome == "cgroup handle changed" else "0100000000000000"}
+
+    monkeypatch.setattr(work_scope, "_cgroup_file_handle", read_handle, raising=False)
     unit_file = tmp_path / "unit"
     read_text = Path.read_text
 
@@ -112,9 +122,15 @@ if len(command) > 2 and command[2] == {str(Path(work_scope.__file__).resolve())!
             directory.mkdir()
             (directory / 'cgroup.procs').write_text(str(os.getpid()) + '\\n')
         Path({str(unit_file)!r}).write_text(unit)
-        return entry.__globals__['ScopeObservation'](
+        observation = entry.__globals__['ScopeObservation'](
             'bus', ':1.2', '01' * 16, '/' + unit, st.st_dev, st.st_ino,
         )
+        if hasattr(observation, 'file_handle'):
+            from dataclasses import replace
+            observation = replace(observation, file_handle={{
+                'mount_id': 12, 'handle_type': 254, 'handle': '0100000000000000',
+            }})
+        return observation
     entry.__globals__['_verify_scope_launch'] = verify
     sys.exit(entry(command[3], command[4:]))
 os.execv(command[0], command)
@@ -164,6 +180,9 @@ os.execv(command[0], command)
             assert receipt["state"] == "verified"
             assert receipt["placement"]["invocation"] == "01" * 16
             assert receipt["placement"]["membership"] == f"/{receipt['unit']}"
+            assert receipt["placement"]["file_handle"] == {
+                "mount_id": 12, "handle_type": 254, "handle": "0100000000000000",
+            }
         else:
             assert receipt["state"] == "unresolved"
         assert record_file.stat().st_mode & 0o777 == 0o600

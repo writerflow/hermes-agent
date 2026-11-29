@@ -135,7 +135,7 @@ def test_spawn_local_stamps_persist_on_release(registry, monkeypatch, tmp_path):
     monkeypatch.setattr(local_env, "_resolve_hermes_bin_dir", lambda: None)
     monkeypatch.setattr(registry, "_track_started", lambda *a, **k: None)
     monkeypatch.setattr(terminal_tool_sudo, "_rewrite_compound_background", lambda c: c)
-    monkeypatch.setattr(ProcessRegistry, "_scope_argv", lambda *a, **k: None)
+    monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: False)
     fake_popen = MagicMock()
     fake_popen.pid = 4242
     monkeypatch.setattr("subprocess.Popen", MagicMock(return_value=fake_popen))

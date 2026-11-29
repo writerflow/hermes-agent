@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -37,6 +39,7 @@ class ScopeObservation:
     membership: str
     device: int
     inode: int
+    file_handle: dict[str, int | str] | None = None
 
 
 class ScopeBus:
@@ -105,7 +108,7 @@ class ScopeBus:
         return path, bytes(invocation)
 
     def verify_scope(self, name: str, membership: str, *, expected_invocation: str | None = None,
-                     pid: int | None = None) -> ScopeObservation:
+                     pid: int | None = None, require_handle: bool = False) -> ScopeObservation:
         """Check a process and the manager against the same cgroup."""
         parts = membership.split("/")
         if parts[0] != "" or any(part in {"", ".", ".."} for part in parts[1:]) or parts[-1] != name:
@@ -116,6 +119,7 @@ class ScopeBus:
         try:
             fd = os.open(directory, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
             try:
+                file_handle = _cgroup_file_handle(fd) if require_handle else None
                 path, invocation = self.scope_identity(name, membership)
                 if expected_invocation is not None and invocation.hex() != expected_invocation:
                     raise ScopeVerificationError("systemd scope invocation did not match the launcher")
@@ -129,11 +133,35 @@ class ScopeBus:
                     raise ScopeVerificationError("systemd scope cgroup changed during OOMPolicy verification")
                 _verify_member_in_cgroup(fd, os.getpid() if pid is None else pid)
                 return ScopeObservation(self.bus_id, self.owner, invocation.hex(), membership,
-                                        identity.st_dev, identity.st_ino)
+                                        identity.st_dev, identity.st_ino, file_handle)
             finally:
                 os.close(fd)
         except OSError as exc:
             raise ScopeVerificationError("systemd scope cgroup identity was unreadable") from exc
+
+
+def _cgroup_file_handle(directory_fd: int) -> dict[str, int | str]:
+    """Read the kernel's generation-bearing identity from the open directory."""
+    # struct file_handle: unsigned length, signed type, then the opaque bytes.
+    wire = ctypes.create_string_buffer(struct.pack("Ii8x", 8, 0), 16)
+    mount_id = ctypes.c_int()
+    lookup = getattr(ctypes.CDLL(None, use_errno=True), "name_to_handle_at", None)
+    if lookup is None:
+        raise ScopeVerificationError("cgroup file handles were unavailable")
+    if lookup(directory_fd, b".", ctypes.byref(wire), ctypes.byref(mount_id), 0) != 0:
+        raise OSError(ctypes.get_errno(), "cannot read cgroup file handle")
+    size, kind = struct.unpack_from("Ii", wire)
+    if (size, kind) != (8, 0xFE):  # FILEID_KERNFS
+        raise ScopeVerificationError("expected a kernfs file handle")
+    with open("/proc/self/mountinfo", encoding="utf-8") as mounts:
+        for row in mounts:
+            left, _, right = row.partition(" - ")
+            fields = left.split()
+            if fields[0] == str(mount_id.value) and fields[3:5] == ["/", str(_CGROUP_ROOT)]:
+                if right.startswith("cgroup2 "):
+                    return {"mount_id": mount_id.value, "handle_type": kind, "handle": wire.raw[8:].hex()}
+                break
+    raise ScopeVerificationError("scope is not on the canonical cgroup v2 mount")
 
 
 def _verify_member_in_cgroup(directory_fd: int, pid: int) -> None:
@@ -181,11 +209,12 @@ def _run_before_scope(control_fd: int, command: list[str]) -> int:
     return 1
 
 
-def _verify_scope_launch(name: str, *, expected_invocation: str | None = None) -> ScopeObservation:
+def _verify_scope_launch(name: str, *, expected_invocation: str | None = None,
+                         require_handle: bool = False) -> ScopeObservation:
     lines = Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines()
     membership = next((line[3:] for line in lines if line.startswith("0::")), "")
     return ScopeBus("--user", time.monotonic() + 2).verify_scope(
-        name, membership, expected_invocation=expected_invocation,
+        name, membership, expected_invocation=expected_invocation, require_handle=require_handle,
     )
 
 
@@ -198,7 +227,9 @@ def _run_scope_launcher(name: str, command: list[str]) -> int:
             with socket.socket(fileno=int(command[1])) as control:
                 os.set_inheritable(control.fileno(), False)
                 control.settimeout(3)
-                observed = _verify_scope_launch(name, expected_invocation=invocation)
+                observed = _verify_scope_launch(
+                    name, expected_invocation=invocation, require_handle=command[0] == "--report-placement-fd",
+                )
                 if command[0] == "--report-placement-fd":
                     control.sendall(json.dumps(asdict(observed)).encode("ascii") + b"\n")
                 else:

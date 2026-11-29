@@ -17,7 +17,7 @@ from utils.files import atomic_write_text
 
 def _live_child_birth(pid: int) -> int:
     proc = Path(f"/proc/{pid}")
-    stat = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+    stat = (proc / "stat").read_text(encoding="utf-8-sig", errors="replace").rsplit(")", 1)[1].split()
     # The private gate's peer must still be our child, not a reused PID.
     if int(stat[1]) != os.getpid() or stat[0] in {"Z", "X"}:
         raise OSError("scope launcher is not a live child")
@@ -34,7 +34,7 @@ def record_background_intent(pid: int, unit: str, session_id: str) -> tuple[Path
     """Persist the held child's origin before it requests placement."""
     proc = Path(f"/proc/{pid}")
     birth = _live_child_birth(pid)
-    origin, = (line[3:] for line in (proc / "cgroup").read_text().splitlines() if line.startswith("0::/"))
+    origin = _unified_membership(proc)
     attempt = uuid.uuid4().hex
     data = {
         "version": 1,
@@ -43,7 +43,7 @@ def record_background_intent(pid: int, unit: str, session_id: str) -> tuple[Path
         "role": "background_tool",
         "session_id": session_id,
         "unit": unit,
-        "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip(),
         "pid_namespace": os.readlink(proc / "ns/pid"),
         "uid": proc.stat().st_uid,
         "pid": pid,
@@ -53,6 +53,12 @@ def record_background_intent(pid: int, unit: str, session_id: str) -> tuple[Path
     path = get_routing_process_hermes_home() / "work-scope-placements" / f"{attempt}.json"
     _save_placement(path, data)
     return path, data
+
+
+def _unified_membership(proc: Path) -> str:
+    membership, = (line[3:] for line in (proc / "cgroup").read_text(encoding="utf-8-sig").splitlines()
+                   if line.startswith("0::/"))
+    return membership
 
 
 def _save_placement(path: Path, data: dict) -> None:
@@ -78,10 +84,10 @@ def verify_background_placement(
     pid, birth = data["pid"], data["start_time"]
     verify_background_birth(pid, birth)
     proc = Path(f"/proc/{pid}")
-    membership, = (line[3:] for line in (proc / "cgroup").read_text().splitlines() if line.startswith("0::/"))
+    membership = _unified_membership(proc)
     bus_env = {k: env[k] for k in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR") if k in env}
     bus = ScopeBus("--user", deadline, env=bus_env)
-    placement = asdict(bus.verify_scope(data["unit"], membership, pid=pid))
+    placement = asdict(bus.verify_scope(data["unit"], membership, pid=pid, require_handle=True))
     if json.loads(report) != placement:
         raise OSError("owner and launcher scope observations differed")
     if os.readlink(proc / "ns/pid") != data["pid_namespace"] or proc.stat().st_uid != data["uid"]:
