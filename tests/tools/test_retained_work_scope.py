@@ -320,6 +320,7 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
             assert receipt["job"] == {
                 "bus_id": "bus", "owner": ":1.2", "unit": receipt["unit"],
                 "path": "/org/freedesktop/systemd1/job/17", "result": "done",
+                "attempt_id": receipt["attempt_id"],
             }
             assert receipt["placement"]["invocation"] == "01" * 16
             assert receipt["placement"]["membership"] == f"/{receipt['unit']}"
@@ -349,6 +350,7 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
                 assert "job" not in receipt
             if outcome in {"cgroup changed", "refused", "launcher exited after job", *_REFUSED_EVENT_READS}:
                 assert receipt["job"]["path"] == "/org/freedesktop/systemd1/job/17"
+                assert receipt["job"]["attempt_id"] == receipt["attempt_id"]
         assert record_file.stat().st_mode & 0o777 == 0o600
     assert not stops
     assert not open_scope_files()
@@ -439,4 +441,48 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
         assert checkpoint.read_text() == checkpoint_bytes
     else:
         assert json.loads(checkpoint.read_text()) == [entry]
+    assert json.loads(receipt.read_text()) == data
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("change", ["none", "missing job", "wrong attempt", "wrong owner",
+                                     "wrong unit", "wrong bus", "bad path", "no result"])
+def test_recovery_checks_saved_job_without_retrying(monkeypatch, tmp_path, caplog, change):
+    attempt = "a" * 32
+    unit = "hermes-worker-proc_fixture.scope"
+    manager = {"bus_id": "bus-fixture", "owner": ":1.7"}
+    data = {
+        "version": 1, "attempt_id": attempt, "session_id": "proc_fixture", "role": "background_tool",
+        "unit": unit, "state": "unresolved",
+        "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        "expected_manager": manager,
+    }
+    if change != "missing job":
+        job = {**manager, "unit": unit, "attempt_id": attempt,
+               "path": "/org/freedesktop/systemd1/job/17", "result": "done"}
+        job.update({
+            "wrong attempt": {"attempt_id": "b" * 32}, "wrong owner": {"owner": ":1.8"},
+            "wrong unit": {"unit": "other.scope"}, "wrong bus": {"bus_id": "other-bus"},
+            "bad path": {"path": "/other/job/17"}, "no result": {"result": None},
+        }.get(change, {}))
+        data["job"] = job
+    receipt = tmp_path / "work-scope-placements" / f"{attempt}.json"
+    receipt.parent.mkdir()
+    receipt.write_text(json.dumps(data))
+    checkpoint = tmp_path / "processes.json"
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(process_registry, "_checkpoint_path", lambda: checkpoint)
+
+    def unexpected_operation(*args, **kwargs):
+        pytest.fail("recovery must not contact systemd")
+
+    monkeypatch.setattr(process_registry, "_stop_systemd_unit", unexpected_operation)
+    monkeypatch.setattr(work_scope_placement, "ScopeBus", unexpected_operation)
+    with caplog.at_level("INFO", logger="tools.work_scope_placement"):
+        assert process_registry.ProcessRegistry().recover_from_checkpoint() == 0
+
+    expected = "manager job done" if change == "none" else "manager job outcome unknown"
+    assert any(attempt in msg and expected in msg and "checkpoint retained" in msg for msg in caplog.messages)
+    assert any("original cgroup observation unknown" in msg for msg in caplog.messages)
+    assert not checkpoint.exists()
     assert json.loads(receipt.read_text()) == data

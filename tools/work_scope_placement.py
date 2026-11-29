@@ -180,13 +180,27 @@ def _read_attempt_report(stream: BinaryIO, attempt: str) -> dict:
     return message
 
 
+def _matches_completed_job(job: object, data: dict) -> bool:
+    manager = data.get("expected_manager")
+    if not isinstance(job, dict) or not isinstance(manager, dict):
+        return False
+    path, bus_id, owner, unit = job.get("path"), manager.get("bus_id"), manager.get("owner"), data.get("unit")
+    return (isinstance(path, str) and re.fullmatch(r"/org/freedesktop/systemd1/job/[0-9]+", path) is not None
+            and isinstance(bus_id, str) and bool(bus_id)
+            and isinstance(owner, str) and owner.startswith(":")
+            and isinstance(unit, str) and unit.endswith(".scope")
+            and job == {"bus_id": bus_id, "owner": owner, "unit": unit, "path": path,
+                        "result": "done", "attempt_id": data["attempt_id"]})
+
+
 def _record_completed_job(intent: tuple[Path, dict], stream: BinaryIO) -> tuple[Path, dict]:
     path, data = intent
     message = _read_attempt_report(stream, data["attempt_id"])
-    job = message.get("job")
-    if (not isinstance(job, dict) or not isinstance(job.get("path"), str)
-            or not re.fullmatch(r"/org/freedesktop/systemd1/job/[0-9]+", job["path"])
-            or job != {**data["expected_manager"], "unit": data["unit"], "path": job["path"], "result": "done"}):
+    reported_job = message.get("job")
+    if not isinstance(reported_job, dict) or "attempt_id" in reported_job:
+        raise OSError("launcher did not report the matching completed scope job")
+    job = {**reported_job, "attempt_id": message["attempt_id"]}
+    if not _matches_completed_job(job, data):
         raise OSError("launcher did not report the matching completed scope job")
     # Preserve the matched job even if independent membership verification fails.
     data = {**data, "job": job}
@@ -407,6 +421,10 @@ def _observe_scope_receipt(attempt: str, deadline: float, *, entry: dict | None 
             raise ValueError("scope receipt does not match the attempt and boot")
         if entry is not None and (data["session_id"] != entry["session_id"] or data["unit"] != entry["systemd_unit"]):
             raise ValueError("scope receipt does not match the checkpoint")
+        # A current unit or a missing job cannot establish what happened to
+        # this request. Use only the result captured on the launch connection.
+        job_status = "done" if _matches_completed_job(data.get("job"), data) else "outcome unknown"
+        logger.info("Scope attempt %s: manager job %s; checkpoint retained", attempt, job_status)
         populated, members = _observe_saved_object(data["original_cgroup"]["identity"], data["unit"], deadline)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, work_scope.ScopeVerificationError):
         logger.info("Scope attempt %s: original cgroup observation unknown; checkpoint retained", attempt)
