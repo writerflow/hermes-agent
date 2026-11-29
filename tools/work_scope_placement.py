@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from hermes_constants import get_routing_process_hermes_home
-from tools.work_scope import OOM_POLICY, ScopeBus, before_scope_payload, held_scope_payload
+from tools.work_scope import OOM_POLICY, ScopeBus, before_scope_payload, held_scope_payload, read_cgroup_member_handle
 from utils.files import atomic_write_text
 
 
@@ -92,6 +92,7 @@ def record_background_intent(pid: int, unit: str, session_id: str, bus: ScopeBus
         "pid": pid,
         "start_time": birth,
         "origin_cgroup": origin,
+        "origin_handle": read_cgroup_member_handle(origin, pid),
         # systemd-run still uses the well-known name. This identifies the
         # expected recipient, not which manager actually received the request.
         "expected_manager": {"bus_id": bus.bus_id, "owner": bus.owner},
@@ -99,6 +100,15 @@ def record_background_intent(pid: int, unit: str, session_id: str, bus: ScopeBus
     path = get_routing_process_hermes_home() / "work-scope-placements" / f"{attempt}.json"
     _save_placement(path, data)
     return path, data
+
+
+def verify_background_origin(intent: tuple[Path, dict]) -> None:
+    _, data = intent
+    pid, birth = data["pid"], data["start_time"]
+    origin = _unified_membership(Path(f"/proc/{pid}"))
+    if origin != data["origin_cgroup"] or read_cgroup_member_handle(origin, pid) != data["origin_handle"]:
+        raise OSError("scope launcher source cgroup changed before placement")
+    verify_background_birth(pid, birth)
 
 
 def _unified_membership(proc: Path) -> str:
@@ -177,6 +187,7 @@ def spawn_verified_background(name, session_id, argv, build_scope_argv, spawn, e
             bus = ScopeBus("--user", deadline, env=bus_env)
             intent = record_background_intent(proc.pid, name, session_id, bus)
             bus.verify_owner()
+            verify_background_origin(intent)
             owner.sendall(b"S")
             controls = verify_background_placement(intent, owner, bus, files)
             owner.sendall(b"R")

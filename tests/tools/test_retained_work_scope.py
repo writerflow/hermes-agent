@@ -18,7 +18,7 @@ from tools import process_registry, work_scope, work_scope_placement
     "refused", "admitted", "write failed", "birth changed", "manager changed",
     "invocation changed", "cgroup changed", "receipt write failed",
     "cgroup handle changed", "cgroup handle unreadable", "missing kill file",
-    "lost reply", "manager unreadable",
+    "lost reply", "manager unreadable", "origin changed",
 ])
 def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, use_pty, outcome):
     launcher_admits = outcome not in {"refused", "write failed"}
@@ -46,10 +46,17 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
     released_record = tmp_path / "released-record"
     cgroup_root = tmp_path / "cgroups"
     cgroup_root.mkdir()
+    origin = cgroup_root / "origin"
+    origin.mkdir()
     monkeypatch.setattr(work_scope, "_CGROUP_ROOT", cgroup_root)
 
     def read_handle(fd):
-        assert Path(os.readlink(f"/proc/self/fd/{fd}")).parent == cgroup_root
+        directory = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        assert directory.parent == cgroup_root
+        if directory == origin:
+            changed = outcome == "origin changed" and any(placement_dir.glob("*.json"))
+            return {"mount_id": 12, "handle_type": 254,
+                    "handle": "0400000000000000" if changed else "0300000000000000"}
         if outcome == "cgroup handle unreadable":
             raise OSError("no cgroup handle")
         return {"mount_id": 12, "handle_type": 254,
@@ -60,8 +67,11 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
     read_text = Path.read_text
 
     def read_membership(path, *args, **kwargs):
-        if path.parent.parent == Path("/proc") and path.name == "cgroup" and unit_file.exists():
-            return f"0::/{unit_file.read_text()}\n"
+        if path.parent.parent == Path("/proc") and path.name == "cgroup":
+            if unit_file.exists():
+                return f"0::/{unit_file.read_text()}\n"
+            (origin / "cgroup.procs").write_text(f"{path.parent.name}\n")
+            return "0::/origin\n"
         return read_text(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", read_membership)
@@ -196,8 +206,11 @@ os.execv(command[0], command)
             pytest.fail("launch did not report the refusal")
         assert not marker.exists()
         assert not registry._running
-    if outcome in {"write failed", "manager unreadable"}:
+    if outcome in {"write failed", "manager unreadable", "origin changed"}:
         assert not manager_log.exists(), "manager was called without a usable placement record"
+        if outcome == "origin changed":
+            record_file, = placement_dir.glob("*.json")
+            assert json.loads(record_file.read_text())["state"] == "unresolved"
     else:
         expected_log = "requested\nintent found\n"
         if outcome != "lost reply":
@@ -207,6 +220,10 @@ os.execv(command[0], command)
         receipt = json.loads(record_file.read_text())
         before_request = json.loads(request_record.read_text(encoding="utf-8"))
         assert before_request.get("expected_manager") == {"bus_id": "bus", "owner": ":1.2"}
+        assert before_request.get("origin_handle") == {
+            "mount_id": 12, "handle_type": 254, "handle": "0300000000000000",
+        }
+        assert receipt.get("origin_handle") == before_request["origin_handle"]
         assert receipt.get("expected_manager") == before_request["expected_manager"]
         assert receipt["attempt_id"] == record_file.stem
         assert receipt["version"] == 1

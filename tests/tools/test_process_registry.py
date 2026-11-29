@@ -2020,14 +2020,14 @@ class TestSystemdCgroupIsolation:
         monkeypatch.setattr("tools.work_scope_placement.socket.socketpair", lambda: (owner, launcher))
         monkeypatch.setattr("tools.work_scope_placement.ScopeBus", MagicMock())
         monkeypatch.setattr("tools.work_scope_placement.record_background_intent", lambda *args: None)
+        monkeypatch.setattr("tools.work_scope_placement.verify_background_origin", lambda *args: None)
         monkeypatch.setattr("tools.work_scope_placement.verify_background_placement", lambda *args: None)
 
     @pytest.mark.platforms("linux")
     def test_wraps_in_systemd_scope_when_supervisor_and_available(
         self, registry, monkeypatch, _gateway_identity, verified_launcher
     ):
-        """Under a supervisor with systemd-run available, the spawn argv is
-        wrapped in ``systemd-run --user --scope --unit=hermes-worker-<id>``."""
+        """Check the retained systemd-run scope arguments."""
         fake_popen, captured = self._fake_popen_capture()
 
         monkeypatch.setattr("tools.process_registry._find_shell", lambda: "/bin/bash")

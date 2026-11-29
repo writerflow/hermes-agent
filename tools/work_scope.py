@@ -146,6 +146,23 @@ class ScopeBus:
             raise ScopeVerificationError("systemd scope cgroup identity was unreadable") from exc
 
 
+def read_cgroup_member_handle(membership: str, pid: int) -> dict[str, int | str]:
+    """Identify the cgroup object that currently contains the held process."""
+    parts = membership[1:].split("/") if membership != "/" else []
+    if not membership.startswith("/") or any(part in {"", ".", ".."} for part in parts):
+        raise ScopeVerificationError("invalid source cgroup path")
+    directory = _CGROUP_ROOT.joinpath(*parts)
+    fd = os.open(directory, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        handle = _cgroup_file_handle(fd)
+        _verify_member_in_cgroup(fd, pid)
+        if not os.path.samestat(os.fstat(fd), directory.stat(follow_symlinks=False)):
+            raise ScopeVerificationError("source cgroup changed during verification")
+        return handle
+    finally:
+        os.close(fd)
+
+
 def _cgroup_file_handle(directory_fd: int) -> dict[str, int | str]:
     """Read the kernel's generation-bearing identity from the open directory."""
     # struct file_handle: unsigned length, signed type, then the opaque bytes.
