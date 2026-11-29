@@ -44,11 +44,11 @@ function hostAction(
   browser: BrowserChords
 ): KeybindActionMeta {
   if (!hostHas('browserShortcutDefaults')) {
-    return { id, category, defaults: native }
+    return { id, category, defaults: native, editableTargetPolicy: 'modified' }
   }
 
   if (isMacPlatform()) {
-    return { id, category, defaults: browser.mac ? [browser.mac] : native }
+    return { id, category, defaults: browser.mac ? [browser.mac] : native, editableTargetPolicy: 'modified' }
   }
 
   const tab = [browser.other]
