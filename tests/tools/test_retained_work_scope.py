@@ -18,6 +18,7 @@ from tools import process_registry, work_scope, work_scope_placement
     "refused", "admitted", "write failed", "birth changed", "manager changed",
     "invocation changed", "cgroup changed", "receipt write failed",
     "cgroup handle changed", "cgroup handle unreadable", "missing kill file",
+    "lost reply", "manager unreadable",
 ])
 def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, use_pty, outcome):
     launcher_admits = outcome not in {"refused", "write failed"}
@@ -41,6 +42,7 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
         placement_dir.write_text("not a directory")
     marker = tmp_path / "payload"
     manager_log = tmp_path / "manager"
+    request_record = tmp_path / "request-record"
     released_record = tmp_path / "released-record"
     cgroup_root = tmp_path / "cgroups"
     cgroup_root.mkdir()
@@ -68,7 +70,10 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
         assert not marker.exists()
         if operation == "call":
             method = args[3]
-            return [{"GetId": "bus", "GetNameOwner": ":1.9" if outcome == "manager changed" else ":1.2",
+            owner = ":1.9" if outcome == "manager changed" and manager_log.exists() else ":1.2"
+            if outcome == "manager unreadable" and method == "GetNameOwner":
+                owner = None
+            return [{"GetId": "bus", "GetNameOwner": owner,
                      "GetUnit": "/org/freedesktop/systemd1/unit/test"}[method]]
         return {"InvocationID": [2 if outcome == "invocation changed" else 1] * 16,
                 "ControlGroup": f"/{unit_file.read_text()}", "ActiveState": "active",
@@ -101,8 +106,11 @@ if {outcome != 'write failed'!r}:
     assert receipt['pid'] == os.getpid()
     assert receipt['start_time'] == int(Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19])
     assert receipt['unit'] == options[options.index('--unit') + 1] + '.scope'
+    Path({str(request_record)!r}).write_text(record_file.read_text())
     with log.open('a') as stream:
         stream.write('intent found\\n')
+if {outcome == 'lost reply'!r}:
+    sys.exit(1)
 if len(command) > 2 and command[2] == {str(Path(work_scope.__file__).resolve())!r}:
     entry = runpy.run_path(command[2])['_run_scope_launcher']
     def verify(*args, **kwargs):
@@ -188,12 +196,18 @@ os.execv(command[0], command)
             pytest.fail("launch did not report the refusal")
         assert not marker.exists()
         assert not registry._running
-    if outcome == "write failed":
-        assert not manager_log.exists(), "manager was called without a placement record"
+    if outcome in {"write failed", "manager unreadable"}:
+        assert not manager_log.exists(), "manager was called without a usable placement record"
     else:
-        assert manager_log.read_text() == "requested\nintent found\nchecked\n"
+        expected_log = "requested\nintent found\n"
+        if outcome != "lost reply":
+            expected_log += "checked\n"
+        assert manager_log.read_text(encoding="utf-8") == expected_log
         record_file, = placement_dir.glob("*.json")
         receipt = json.loads(record_file.read_text())
+        before_request = json.loads(request_record.read_text(encoding="utf-8"))
+        assert before_request.get("expected_manager") == {"bus_id": "bus", "owner": ":1.2"}
+        assert receipt.get("expected_manager") == before_request["expected_manager"]
         assert receipt["attempt_id"] == record_file.stem
         assert receipt["version"] == 1
         if verified:

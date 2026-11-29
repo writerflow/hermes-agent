@@ -2014,11 +2014,11 @@ class TestSystemdCgroupIsolation:
 
     @pytest.fixture
     def verified_launcher(self, monkeypatch):
-        # The real child handshake is covered in test_retained_work_scope.py.
         owner, launcher = MagicMock(), MagicMock()
         owner.recv.return_value = b"P"
         launcher.fileno.return_value = 12
         monkeypatch.setattr("tools.work_scope_placement.socket.socketpair", lambda: (owner, launcher))
+        monkeypatch.setattr("tools.work_scope_placement.ScopeBus", MagicMock())
         monkeypatch.setattr("tools.work_scope_placement.record_background_intent", lambda *args: None)
         monkeypatch.setattr("tools.work_scope_placement.verify_background_placement", lambda *args: None)
 

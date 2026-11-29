@@ -73,7 +73,7 @@ def verify_background_birth(pid: int, birth: int) -> None:
         raise OSError("scope launcher birth changed before release")
 
 
-def record_background_intent(pid: int, unit: str, session_id: str) -> tuple[Path, dict]:
+def record_background_intent(pid: int, unit: str, session_id: str, bus: ScopeBus) -> tuple[Path, dict]:
     """Persist the held child's origin before it requests placement."""
     proc = Path(f"/proc/{pid}")
     birth = _live_child_birth(pid)
@@ -92,6 +92,9 @@ def record_background_intent(pid: int, unit: str, session_id: str) -> tuple[Path
         "pid": pid,
         "start_time": birth,
         "origin_cgroup": origin,
+        # systemd-run still uses the well-known name. This identifies the
+        # expected recipient, not which manager actually received the request.
+        "expected_manager": {"bus_id": bus.bus_id, "owner": bus.owner},
     }
     path = get_routing_process_hermes_home() / "work-scope-placements" / f"{attempt}.json"
     _save_placement(path, data)
@@ -117,7 +120,7 @@ def _save_placement(path: Path, data: dict) -> None:
 
 
 def verify_background_placement(
-    intent: tuple[Path, dict], control: socket.socket, env: dict[str, str], deadline: float,
+    intent: tuple[Path, dict], control: socket.socket, bus: ScopeBus,
     files: ExitStack,
 ) -> ScopeControls:
     with control.makefile("rb") as stream:
@@ -129,8 +132,7 @@ def verify_background_placement(
     verify_background_birth(pid, birth)
     proc = Path(f"/proc/{pid}")
     membership = _unified_membership(proc)
-    bus_env = {k: env[k] for k in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR") if k in env}
-    bus = ScopeBus("--user", deadline, env=bus_env)
+
     controls: ScopeControls | None = None
 
     def pin_controls(fd: int) -> None:
@@ -149,7 +151,7 @@ def verify_background_placement(
     # This records launch-time placement, not a durable handle for cleanup.
     _save_placement(path, {**data, "state": "verified", "placement": placement})
     verify_background_birth(pid, birth)
-    if time.monotonic() >= deadline:
+    if time.monotonic() >= bus.deadline:
         raise OSError("scope launch deadline expired")
     return controls
 
@@ -170,10 +172,13 @@ def spawn_verified_background(name, session_id, argv, build_scope_argv, spawn, e
             launcher.close()
             if owner.recv(1) != b"P":
                 raise OSError("launcher did not reach the request gate")
-            intent = record_background_intent(proc.pid, name, session_id)
             deadline = time.monotonic() + 3
+            bus_env = {k: env[k] for k in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR") if k in env}
+            bus = ScopeBus("--user", deadline, env=bus_env)
+            intent = record_background_intent(proc.pid, name, session_id, bus)
+            bus.verify_owner()
             owner.sendall(b"S")
-            controls = verify_background_placement(intent, owner, env, deadline, files)
+            controls = verify_background_placement(intent, owner, bus, files)
             owner.sendall(b"R")
     except BaseException:
         files.close()
