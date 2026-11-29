@@ -18,7 +18,7 @@ from tools import process_registry, work_scope, work_scope_placement
     "refused", "admitted", "write failed", "birth changed", "manager changed",
     "invocation changed", "cgroup changed", "receipt write failed",
     "cgroup handle changed", "cgroup handle unreadable", "missing kill file",
-    "lost reply", "manager unreadable", "origin changed",
+    "lost reply", "manager unreadable", "origin changed", "attempt changed",
 ])
 def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, use_pty, outcome):
     launcher_admits = outcome not in {"refused", "write failed"}
@@ -101,6 +101,7 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
     manager = tmp_path / "systemd-run"
     manager.write_text(f"#!{sys.executable}\n" + f"""
 import os
+import re
 import runpy
 import sys
 from pathlib import Path
@@ -123,6 +124,8 @@ if {outcome == 'lost reply'!r}:
     sys.exit(1)
 if len(command) > 2 and command[2] == {str(Path(work_scope.__file__).resolve())!r}:
     entry = runpy.run_path(command[2])['_run_scope_launcher']
+    if {outcome == 'attempt changed'!r} and re.fullmatch('[0-9a-f]{{32}}', command[6]):
+        command[6] = '0' * 32
     def verify(*args, **kwargs):
         assert not Path({str(marker)!r}).exists()
         assert 'INVOCATION_ID' not in os.environ

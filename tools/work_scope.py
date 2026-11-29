@@ -208,22 +208,24 @@ def scoped_payload(name: str, command: list[str]) -> list[str]:
     return [*probe_payload(name), *command]
 
 
-def held_scope_payload(name: str, control_fd: int, command: list[str], *, report_placement: bool = False) -> list[str]:
-    option = "--report-placement-fd" if report_placement else "--control-fd"
-    return [*probe_payload(name), option, str(control_fd), *command]
+def held_scope_payload(name: str, control_fd: int, command: list[str], *, attempt: str | None = None) -> list[str]:
+    gate = ["--control-fd", str(control_fd)] if attempt is None else ["--report-placement-fd", str(control_fd), attempt]
+    return [*probe_payload(name), *gate, *command]
 
 
-def before_scope_payload(control_fd: int, command: list[str]) -> list[str]:
-    return [*probe_payload("--before-scope"), str(control_fd), *command]
+def before_scope_payload(control_fd: int, attempt: str, command: list[str]) -> list[str]:
+    return [*probe_payload("--before-scope"), str(control_fd), attempt, *command]
 
 
-def _run_before_scope(control_fd: int, command: list[str]) -> int:
+def _run_before_scope(control_fd: int, attempt: str, command: list[str]) -> int:
     try:
         with socket.socket(fileno=control_fd) as control:
             control.settimeout(3)
             control.sendall(b"P")
-            if control.recv(1) != b"S":
-                return 1
+            authorization = b"S" + attempt.encode("ascii")
+            with control.makefile("rb") as stream:
+                if stream.read(len(authorization)) != authorization:
+                    return 1
             # Keep the same PID and private socket through systemd-run and
             # on to the post-placement launcher. That launcher closes it.
             os.execvpe(command[0], command, os.environ)  # windows-footgun: ok — Linux systemd entry point
@@ -254,12 +256,15 @@ def _run_scope_launcher(name: str, command: list[str]) -> int:
                     name, expected_invocation=invocation, require_handle=command[0] == "--report-placement-fd",
                 )
                 if command[0] == "--report-placement-fd":
-                    control.sendall(json.dumps(asdict(observed)).encode("ascii") + b"\n")
+                    report = {"attempt_id": command[2], "placement": asdict(observed)}
+                    control.sendall(json.dumps(report).encode("ascii") + b"\n")
+                    payload = command[3:]
                 else:
                     control.sendall(b"V")
+                    payload = command[2:]
                 if control.recv(1) != b"R":
                     return 1
-            command = command[2:]
+            command = payload
         else:
             _verify_scope_launch(name, expected_invocation=invocation)
         if command:
@@ -270,6 +275,6 @@ def _run_scope_launcher(name: str, command: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 4 and sys.argv[1] == "--before-scope":
-        sys.exit(_run_before_scope(int(sys.argv[2]), sys.argv[3:]))
+    if len(sys.argv) >= 5 and sys.argv[1] == "--before-scope":
+        sys.exit(_run_before_scope(int(sys.argv[2]), sys.argv[3], sys.argv[4:]))
     sys.exit(_run_scope_launcher(sys.argv[1], sys.argv[2:]) if len(sys.argv) >= 2 else 1)

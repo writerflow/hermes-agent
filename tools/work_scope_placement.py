@@ -73,12 +73,12 @@ def verify_background_birth(pid: int, birth: int) -> None:
         raise OSError("scope launcher birth changed before release")
 
 
-def record_background_intent(pid: int, unit: str, session_id: str, bus: ScopeBus) -> tuple[Path, dict]:
+def record_background_intent(pid: int, unit: str, session_id: str, bus: ScopeBus, attempt: str) -> tuple[Path, dict]:
     """Persist the held child's origin before it requests placement."""
     proc = Path(f"/proc/{pid}")
     birth = _live_child_birth(pid)
     origin = _unified_membership(proc)
-    attempt = uuid.uuid4().hex
+
     data = {
         "version": 1,
         "attempt_id": attempt,
@@ -138,6 +138,9 @@ def verify_background_placement(
     if not report.endswith(b"\n"):
         raise OSError("launcher did not confirm placement")
     path, data = intent
+    message = json.loads(report)
+    if not isinstance(message, dict) or message.get("attempt_id") != data["attempt_id"]:
+        raise OSError("launcher reported a different placement attempt")
     pid, birth = data["pid"], data["start_time"]
     verify_background_birth(pid, birth)
     proc = Path(f"/proc/{pid}")
@@ -153,7 +156,7 @@ def verify_background_placement(
                                        pin_controls=pin_controls))
     if controls is None:
         raise OSError("scope controls were not pinned")
-    if json.loads(report) != placement:
+    if message.get("placement") != placement:
         raise OSError("owner and launcher scope observations differed")
     if os.readlink(proc / "ns/pid") != data["pid_namespace"] or proc.stat().st_uid != data["uid"]:
         raise OSError("scope launcher identity changed before release")
@@ -169,15 +172,16 @@ def verify_background_placement(
 def spawn_verified_background(name, session_id, argv, build_scope_argv, spawn, env, kwargs):
     """Hold the child until its original scope controls and receipt are ready."""
     files = ExitStack()
+    attempt = uuid.uuid4().hex
     try:
         owner, launcher = socket.socketpair()
         with owner, launcher:
             scoped = build_scope_argv(
-                held_scope_payload(name, launcher.fileno(), argv, report_placement=True), unit_suffix=session_id,
+                held_scope_payload(name, launcher.fileno(), argv, attempt=attempt), unit_suffix=session_id,
             )
             scoped[1:1] = ["--property", f"OOMPolicy={OOM_POLICY}"]
             owner.settimeout(3)
-            pending = before_scope_payload(launcher.fileno(), scoped)
+            pending = before_scope_payload(launcher.fileno(), attempt, scoped)
             proc = spawn(pending, env=env, pass_fds=(launcher.fileno(),), **kwargs)
             launcher.close()
             if owner.recv(1) != b"P":
@@ -185,10 +189,10 @@ def spawn_verified_background(name, session_id, argv, build_scope_argv, spawn, e
             deadline = time.monotonic() + 3
             bus_env = {k: env[k] for k in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR") if k in env}
             bus = ScopeBus("--user", deadline, env=bus_env)
-            intent = record_background_intent(proc.pid, name, session_id, bus)
+            intent = record_background_intent(proc.pid, name, session_id, bus, attempt)
             bus.verify_owner()
             verify_background_origin(intent)
-            owner.sendall(b"S")
+            owner.sendall(b"S" + attempt.encode("ascii"))
             controls = verify_background_placement(intent, owner, bus, files)
             owner.sendall(b"R")
     except BaseException:

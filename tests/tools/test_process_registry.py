@@ -2049,7 +2049,7 @@ class TestSystemdCgroupIsolation:
         ):
             session = registry.spawn_local("echo hello", cwd="/tmp")
 
-        argv = captured["argv"][5:]  # after the held starter
+        argv = captured["argv"][6:]  # after the held starter
         assert argv[0] == "/usr/bin/systemd-run", argv
         assert "--user" in argv
         assert "--scope" in argv
@@ -2296,7 +2296,7 @@ class TestSystemdCgroupIsolation:
             patch.object(registry, "_write_checkpoint"):
             session = registry.spawn_local("codex", cwd="/tmp", use_pty=True)
 
-        argv = pty_spawn.call_args.args[0][5:]  # after the held starter
+        argv = pty_spawn.call_args.args[0][6:]  # after the held starter
         assert argv[0] == "/usr/bin/systemd-run"
         assert "--scope" in argv
         assert "--unit" in argv
