@@ -64,6 +64,47 @@ def test_stop_leaves_receipts_alone_when_inventory_moves(monkeypatch, tmp_path):
     assert (moved / receipt.name).read_text() == data
 
 
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("route", ["stop", "checkpoint", "standalone"])
+def test_background_lifecycle_waits_for_transition(tmp_path, monkeypatch, route):
+    monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "host-locks"))
+    monkeypatch.setattr(work_scope_placement, "get_routing_process_hermes_home", lambda: tmp_path)
+    records = tmp_path / "work-scope-placements"
+    attempt, session, unit = "a" * 32, "proc_fixture", "hermes-worker-proc_fixture.scope"
+    receipt = records / f"{attempt}.json"
+    with ExitStack() as files:
+        directory = work_scope_placement._lock_background_admission(records, files)
+        work_scope_placement._lock_background_attempt(Path(receipt.name), files, create=True, directory=directory)
+    data = {"version": 1, "role": "background_tool", "attempt_id": attempt,
+            "boot_id": work_scope_placement._boot_id(), "session_id": session, "unit": unit,
+            "original_cgroup": {"identity": {}}}
+    receipt.write_text(json.dumps(data))
+    observed = []
+    monkeypatch.setattr(work_scope_placement, "_observe_saved_object",
+                        lambda _identity, unit, _deadline: observed.append(unit) or [])
+    entry = {"scope_placement_id": attempt, "session_id": session, "systemd_unit": unit}
+
+    def act():
+        if route == "stop":
+            work_scope_placement.request_background_drain(attempt, session, unit)
+        elif route == "checkpoint":
+            work_scope_placement.observe_checkpoint_scope(entry, time.monotonic() + 3)
+        else:
+            work_scope_placement.observe_standalone_scopes(set(), time.monotonic() + 3)
+
+    with ExitStack() as files:
+        work_scope_placement.lock_scope_transition(files, exclusive=True)
+        act()
+        assert json.loads(receipt.read_bytes()) == data
+        assert observed == []
+    act()
+    if route == "stop":
+        assert json.loads(receipt.read_bytes()) == {**data, "drain_pending": True}
+    else:
+        assert observed == [unit]
+        assert json.loads(receipt.read_bytes()) == data
+
+
 def _assert_moved_inventory(outcome, records):
     if outcome == "inventory moved":
         assert not list(records.glob("*.json")), "wrote an intent into an unchecked directory"

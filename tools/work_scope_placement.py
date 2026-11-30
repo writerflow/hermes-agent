@@ -199,6 +199,7 @@ def request_background_drain(attempt: str, session_id: str, unit: str) -> None:
     name = f"{attempt}.json"
     try:
         with ExitStack() as files:
+            lock_scope_transition(files, exclusive=False)
             directory = _lock_background_admission(records, files, initialize=False)
             _lock_background_attempt(Path(name), files, directory=directory)
             data = _read_scope_receipt(attempt, directory)
@@ -649,9 +650,11 @@ def _observe_scope_receipt(attempt: str, deadline: float, *, entry: dict | None 
     try:
         with ExitStack() as files:
             if inventory is None:
+                lock_scope_transition(files, exclusive=False)
                 records = get_routing_process_hermes_home() / "work-scope-placements"
                 directory = _lock_background_admission(records, files, initialize=False)
             else:
+                # Standalone scanning already holds the transition and inventory locks.
                 records, directory = inventory
             # Use the same inventory directory for the lock and the receipt.
             # A missing lock cannot be recreated by a successor.
@@ -698,6 +701,7 @@ def observe_standalone_scopes(linked: set[str], deadline: float) -> None:
     path = get_routing_process_hermes_home() / "work-scope-placements"
     try:
         with ExitStack() as files:
+            lock_scope_transition(files, exclusive=False)
             directory = _lock_background_admission(path, files, initialize=False)
             for item in files.enter_context(os.scandir(directory)):
                 if time.monotonic() >= deadline:
