@@ -1363,12 +1363,14 @@ def _prepare_checkout_for_update(
             git_cmd, branch, current_branch, switch_branch=switch_branch,
             _windows_gateway_resume=_windows_gateway_resume)
 
+    checked_local_tip = None
+    local_branch_ref = f"refs/heads/{branch}"
     if sys.platform == "linux" and not release_tag and not in_place_update and current_branch != branch:
         # CP0 can visit the local tip before CP1 moves to the fetched target.
         # Refuse that intermediate rollback before stashing or pausing anything.
-        local_tip = _resolved_commit(git_cmd, f"refs/heads/{branch}")
-        if local_tip:
-            _refuse_before_commit_point(git_cmd, local_tip, _windows_gateway_resume)
+        checked_local_tip = _resolved_commit(git_cmd, local_branch_ref)
+        if checked_local_tip:
+            _refuse_before_commit_point(git_cmd, checked_local_tip, _windows_gateway_resume)
 
     if not release_tag and not in_place_update and current_branch == "HEAD" != branch:
         print(f"  ⚠ Currently on detached HEAD — switching to {branch} for update...")
@@ -1394,10 +1396,14 @@ def _prepare_checkout_for_update(
         # The switch (or its -B fallback) is this update's first tree write: bind both commits first,
         # on the POSIX pause's baseline (its refusal, sticky, reaches the switch's arm_commit_point).
         _posix_pause.pause_at_commit_point()
-        with _checkout_move(_windows_gateway_resume, *(_resolved_commit(git_cmd, ref) for ref in (
-                f"refs/heads/{branch}", f"origin/{branch}"))):
-            track_result = _switch_branch_at_commit_point(
-                git_cmd, branch, target_ref, pre=moved_from_sha, stash=auto_stash_ref)
+        local_tip = _resolved_commit(git_cmd, local_branch_ref)
+        if checked_local_tip is not None and local_tip != checked_local_tip:
+            track_result = subprocess.CompletedProcess(
+                _REF_MOVED, 1, "", f"'{branch}' changed while preparing the switch; re-run `hermes update`")
+        else:
+            with _checkout_move(_windows_gateway_resume, local_tip, _resolved_commit(git_cmd, f"origin/{branch}")):
+                track_result = _switch_branch_at_commit_point(
+                    git_cmd, branch, target_ref, pre=moved_from_sha, stash=auto_stash_ref)
         if track_result.returncode != 0:
             _exit_after_failed_branch_switch(
                 git_cmd, branch, track_result, auto_stash_ref, gw_input_fn, _windows_gateway_resume)

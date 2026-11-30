@@ -175,6 +175,29 @@ def test_parked_checkout_checks_local_branch_before_pausing(source, monkeypatch,
         assert "cannot close background scope admission across this host" in capsys.readouterr().out
 
 
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("initial_branch", [True, False], ids=["moved-tip", "new-branch"])
+def test_parked_checkout_refuses_a_branch_changed_during_pause(source, monkeypatch, initial_branch):
+    git(source.root, "switch", "-c", "parked")
+    if not initial_branch:
+        git(source.root, "branch", "-D", "main")
+    git(source.root.parent / "origin", "commit", "--allow-empty", "-qm", "forward update")
+    older = git(source.root, "rev-parse", "HEAD^")
+
+    def move_branch():
+        git(source.root, "update-ref", "refs/heads/main", older)
+
+    monkeypatch.setattr(update_cmd._posix_pause, "pause_at_commit_point", move_branch)
+    with pytest.raises(SystemExit) as stopped:
+        update_cmd._cmd_update_impl(source.parser.parse_args(["update", "--branch", "main", "--yes"]), False)
+
+    assert stopped.value.code == 1
+    assert git(source.root, "rev-parse", "HEAD") == source.installed
+    assert git(source.root, "branch", "--show-current") == "parked"
+    assert git(source.root, "rev-parse", "refs/heads/main") == older
+    assert source.completed == []
+
+
 def test_an_explicit_branch_to_a_pre_runtime_commit_is_still_refused(source, monkeypatch, capsys):
     _ledgered(source.home)
 
