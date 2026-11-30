@@ -1151,3 +1151,74 @@ def test_recovery_checks_saved_job_without_retrying(monkeypatch, tmp_path, caplo
     )
     assert not checkpoint.exists()
     assert json.loads(receipt.read_text()) == data
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("case,closed", [
+    ("not sent", "not sent"), ("job done", "job done"),
+    ("job failed", None), ("wrong attempt", None), ("wrong manager", None),
+    ("manager rejected", None), ("job and rejection", None), ("job despite no send", None),
+    ("wrong closure", None), ("no drain request", None),
+])
+def test_recovery_checks_stop_receipt(monkeypatch, tmp_path, caplog, case, closed):
+    attempt = "a" * 32
+    unit = "hermes-worker-proc_fixture.scope"
+    manager = {"bus_id": "bus-fixture", "owner": ":1.7"}
+    binding = {**manager, "attempt_id": attempt, "unit": unit}
+    data = {
+        "version": 1, "attempt_id": attempt, "session_id": "proc_fixture",
+        "unit": unit, "state": "unresolved", "role": "background_tool",
+        "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        "expected_manager": manager, "request_may_have_run": case not in {"not sent", "job despite no send"},
+    }
+    if case not in {"not sent", "manager rejected"}:
+        data["job"] = {**binding, "path": "/org/freedesktop/systemd1/job/17", "result": "done"}
+        data["job"].update({
+            "job failed": {"result": "failed"}, "wrong attempt": {"attempt_id": "b" * 32},
+            "wrong manager": {"owner": ":1.8"},
+        }.get(case, {}))
+    if case in {"manager rejected", "job and rejection"}:
+        data["manager_rejection"] = binding
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    receipt = tmp_path / "work-scope-placements" / f"{attempt}.json"
+    with ExitStack() as files:
+        work_scope_placement._lock_background_admission(receipt.parent, files)
+    receipt.with_suffix(".lock").touch()
+    receipt.write_text(json.dumps(data))
+
+    def unexpected_operation(*args, **kwargs):
+        pytest.fail("Stop and recovery must not contact systemd")
+
+    checkpoint = tmp_path / "processes.json"
+    monkeypatch.setattr(process_registry, "_checkpoint_path", lambda: checkpoint)
+    monkeypatch.setattr(process_registry, "_stop_systemd_unit", unexpected_operation)
+    monkeypatch.setattr(work_scope_placement, "ScopeBus", unexpected_operation)
+
+    if case not in {"wrong closure", "no drain request"}:
+        work_scope_placement.request_background_drain(attempt, "proc_fixture", unit)
+        data["drain_pending"] = True
+        if closed:
+            data["placement_request_closed"] = closed
+        assert json.loads(receipt.read_bytes()) == data
+
+    if not closed:
+        # A closure label alone cannot substitute for the underlying evidence.
+        if case == "wrong closure":
+            data["drain_pending"] = True
+        data["placement_request_closed"] = "not sent" if case == "wrong closure" else "job done"
+        receipt.write_text(json.dumps(data))
+    saved = receipt.read_bytes()
+
+    with caplog.at_level("INFO", logger="tools.work_scope_placement"):
+        assert process_registry.ProcessRegistry().recover_from_checkpoint() == 0
+    message = (f"placement request closed ({closed}); checkpoint retained" if closed
+               else "placement closure record is invalid; checkpoint retained")
+    assert any(attempt in msg and message in msg for msg in caplog.messages)
+    assert receipt.read_bytes() == saved
+    assert not checkpoint.exists()
+    with pytest.raises(OSError, match="previous background scope placement is unresolved"):
+        work_scope_placement.spawn_verified_background(
+            "replacement.scope", "replacement", ["unused"], 64, "unused",
+            lambda *args, **kwargs: pytest.fail("replacement reached spawn"), {}, {},
+        )

@@ -717,6 +717,12 @@ def _observe_locked_scope(attempt: str, inventory: tuple[Path, int], entry: dict
         raise ValueError("scope receipt does not match the attempt and boot")
     if entry is not None and (data["session_id"] != entry["session_id"] or data["unit"] != entry["systemd_unit"]):
         raise ValueError("scope receipt does not match the checkpoint")
+    if "placement_request_closed" in data:
+        closure = _unreleased_request_closure(data)
+        if closure is None or data.get("drain_pending") is not True or data["placement_request_closed"] != closure:
+            logger.info("Scope attempt %s: placement closure record is invalid; checkpoint retained", attempt)
+            return
+        logger.info("Scope attempt %s: placement request closed (%s); checkpoint retained", attempt, closure)
     if (request_hold := _background_request_hold(data)) is not None:
         logger.info("Scope attempt %s: %s; checkpoint retained", attempt, request_hold)
         return
