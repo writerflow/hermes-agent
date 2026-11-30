@@ -43,6 +43,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import select
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -346,6 +347,58 @@ def run_git(git_cmd: Sequence[str], args: Sequence[str], **kwargs) -> subprocess
         # local mutator holds the lock fd and finishes its write if the owner dies, as on Linux.
         return _run_owner_watched(argv, _custody_kwargs(mutator, kwargs), watch_owner=not mutator)
     return run(argv, inherit_lock=mutator, **kwargs)
+
+
+@contextlib.contextmanager
+def verified_branch_ref(git_cmd, root, ref, commit):
+    """Hold Git's verification lock until the Linux checkout child is done.
+
+    The child inherits the writer end so owner loss cannot release the ref while
+    checkout is still running. EOF aborts the transaction without writing the ref.
+    """
+    env = {key: val for key, val in os.environ.items() if key not in _GIT_LOCATION_ENV}
+    try:
+        process = subprocess.Popen(
+            git_argv(git_cmd, ["update-ref", "--stdin", "-z"]), cwd=root, env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            pass_fds=_lock_fds(True), start_new_session=True,
+        )
+    except OSError:
+        yield None
+        return
+
+    writer, reader = process.stdin, process.stdout
+    assert writer is not None and reader is not None  # both were opened with PIPE
+
+    def acknowledged(request, response):
+        writer.write(request)
+        writer.flush()
+        return bool(select.select([reader], [], [], 5)[0]) and (
+            os.read(reader.fileno(), 64) == response
+        )
+
+    ready = False
+    try:
+        try:
+            ready = acknowledged(b"start\0", b"start: ok\n") and acknowledged(
+                b"option no-deref\0verify " + os.fsencode(ref) + b"\0"
+                + commit.encode("ascii") + b"\0prepare\0", b"prepare: ok\n",
+            )
+        except OSError:
+            ready = False
+        yield writer.fileno() if ready else None
+    finally:
+        with contextlib.suppress(OSError):
+            writer.close()
+        try:
+            # A checkout interrupted in the parent may still own the writer.
+            # Do not kill a prepared transaction while that child can move HEAD.
+            process.wait(timeout=None if ready else 5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        finally:
+            reader.close()
 
 
 # git without the lock fd (a fetch's network half must not hold it, m3) dies with its owner: on

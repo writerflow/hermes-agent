@@ -22,6 +22,7 @@ from hermes_cli._subprocess_compat import no_prompt_git_kwargs as _no_prompt_git
 from hermes_cli.config import get_hermes_home
 from hermes_cli import update_handoff as _update_handoff
 from hermes_cli.update_cmd_common import _best_effort, _record_stop
+from hermes_cli.update_custody import verified_branch_ref
 # Captured BEFORE a checkout swap: parent transport/lifecycle never imports new code.
 from hermes_cli.update_completion import run_completion
 from hermes_cli.update_channel import adopt_retired_channel
@@ -262,7 +263,7 @@ def _record_snapshot_stage(args, snapshot_id) -> None:
 
 
 
-def _git_run(git_cmd, args, cwd=None, *, check=False, network=False):
+def _git_run(git_cmd, args, cwd=None, *, check=False, network=False, pass_fds=()):
     """Run git capturing utf-8 text (default cwd: checkout); ``network=True`` disables the
     terminal prompt so an HTTP 401 fails fast instead of hanging, and bounds the wait.
 
@@ -273,6 +274,8 @@ def _git_run(git_cmd, args, cwd=None, *, check=False, network=False):
     # calls, so layer them instead of passing the keyword twice.
     spawn_kwargs = {"timeout": NETWORK_GIT_TIMEOUT_SECONDS, **_no_prompt_git_kwargs()} if network else {}
     spawn_kwargs.setdefault("creationflags", windows_hide_flags())
+    if pass_fds:
+        spawn_kwargs["pass_fds"] = pass_fds
     from hermes_cli.update_custody import run_git
 
     # The one custody policy (R2): local mutators keep the update's checkout lock fd, network
@@ -1164,7 +1167,31 @@ _ARM_REFUSED = ["arm_commit_point"]
 _REF_MOVED = ["ref_moved"]
 
 
-def _switch_branch_at_commit_point(git_cmd, branch, target_ref, *, pre, stash):
+def _checkout_checked_branch(git_cmd, branch, local, target):
+    ref = f"refs/heads/{branch}"
+    changed = subprocess.CompletedProcess(
+        _REF_MOVED, 1, "", f"Could not hold '{branch}' at the checked tip; re-run `hermes update`",
+    )
+    if branch.startswith("-"):
+        return changed, None
+    if not local:
+        # An empty old value requires this ref not to exist, including if another
+        # Git process has created it since preflight. Never use checkout -B here.
+        created = _git_run(git_cmd, ["update-ref", "--no-deref", ref, target, ""])
+        if created.returncode:
+            return changed, None
+    with verified_branch_ref(git_cmd, _m().PROJECT_ROOT, ref, target) as fd:
+        if fd is None:
+            return changed, None
+        # A symbolic branch would allow another ref to move under our lock.
+        if _git_run(git_cmd, ["symbolic-ref", "-q", ref]).returncode != 1:
+            return changed, None
+        result = _git_run(git_cmd, ["switch", "--no-guess", branch], pass_fds=(fd,))
+        landed = _landed_off_target(git_cmd, target, merged=False) if result.returncode == 0 else None
+        return result, landed
+
+
+def _switch_branch_at_commit_point(git_cmd, branch, target_ref, *, pre, stash, checked=None):
     """CP0: switch the parked checkout to *branch* under the interrupted-pull marker and the armed
     obligations, so a kill mid-switch is restored by the next launch like a killed pull."""
     root = _m().PROJECT_ROOT
@@ -1172,13 +1199,15 @@ def _switch_branch_at_commit_point(git_cmd, branch, target_ref, *, pre, stash):
     def resolve(ref):
         return (_git_run(git_cmd, ["rev-parse", "-q", "--verify", f"{ref}^{{commit}}"]).stdout or "").strip()
 
-    # --no-guess: with no local *branch* git would otherwise create it from origin/<branch> and
-    # rewrite the tree while this loop believed the checkout could not move.
-    # The -B form names the resolved commit, never the ref (review O2); the local-branch form must
-    # name the branch to attach HEAD to it, so its landing is verified against the armed commit.
-    local, remote = resolve(f"refs/heads/{branch}"), resolve(f"origin/{branch}")
-    attempts = [(["checkout", "--no-guess", branch], local),
-                (["checkout", "-B", branch, remote or f"origin/{branch}"], remote)]
+    if checked is not None:
+        local, target = checked
+        attempts = [(None, target)]
+    else:
+        # Legacy path: --no-guess prevents an unarmed checkout of the remote tip.
+        # Its fallback names the resolved commit, never the remote ref (review O2).
+        local, remote = resolve(f"refs/heads/{branch}"), resolve(f"origin/{branch}")
+        attempts = [(["checkout", "--no-guess", branch], local),
+                    (["checkout", "-B", branch, remote or f"origin/{branch}"], remote)]
     result = None
     for args, target in attempts:
         if not target:
@@ -1192,7 +1221,11 @@ def _switch_branch_at_commit_point(git_cmd, branch, target_ref, *, pre, stash):
         if refused:  # nothing moved: the caller restores the autostash and exits
             return subprocess.CompletedProcess(_ARM_REFUSED, 1, "", refused)
         try:
-            result = _git_run(git_cmd, args)
+            if checked is not None:
+                result, landed = _checkout_checked_branch(git_cmd, branch, local, target)
+            else:
+                result = _git_run(git_cmd, args)
+                landed = _landed_off_target(git_cmd, target, merged=False) if result.returncode == 0 else None
         except KeyboardInterrupt:
             raise
         except BaseException:
@@ -1201,7 +1234,7 @@ def _switch_branch_at_commit_point(git_cmd, branch, target_ref, *, pre, stash):
             else:
                 _commit.owe_restore_of(root, pre)
             raise
-        if result.returncode == 0 and (landed := _landed_off_target(git_cmd, target, merged=False)) is not None:
+        if landed is not None:
             # The branch moved between its resolution and the checkout: the tree is whole at a commit
             # the debt does not name. Settled like a failed move: the debt follows the landed HEAD.
             print(f"  ✗ The branch moved to {landed[:10]} after {target[:10]} was selected.")
@@ -1363,14 +1396,19 @@ def _prepare_checkout_for_update(
             git_cmd, branch, current_branch, switch_branch=switch_branch,
             _windows_gateway_resume=_windows_gateway_resume)
 
-    checked_local_tip = None
+    checked_switch = None
     local_branch_ref = f"refs/heads/{branch}"
     if sys.platform == "linux" and not release_tag and not in_place_update and current_branch != branch:
         # CP0 can visit the local tip before CP1 moves to the fetched target.
         # Refuse that intermediate rollback before stashing or pausing anything.
-        checked_local_tip = _resolved_commit(git_cmd, local_branch_ref)
-        if checked_local_tip:
-            _refuse_before_commit_point(git_cmd, checked_local_tip, _windows_gateway_resume)
+        local_tip = _resolved_commit(git_cmd, local_branch_ref)
+        checkout_tip = local_tip or _resolved_commit(git_cmd, target_ref)
+        if not checkout_tip:
+            print(f"✗ Could not resolve the checkout target for '{branch}'.")
+            _record_stop("branch_missing")
+            sys.exit(1)
+        _refuse_before_commit_point(git_cmd, checkout_tip, _windows_gateway_resume)
+        checked_switch = (local_tip, checkout_tip)
 
     if not release_tag and not in_place_update and current_branch == "HEAD" != branch:
         print(f"  ⚠ Currently on detached HEAD — switching to {branch} for update...")
@@ -1397,13 +1435,13 @@ def _prepare_checkout_for_update(
         # on the POSIX pause's baseline (its refusal, sticky, reaches the switch's arm_commit_point).
         _posix_pause.pause_at_commit_point()
         local_tip = _resolved_commit(git_cmd, local_branch_ref)
-        if checked_local_tip is not None and local_tip != checked_local_tip:
+        if checked_switch is not None and local_tip != checked_switch[0]:
             track_result = subprocess.CompletedProcess(
                 _REF_MOVED, 1, "", f"'{branch}' changed while preparing the switch; re-run `hermes update`")
         else:
             with _checkout_move(_windows_gateway_resume, local_tip, _resolved_commit(git_cmd, f"origin/{branch}")):
                 track_result = _switch_branch_at_commit_point(
-                    git_cmd, branch, target_ref, pre=moved_from_sha, stash=auto_stash_ref)
+                    git_cmd, branch, target_ref, pre=moved_from_sha, stash=auto_stash_ref, checked=checked_switch)
         if track_result.returncode != 0:
             _exit_after_failed_branch_switch(
                 git_cmd, branch, track_result, auto_stash_ref, gw_input_fn, _windows_gateway_resume)

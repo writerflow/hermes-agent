@@ -198,6 +198,60 @@ def test_parked_checkout_refuses_a_branch_changed_during_pause(source, monkeypat
     assert source.completed == []
 
 
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("branch_exists", [True, False], ids=["existing", "missing"])
+def test_parked_checkout_preserves_the_checked_branch_at_switch(source, monkeypatch, branch_exists):
+    git(source.root, "switch", "-c", "parked")
+    if not branch_exists:
+        git(source.root, "branch", "-D", "main")
+    older = git(source.root, "rev-parse", "HEAD^")
+    monkeypatch.setattr(update_cmd._posix_pause, "pause_at_commit_point", lambda: None)
+    run = update_cmd._git_run
+    attempts = []
+
+    def run_with_other_writer(git_cmd, args, *a, **kw):
+        taking_branch = args[0] in {"checkout", "switch"} or args[:2] == ["update-ref", "--no-deref"]
+        if taking_branch and not attempts:
+            result = subprocess.run(
+                ["git", "update-ref", "refs/heads/main", older],
+                cwd=source.root, capture_output=True, text=True, timeout=5,
+            )
+            attempts.append(result.returncode)
+        return run(git_cmd, args, *a, **kw)
+
+    monkeypatch.setattr(update_cmd, "_git_run", run_with_other_writer)
+    args = source.parser.parse_args(["update", "--branch", "main", "--yes"])
+    if branch_exists:
+        update_cmd._cmd_update_impl(args, False)
+        assert attempts and attempts[0] != 0
+        assert git(source.root, "branch", "--show-current") == "main"
+        assert git(source.root, "rev-parse", "HEAD") == source.installed
+        git(source.root, "update-ref", "refs/heads/main", source.installed)  # lock released
+    else:
+        with pytest.raises(SystemExit) as stopped:
+            update_cmd._cmd_update_impl(args, False)
+        assert stopped.value.code == 1
+        assert attempts == [0]
+        assert git(source.root, "branch", "--show-current") == "parked"
+        assert git(source.root, "rev-parse", "HEAD") == source.installed
+        assert git(source.root, "rev-parse", "refs/heads/main") == older
+        assert source.completed == []
+
+
+@pytest.mark.platforms("linux")
+def test_parked_checkout_creates_a_missing_branch_at_the_fetched_tip(source, monkeypatch):
+    git(source.root, "switch", "-c", "parked")
+    git(source.root, "branch", "-D", "main")
+    monkeypatch.setattr(update_cmd._posix_pause, "pause_at_commit_point", lambda: None)
+    args = source.parser.parse_args(["update", "--branch", "main", "--yes"])
+
+    update_cmd._cmd_update_impl(args, False)
+
+    assert git(source.root, "branch", "--show-current") == "main"
+    assert git(source.root, "rev-parse", "HEAD") == source.installed
+    assert len(source.completed) == 1
+
+
 def test_an_explicit_branch_to_a_pre_runtime_commit_is_still_refused(source, monkeypatch, capsys):
     _ledgered(source.home)
 
