@@ -689,6 +689,11 @@ def _observe_locked_scope(attempt: str, inventory: tuple[Path, int], entry: dict
     if (request_hold := _background_request_hold(data)) is not None:
         logger.info("Scope attempt %s: %s; checkpoint retained", attempt, request_hold)
         return
+    if "manager_rejection" in data:
+        hold = ("manager rejected placement; admission closure unproved" if _matches_saved_rejection(data)
+                else "manager rejection record is invalid or conflicts with placement evidence")
+        logger.info("Scope attempt %s: %s; checkpoint retained", attempt, hold)
+        return
     # A current unit or a missing job cannot establish what happened to
     # this request. Use only the result captured on the launch connection.
     job = data.get("job")
@@ -714,6 +719,22 @@ def _background_request_hold(data: dict) -> str | None:
     if data["state"] != "unresolved" or {"job", "original_cgroup", "placement", "manager_rejection"} & data.keys():
         return "request record conflicts with placement evidence"
     return "launcher was not authorized to request placement"
+
+
+def _matches_saved_rejection(data: dict) -> bool:
+    # The writer saves a rejection before any job or cgroup evidence. A
+    # matching error reply is not proof that the manager had no side effects.
+    if (data.get("request_may_have_run") is not True or data["state"] != "unresolved"
+            or {"job", "original_cgroup", "placement"} & data.keys()):
+        return False
+    manager = data.get("expected_manager")
+    if not isinstance(manager, dict) or manager.keys() != {"bus_id", "owner"}:
+        return False
+    bus_id, owner, unit = manager["bus_id"], manager["owner"], data.get("unit")
+    return (isinstance(bus_id, str) and bool(bus_id)
+            and isinstance(owner, str) and owner.startswith(":")
+            and isinstance(unit, str) and unit.endswith(".scope")
+            and data["manager_rejection"] == {**manager, "unit": unit, "attempt_id": data["attempt_id"]})
 
 
 def observe_checkpoint_scope(entry: dict, deadline: float) -> None:

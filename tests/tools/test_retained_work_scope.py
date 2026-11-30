@@ -897,7 +897,12 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize("change", ["none", "missing job", "wrong attempt", "wrong owner",
                                      "wrong unit", "wrong bus", "bad path", "no result",
-                                     "not sent", "may have sent", "job despite no send", "bad request record"])
+                                     "not sent", "may have sent", "job despite no send", "bad request record",
+                                     "rejected", "rejection wrong attempt", "rejection wrong owner",
+                                     "rejection wrong bus", "rejection wrong unit", "rejection malformed",
+                                     "rejection without send record", "rejection despite no send",
+                                     "rejection with job", "rejection with cgroup", "rejection with placement",
+                                     "rejection after placement"])
 def test_recovery_checks_saved_job_without_retrying(monkeypatch, tmp_path, caplog, change):
     attempt = "a" * 32
     unit = "hermes-worker-proc_fixture.scope"
@@ -908,7 +913,23 @@ def test_recovery_checks_saved_job_without_retrying(monkeypatch, tmp_path, caplo
         "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
         "expected_manager": manager,
     }
-    if change not in {"missing job", "not sent", "may have sent"}:
+    has_rejection = change == "rejected" or change.startswith("rejection ")
+    if has_rejection:
+        rejection = {**manager, "unit": unit, "attempt_id": attempt}
+        rejection.update({
+            "rejection wrong attempt": {"attempt_id": "b" * 32}, "rejection wrong owner": {"owner": ":1.8"},
+            "rejection wrong bus": {"bus_id": "other-bus"}, "rejection wrong unit": {"unit": "other.scope"},
+        }.get(change, {}))
+        data["manager_rejection"] = [] if change == "rejection malformed" else rejection
+        if change != "rejection without send record":
+            data["request_may_have_run"] = change != "rejection despite no send"
+        if change == "rejection with cgroup":
+            data["original_cgroup"] = {"identity": {}}
+        if change == "rejection with placement":
+            data["placement"] = {}
+        if change == "rejection after placement":
+            data["state"] = "verified"
+    if (not has_rejection and change not in {"missing job", "not sent", "may have sent"}) or change == "rejection with job":
         job = {**manager, "unit": unit, "attempt_id": attempt,
                "path": "/org/freedesktop/systemd1/job/17", "result": "done"}
         job.update({
@@ -942,9 +963,14 @@ def test_recovery_checks_saved_job_without_retrying(monkeypatch, tmp_path, caplo
         "job despite no send": "request record conflicts with placement evidence",
         "bad request record": "request record is invalid",
     }.get(change, "manager job outcome unknown")
+    if has_rejection:
+        expected = {
+            "rejected": "manager rejected placement; admission closure unproved",
+            "rejection despite no send": "request record conflicts with placement evidence",
+        }.get(change, "manager rejection record is invalid or conflicts with placement evidence")
     assert any(attempt in msg and expected in msg and "checkpoint retained" in msg for msg in caplog.messages)
     assert any("original cgroup observation unknown" in msg for msg in caplog.messages) == (
-        change not in {"not sent", "job despite no send", "bad request record"}
+        not has_rejection and change not in {"not sent", "job despite no send", "bad request record"}
     )
     assert not checkpoint.exists()
     assert json.loads(receipt.read_text()) == data
