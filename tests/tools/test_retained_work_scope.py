@@ -198,6 +198,20 @@ def test_transition_holds_when_attempt_receipt_is_missing(tmp_path):
     assert (records / lock).is_file()
 
 
+def _assert_scope_launch_refused(registry, command, tmp_path, use_pty, outcome, marker):
+    try:
+        session = registry.spawn_local(command, cwd=str(tmp_path), use_pty=use_pty)
+    except process_registry.RestartSafeScopeUnavailable as exc:
+        if outcome in _REFUSED_EVENT_READS:
+            assert isinstance(exc.__cause__, OSError), repr(exc.__cause__)
+    else:
+        session._reader_thread.join(timeout=5)
+        assert not marker.exists(), "payload ran without verified placement"
+        pytest.fail("launch did not report the refusal")
+    assert not marker.exists()
+    assert not registry._running
+
+
 def _assert_admission_refused(registry, command, use_pty, prior, prior_bytes, marker, manager_log, outcome):
     import fcntl
 
@@ -508,17 +522,7 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
         assert not stops
         assert (cgroup_root / session.systemd_unit / "cgroup.kill").read_bytes() == b""
     else:
-        try:
-            session = registry.spawn_local(command, cwd=str(tmp_path), use_pty=use_pty)
-        except process_registry.RestartSafeScopeUnavailable as exc:
-            if outcome in _REFUSED_EVENT_READS:
-                assert isinstance(exc.__cause__, OSError), repr(exc.__cause__)
-        else:
-            session._reader_thread.join(timeout=5)
-            assert not marker.exists(), "payload ran without verified placement"
-            pytest.fail("launch did not report the refusal")
-        assert not marker.exists()
-        assert not registry._running
+        _assert_scope_launch_refused(registry, command, tmp_path, use_pty, outcome, marker)
     _assert_moved_inventory(outcome, placement_dir)
     if outcome in {"write failed", "manager unreadable", "origin changed", "no pidfd",
                    "launch identity changed before request", "inventory moved", "request gate expired"}:

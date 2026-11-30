@@ -247,6 +247,7 @@ def _stub_external_worker_launch(scheduler, monkeypatch, *, verified_peer=None):
     """
 
     class FakeProcess:
+        pid = os.getpid()
         returncode = None
 
         def poll(self):
@@ -265,7 +266,7 @@ def _stub_external_worker_launch(scheduler, monkeypatch, *, verified_peer=None):
         if verified_peer is not None:
             peer = socket.socket(fileno=os.dup(kwargs["pass_fds"][0]))
             verified_peer.append(peer)
-            peer.sendall(b"V")
+            peer.sendall(b"P")
         payload_index = command.index("--external-worker-file") + 1
         payloads.append(json.loads(Path(command[payload_index]).read_text()))
         ack_index = command.index("--ack-file") + 1
@@ -328,6 +329,80 @@ def test_scoped_wrapper_exit_without_user_bus_names_the_cause_and_invalidates_pr
 
 
 @pytest.mark.platforms("linux")
+@pytest.mark.parametrize("fail_write", [False, True])
+def test_cron_saves_worker_intent_before_request(tmp_path, monkeypatch, fail_write):
+    from cron import scheduler
+    from tools import process_registry as pr, work_scope_placement as placement
+
+    launch_home = tmp_path / "launch"
+    launch_home.mkdir()
+    records = launch_home / "work-scope-placements"
+    request_log = tmp_path / "request.json"
+    monkeypatch.setattr(placement, "get_routing_process_hermes_home", lambda: launch_home)
+    monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: tmp_path / "routed")
+    monkeypatch.setattr(scheduler, "mark_execution_handoff_pending", lambda _: {"id": "exec-1"})
+    monkeypatch.setattr(pr, "restart_safe_gateway_child_argv", lambda command, **_: pr.GatewayChildDispatch(
+        "scoped", ["systemd-run", "--unit", "hermes-worker-cron-test", "--property", "MemoryMax=67108864", "--", *command],
+    ))
+    monkeypatch.setattr(pr, "scoped_spawn_lost_user_bus", lambda _: False)
+    monkeypatch.setattr(pr, "systemd_user_bus_env", lambda env: dict(env, DBUS_SESSION_BUS_ADDRESS="unix:path=/fixture"))
+    monkeypatch.setattr(placement, "ScopeBus", lambda *a, **kw: Mock(bus_id="bus", owner=":1.2"))
+    monkeypatch.setattr(placement, "read_cgroup_member_handle", lambda *a: {"handle": "source"})
+    if fail_write:
+        monkeypatch.setattr(placement, "_save_placement", Mock(side_effect=OSError("write failed")))
+
+    # Run the real pre-request launcher, substituting only the manager effect.
+    script = """
+import json, runpy, sys
+from pathlib import Path
+entry = runpy.run_path(sys.argv[1])["_run_before_scope"]
+def request(*args):
+    receipts = [json.loads(p.read_text(encoding='utf-8-sig')) for p in Path(sys.argv[2]).glob('*.json')]
+    Path(sys.argv[3]).write_text(json.dumps(receipts), encoding='utf-8')
+    if args:
+        assert args[4] == 67108864
+    raise OSError('no manager reply')
+entry.__globals__['_request_background_job'] = request
+fd = int(sys.argv[4])
+if len(sys.argv) == 5:
+    # The old wrapper has already requested placement when its child starts.
+    request()
+sys.exit(entry(fd, sys.argv[5], sys.argv[6], []))
+"""
+    real_popen = subprocess.Popen
+    children = []
+
+    def popen(argv, **options):
+        args = argv[argv.index("--before-scope") + 2:][:2] if "--before-scope" in argv else []
+        child = real_popen(
+            [sys.executable, "-I", "-c", script, placement.work_scope.__file__, str(records),
+             str(request_log), str(options["pass_fds"][0]), *args], **options,
+        )
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(scheduler.subprocess, "Popen", popen)
+    with pytest.raises(pr.RestartSafeScopeUnavailable, match="placement"):
+        scheduler._launch_external_cron_worker({"id": "job-1", "execution_id": "exec-1"})
+    [child] = children
+    assert child.wait(timeout=5) == 1
+    if fail_write:
+        assert not request_log.exists()
+    else:
+        [intent] = json.loads(request_log.read_text(encoding="utf-8-sig"))
+        assert intent["state"] == "unresolved"
+        assert intent["role"] == "cron_worker"
+        assert intent["execution_id"] == "exec-1"
+        assert intent["unit"] == "hermes-worker-cron-test.scope"
+        assert intent["expected_manager"] == {"bus_id": "bus", "owner": ":1.2"}
+        assert intent["pid"] == child.pid
+        assert intent["start_time"] > 0
+        assert intent["origin_handle"] == {"handle": "source"}
+        assert json.loads((records / f"{intent['attempt_id']}.json").read_text(encoding="utf-8-sig")) == intent
+    assert not (tmp_path / "routed/cron/external-workers/exec-1.ready").exists()
+
+
+@pytest.mark.platforms("linux")
 def test_cron_scope_refusal_does_not_release_or_retry_worker(tmp_path, monkeypatch):
     from cron import scheduler
     from tools import process_registry as pr
@@ -339,6 +414,7 @@ def test_cron_scope_refusal_does_not_release_or_retry_worker(tmp_path, monkeypat
     monkeypatch.setattr(pr, "_is_supervised_gateway_process", lambda: True)
     monkeypatch.setattr(pr, "_systemd_run_user_scope_available", lambda: True)
     monkeypatch.setattr(pr, "scoped_spawn_lost_user_bus", lambda _: False)
+    monkeypatch.setattr(pr, "systemd_user_bus_env", lambda env: dict(env, DBUS_SESSION_BUS_ADDRESS="unix:path=/fixture"))
     monkeypatch.setattr("shutil.which", lambda _: "systemd-run")
     attempts = []
 
@@ -350,8 +426,7 @@ def test_cron_scope_refusal_does_not_release_or_retry_worker(tmp_path, monkeypat
     with pytest.raises(pr.RestartSafeScopeUnavailable, match="placement"):
         scheduler._launch_external_cron_worker(job)
     [(argv, options)] = attempts
-    assert "OOMPolicy=continue" in argv
-    assert "--control-fd" in argv
+    assert "--before-scope" in argv
     assert "INVOCATION_ID" not in options["env"]
     assert not (tmp_path / "cron/external-workers/exec-1.ready").exists()
 
@@ -404,6 +479,7 @@ def test_launch_external_worker_uses_restart_safe_scope_and_acknowledges(
 ):
     from cron import scheduler
     from tools.env_passthrough import clear_env_passthrough, register_env_passthrough
+    from tools import process_registry as pr, work_scope_placement as placement
 
     job = {"id": "job-1", "execution_id": "exec-1", "prompt": "work"}
     monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: tmp_path)
@@ -416,7 +492,8 @@ def test_launch_external_worker_uses_restart_safe_scope_and_acknowledges(
 
     def wrap(command, *, unit_suffix, require_restart_safe_scope=False):
         wrapped_commands.append((command, unit_suffix))
-        return GatewayChildDispatch("scoped", ["scope", "--unit", f"hermes-worker-{unit_suffix}", "--", *command])
+        return GatewayChildDispatch("scoped", ["scope", "--unit", f"hermes-worker-{unit_suffix}",
+                                                "--property", "MemoryMax=67108864", "--", *command])
 
     monkeypatch.setattr(
         "tools.process_registry.restart_safe_gateway_child_argv", wrap
@@ -424,6 +501,25 @@ def test_launch_external_worker_uses_restart_safe_scope_and_acknowledges(
 
     peers = []
     spawned, payloads, handoff, get = _stub_external_worker_launch(scheduler, monkeypatch, verified_peer=peers)
+    monkeypatch.setattr(pr, "systemd_user_bus_env", lambda env: dict(env, DBUS_SESSION_BUS_ADDRESS="unix:path=/fixture"))
+    monkeypatch.setattr(placement, "ScopeBus", lambda *a, **kw: Mock(bus_id="bus", owner=":1.2"))
+    monkeypatch.setattr(placement, "_live_child_birth", lambda _: 1)
+    monkeypatch.setattr(placement, "read_cgroup_member_handle", lambda *a: {"handle": "source"})
+
+    def confirm_placement(intent, gate, *_):
+        path, _ = intent
+        receipt = json.loads(path.read_text(encoding="utf-8-sig"))
+        assert receipt["role"] == "cron_worker"
+        assert receipt["execution_id"] == "exec-1"
+        peer, = peers
+        peer.settimeout(2)
+        with peer.makefile("rb") as stream:
+            request = json.loads(stream.readline())
+        assert request["attempt_id"] == receipt["attempt_id"]
+        assert request["memory_max"] == 67108864
+        gate.sendall(b"R")
+
+    monkeypatch.setattr(placement, "verify_background_placement", confirm_placement)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "should-not-cross-profile")
     monkeypatch.setenv("SERVICE_TOKEN", "default-profile-token")
     from agent.secret_scope import set_multiplex_active
@@ -440,8 +536,9 @@ def test_launch_external_worker_uses_restart_safe_scope_and_acknowledges(
         clear_env_passthrough()
         set_multiplex_active(False)
     assert wrapped_commands[0][1] == "cron-job-1-exec-exec-1"
-    assert spawned[0][0][:3] == ["scope", "--unit", "hermes-worker-cron-job-1-exec-exec-1"]
-    assert "OOMPolicy=continue" in spawned[0][0]
+    argv = spawned[0][0]
+    assert argv[6] == "hermes-worker-cron-job-1-exec-exec-1.scope"
+    assert argv[7:] == wrapped_commands[0][0]
     assert spawned[0][1]["start_new_session"] is True
     assert "ANTHROPIC_API_KEY" not in spawned[0][1]["env"]
     assert spawned[0][1]["env"]["SERVICE_TOKEN"] == "target-profile-token"

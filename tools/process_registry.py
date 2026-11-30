@@ -46,7 +46,7 @@ from tools.process_registry_results import load_completed_results, save_complete
 from tools.process_registry_env_log import fallback_exit_code, log_delta_command, parse_log_delta_reply
 from tools.process_registry_wsl import _is_wsl_launcher_command
 from tools.process_registry_wait import max_wait_timeout, process_deadline_floor
-from tools.work_scope import OOM_POLICY, ScopeProbeFailure, probe_payload
+from tools.work_scope import OOM_POLICY, ScopeProbeFailure, ScopeVerificationError, probe_payload
 from tools.work_scope_placement import ScopeControls, release_scope_controls, request_background_drain, spawn_scoped_worker, spawn_verified_background
 
 logger = logging.getLogger(__name__)
@@ -389,13 +389,13 @@ class GatewayChildDispatch(NamedTuple):
     mode: Literal["in_process", "scoped", "degraded"]
     argv: list[str]
 
-    def spawn(self, popen, *, env: dict[str, str], **kwargs):
+    def spawn(self, popen, *, env: dict[str, str], cron_execution_id: str | None = None, **kwargs):
         if self.mode != "scoped":
             return popen(self.argv, env=env, **kwargs)
 
         try:
-            return spawn_scoped_worker(self.argv, popen, env, kwargs)
-        except (ValueError, IndexError, OSError) as exc:
+            return spawn_scoped_worker(self.argv, popen, env, kwargs, cron_execution_id=cron_execution_id)
+        except (ValueError, IndexError, OSError, ScopeVerificationError) as exc:
             # Do not stop a unit by name or launch another worker after an uncertain move.
             raise RestartSafeScopeUnavailable("restart-safe systemd scope placement was not verified") from exc
 

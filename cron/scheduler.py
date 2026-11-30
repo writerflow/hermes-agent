@@ -3722,7 +3722,7 @@ def _launch_external_cron_worker(job: dict) -> bool:
         stderr_fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             process = dispatch.spawn(
-                subprocess.Popen,
+                subprocess.Popen, cron_execution_id=execution_id,
                 cwd=str(repo_root),
                 env=worker_env,
                 stdin=subprocess.DEVNULL,

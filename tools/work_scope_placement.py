@@ -123,6 +123,12 @@ def _verify_launcher_identity(proc: Path, data: dict) -> None:
 def record_background_intent(pid: int, unit: str, session_id: str, bus: ScopeBus, attempt: str,
                              directory: int) -> tuple[Path, dict]:
     """Persist the held child's origin before it requests placement."""
+    return _record_placement_intent(pid, unit, bus, attempt, directory,
+                                    {"role": "background_tool", "session_id": session_id})
+
+
+def _record_placement_intent(pid: int, unit: str, bus: ScopeBus, attempt: str, directory: int,
+                             owner: dict[str, str]) -> tuple[Path, dict]:
     proc = Path(f"/proc/{pid}")
     birth = _live_child_birth(pid)
     origin = _unified_membership(proc)
@@ -131,8 +137,7 @@ def record_background_intent(pid: int, unit: str, session_id: str, bus: ScopeBus
         "version": 1,
         "attempt_id": attempt,
         "state": "unresolved",
-        "role": "background_tool",
-        "session_id": session_id,
+        **owner,
         "unit": unit,
         **_launcher_identity(proc),
         "pid": pid,
@@ -507,9 +512,11 @@ def _require_background_admission_open(directory: int, deadline: float) -> None:
                     raise OSError("scope attempt has no regular placement receipt")
                 continue
             data = _read_scope_receipt(attempt, directory)
-            if (data.get("version"), data.get("role"), data.get("attempt_id"), data.get("state")) != (
-                1, "background_tool", attempt, "verified",
-            ):
+            role = data.get("role")
+            execution = data.get("execution_id")
+            known_role = role == "background_tool" or (role == "cron_worker" and isinstance(execution, str) and execution)
+            if ((data.get("version"), data.get("attempt_id"), data.get("state")) != (1, attempt, "verified")
+                    or not known_role):
                 raise OSError("a previous background scope placement is unresolved")
             if data.get("drain_pending", False) is not False:
                 raise OSError("a previous background scope drain is pending")
@@ -523,8 +530,10 @@ def _claim_scope_launch_admission(files: ExitStack) -> tuple[Path, int]:
     return records, directory
 
 
-def spawn_scoped_worker(argv, popen, env, kwargs):
+def spawn_scoped_worker(argv, popen, env, kwargs, *, cron_execution_id: str | None = None):
     """Hold launch admission through the Cron or Kanban worker's release gate."""
+    if cron_execution_id is not None:
+        return _spawn_scoped_cron_worker(argv, cron_execution_id, popen, env, kwargs)
     separator = argv.index("--")
     unit = argv[argv.index("--unit") + 1] + ".scope"
     scoped_env = dict(env)
@@ -545,6 +554,26 @@ def spawn_scoped_worker(argv, popen, env, kwargs):
             _require_named_inventory(*inventory)
             owner.sendall(b"R")
             return proc
+
+
+def _spawn_scoped_cron_worker(argv, execution_id: str, popen, env, kwargs):
+    """Persist a Cron attempt in the launch-home inventory, not the routed profile."""
+    separator = argv.index("--")
+    unit = argv[argv.index("--unit") + 1] + ".scope"
+    scoped_env = dict(env)
+    scoped_env.pop("INVOCATION_ID", None)
+    address = scoped_env.get("DBUS_SESSION_BUS_ADDRESS")
+    if not address or not execution_id:
+        raise OSError("Cron scope request identity was unavailable")
+    memory_max, = (int(value.removeprefix("MemoryMax=")) for value in argv[:separator]
+                   if value.startswith("MemoryMax="))
+    with ExitStack() as files:
+        proc, _, _ = _spawn_with_placement_intent(
+            unit, "", argv[separator + 1:], memory_max, address, popen, scoped_env, kwargs, files,
+            cron_execution_id=execution_id,
+        )
+        # The durable record is retained. Cron does not yet own live drain controls.
+        return proc
 
 
 def _open_original_directory(parts: list[str], files: ExitStack) -> int:
@@ -656,46 +685,55 @@ def observe_standalone_scopes(linked: set[str], deadline: float) -> None:
 def spawn_verified_background(name, session_id, argv, memory_max, address, spawn, env, kwargs):
     """Hold the child until its original scope controls and receipt are ready."""
     files = ExitStack()
-    attempt = uuid.uuid4().hex
     try:
-        with ExitStack() as admission, ExitStack() as child:
-            # A successor must see the prior intent, not race its publication.
-            # Keep this guard until the private gate is closed on either outcome.
-            records, directory = _claim_scope_launch_admission(admission)
-            owner, launcher = socket.socketpair()
-            child.enter_context(owner)
-            child.enter_context(launcher)
-            deadline = time.monotonic() + 3
-            pending = before_scope_payload(launcher.fileno(), attempt, name, argv)
-            proc = spawn(pending, env=env, pass_fds=(launcher.fileno(),), **kwargs)
-            launcher.close()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise OSError("scope launch deadline expired")
-            owner.settimeout(remaining)
-            if owner.recv(1) != b"P":
-                raise OSError("launcher did not reach the request gate")
-            # Keep a kernel reference to this child across the /proc reads and
-            # placement. A recycled numeric PID cannot clear a ready pidfd.
-            pidfd = os.pidfd_open(proc.pid)
-            child.callback(os.close, pidfd)
-            poller = select.poll()
-            poller.register(pidfd, select.POLLIN)
-            bus = ScopeBus(f"--address={address}", deadline, env={})
-            _lock_background_attempt(Path(f"{attempt}.json"), admission, create=True, directory=directory)
-            intent = record_background_intent(proc.pid, name, session_id, bus, attempt, directory)
-            bus.verify_owner()
-            verify_background_origin(intent)
-            _require_named_inventory(records, directory)
-            remaining = deadline - time.monotonic()
-            if poller.poll(0) or remaining <= 0:
-                raise OSError("held launcher did not remain live within the request deadline")
-            request = {"attempt_id": attempt, "unit": name, "address": address, "deadline": deadline,
-                       "bus_id": bus.bus_id, "owner": bus.owner, "memory_max": memory_max}
-            owner.settimeout(remaining)
-            owner.sendall(json.dumps(request).encode("ascii") + b"\n")
-            controls = verify_background_placement(intent, owner, bus, files, poller, (records, directory))
+        return _spawn_with_placement_intent(name, session_id, argv, memory_max, address, spawn, env, kwargs, files)
     except BaseException:
         files.close()
         raise
+
+
+def _spawn_with_placement_intent(name, session_id, argv, memory_max, address, spawn, env, kwargs, files,
+                                 *, cron_execution_id: str | None = None):
+    attempt = uuid.uuid4().hex
+    with ExitStack() as admission, ExitStack() as child:
+        # A successor must see the prior intent, not race its publication.
+        # Keep this guard until the private gate is closed on either outcome.
+        records, directory = _claim_scope_launch_admission(admission)
+        owner, launcher = socket.socketpair()
+        child.enter_context(owner)
+        child.enter_context(launcher)
+        deadline = time.monotonic() + 3
+        pending = before_scope_payload(launcher.fileno(), attempt, name, argv)
+        proc = spawn(pending, env=env, pass_fds=(launcher.fileno(),), **kwargs)
+        launcher.close()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise OSError("scope launch deadline expired")
+        owner.settimeout(remaining)
+        if owner.recv(1) != b"P":
+            raise OSError("launcher did not reach the request gate")
+        # Keep a kernel reference to this child across the /proc reads and
+        # placement. A recycled numeric PID cannot clear a ready pidfd.
+        pidfd = os.pidfd_open(proc.pid)
+        child.callback(os.close, pidfd)
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN)
+        bus = ScopeBus(f"--address={address}", deadline, env={})
+        _lock_background_attempt(Path(f"{attempt}.json"), admission, create=True, directory=directory)
+        if cron_execution_id is None:
+            intent = record_background_intent(proc.pid, name, session_id, bus, attempt, directory)
+        else:
+            intent = _record_placement_intent(proc.pid, name, bus, attempt, directory,
+                                              {"role": "cron_worker", "execution_id": cron_execution_id})
+        bus.verify_owner()
+        verify_background_origin(intent)
+        _require_named_inventory(records, directory)
+        remaining = deadline - time.monotonic()
+        if poller.poll(0) or remaining <= 0:
+            raise OSError("held launcher did not remain live within the request deadline")
+        request = {"attempt_id": attempt, "unit": name, "address": address, "deadline": deadline,
+                   "bus_id": bus.bus_id, "owner": bus.owner, "memory_max": memory_max}
+        owner.settimeout(remaining)
+        owner.sendall(json.dumps(request).encode("ascii") + b"\n")
+        controls = verify_background_placement(intent, owner, bus, files, poller, (records, directory))
     return proc, controls, attempt
