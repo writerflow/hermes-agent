@@ -62,21 +62,24 @@ def _resolve_busy_timeout_ms() -> int:
 
 
 def _sqlite_connect(
-    path: Path, *, cached_statements: int = 128, read_only: bool = False
+    path: Path, *, cached_statements: int = 128, read_only: bool = False,
+    existing_nowait: bool = False,
 ) -> sqlite3.Connection:
     """Open a Kanban SQLite connection via ``connect_tracked``: while registered,
     byte-level probes of the file are refused because an ``open()``/``close()``
     would cancel this process's POSIX advisory locks (see ``sqlite_safe_read``)."""
     from hermes_cli.sqlite_safe_read import connect_tracked
 
-    busy_timeout_ms = _resolve_busy_timeout_ms()
+    busy_timeout_ms = 0 if existing_nowait else _resolve_busy_timeout_ms()
     target = path.resolve().as_uri() + "?mode=ro" if read_only else path
+    if existing_nowait and not read_only:
+        target = path.as_uri() + "?mode=rw"
     connect_kwargs = {
         "isolation_level": None,
         "timeout": busy_timeout_ms / 1000.0,
         "cached_statements": cached_statements,
     }
-    if read_only:
+    if read_only or existing_nowait:
         connect_kwargs["uri"] = True
     conn = connect_tracked(
         target,
@@ -371,7 +374,16 @@ def _protected_connection(path: str | Path, *, operation: str):
     operation outcome is delivered.  The authorizer is deliberately static;
     ordinary connections cannot acquire this capability.
     """
-    conn = _sqlite_connect(Path(path), cached_statements=0)
+    placement = operation == "worker_placement"
+    if placement:
+        conn = _sqlite_connect(Path(path), cached_statements=0, existing_nowait=True)
+        try:
+            conn.execute("PRAGMA synchronous=FULL")
+        except BaseException:
+            conn.close()
+            raise
+    else:
+        conn = _sqlite_connect(Path(path), cached_statements=0)
     conn.row_factory = sqlite3.Row
     conn.text_factory = _kb._lossy_text
     _PROTECTED_CONNECTION_OPERATIONS[id(conn)] = operation
@@ -446,6 +458,16 @@ def _protected_connection(path: str | Path, *, operation: str):
         if action in schema_actions or (action == sqlite3.SQLITE_PRAGMA and not safe_control_schema_read):
             return sqlite3.SQLITE_DENY
         if action in {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE}:
+            if placement:
+                append = action == sqlite3.SQLITE_INSERT and table == "task_events" and _trigger is None
+                bump_generation = (
+                    action == sqlite3.SQLITE_UPDATE and table == "tasks" and (
+                        (_trigger == "task_events_action_generation_insert" and _column == "action_generation")
+                        or (_trigger == "tasks_action_generation_update"
+                            and _column in {"action_generation", "park_generation"})
+                    )
+                )
+                return sqlite3.SQLITE_OK if append or bump_generation else sqlite3.SQLITE_DENY
             return sqlite3.SQLITE_OK if table in writable_tables else sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_OK
 
@@ -456,6 +478,34 @@ def _protected_connection(path: str | Path, *, operation: str):
         _PROTECTED_CONNECTION_OPERATIONS.pop(id(conn), None)
         with contextlib.suppress(Exception):
             conn.close()
+
+
+@contextlib.contextmanager
+def guard_worker_placement(board_db: Path, task, *, event: tuple[str, dict] | None = None):
+    """Hold the exact claim for a gate write, or commit a placement event before returning."""
+    _kb._assert_not_delegated_child_mutation(str(board_db))
+    try:
+        with _protected_connection(board_db, operation="worker_placement") as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute(
+                "SELECT 1 FROM tasks t JOIN task_runs r ON r.id=t.current_run_id AND r.task_id=t.id "
+                "WHERE t.id=? AND r.id=? AND t.claim_lock=? AND r.claim_lock=t.claim_lock "
+                "AND t.status='running' AND r.status='running' AND r.ended_at IS NULL "
+                "AND t.claim_expires>? AND t.worker_pid IS NULL AND r.worker_pid IS NULL",
+                (task.id, task.current_run_id, task.claim_lock, int(time.time())),
+            ).fetchone()
+            if not current:
+                raise OSError("Kanban worker claim is no longer current")
+            if event is not None:
+                kind, data = event
+                if kind not in {"scope_placement_intent", "scope_placement_verified"}:
+                    raise ValueError("unknown Kanban worker placement event")
+                _kb._append_event(conn, task.id, kind, {**data, "claim_lock": task.claim_lock},
+                                  run_id=task.current_run_id)
+                conn.commit()
+            yield
+    except sqlite3.Error as exc:
+        raise OSError("Kanban worker claim could not be recorded or checked") from exc
 
 
 def _try_lock_nb(handle) -> bool:
