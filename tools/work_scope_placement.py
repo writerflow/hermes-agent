@@ -410,7 +410,7 @@ def _read_scope_receipt(attempt: str, directory: int | None = None) -> dict:
 
 
 def _lock_inventory_file(name: str, directory: int, files: ExitStack, *, create: bool) -> int:
-    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    flags = (os.O_RDWR if create else os.O_RDONLY) | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     lock = os.open(name, flags | (os.O_CREAT if create else 0), 0o600, dir_fd=directory)
     files.callback(os.close, lock)
     if not stat.S_ISREG(os.fstat(lock).st_mode):
@@ -430,23 +430,23 @@ def _require_named_inventory(records: Path, directory: int) -> None:
         raise OSError("scope placement inventory moved")
 
 
-def _lock_background_admission(records: Path, files: ExitStack) -> int:
+def _lock_background_admission(records: Path, files: ExitStack, *, initialize: bool = True) -> int:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     home = os.open(records.parent, flags)
     files.callback(os.close, home)
     # The outer identity survives loss of the inventory directory.
-    binding = _lock_inventory_file("work-scope-admission.lock", home, files, create=True)
+    binding = _lock_inventory_file("work-scope-admission.lock", home, files, create=initialize)
     expected = os.pread(binding, 33, 0)
-    if not expected:
+    if not expected and initialize:
         try:
             os.mkdir(records.name, mode=0o700, dir_fd=home)
         except FileExistsError:
             pass  # An existing, unbound inventory is checked in place.
     directory = os.open(records.name, flags, dir_fd=home)
     files.callback(os.close, directory)
-    marker = _lock_inventory_file("admission.lock", directory, files, create=not expected)
+    marker = _lock_inventory_file("admission.lock", directory, files, create=initialize and not expected)
     actual = os.pread(marker, 33, 0)
-    if not expected and not actual:
+    if not expected and not actual and initialize:
         identity = uuid.uuid4().hex.encode("ascii")
         # Commit the outer identity first so interrupted initialization
         # leaves a mismatch rather than authorizing an empty replacement.
@@ -458,6 +458,35 @@ def _lock_background_admission(records: Path, files: ExitStack) -> int:
         raise OSError("scope placement inventory identity did not match")
     _require_named_inventory(records, directory)
     return directory
+
+
+def background_transition_hold() -> str | None:
+    """Find a reason to refuse a transition; absence here is not drain proof."""
+    home = get_routing_process_hermes_home()
+    records = home / "work-scope-placements"
+    try:
+        for path in (home / "work-scope-admission.lock", records):
+            try:
+                path.lstat()
+                break
+            except FileNotFoundError:
+                continue
+        else:
+            return None  # Nothing initialized in this home at the time of the check.
+        deadline = time.monotonic() + 3
+        with ExitStack() as files:
+            directory = _lock_background_admission(records, files, initialize=False)
+            for item in files.enter_context(os.scandir(directory)):
+                if time.monotonic() >= deadline:
+                    raise OSError("scope inventory scan timed out")
+                if item.name == "admission.lock" or re.fullmatch(r"[0-9a-f]{32}\.lock", item.name):
+                    continue
+                # Even a verified placement is not evidence that its original cgroup drained.
+                return "background scope inventory has records without drain proof"
+            _require_named_inventory(records, directory)
+    except OSError:
+        return "background scope inventory could not be verified"
+    return None
 
 
 def _require_no_unresolved_background_placement(directory: int, deadline: float) -> None:

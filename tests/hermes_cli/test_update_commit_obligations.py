@@ -34,6 +34,48 @@ def root(tmp_path) -> Path:
     return install
 
 
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("inventory_state", ["unresolved", "unreadable", "missing", "replaced", "verified"])
+def test_downgrade_preflight_keeps_scope_inventory(root, tmp_path, monkeypatch, capsys, inventory_state):
+    from contextlib import ExitStack
+
+    from hermes_cli import main as hermes_main, update_cmd
+    from tools import work_scope_placement as placement
+
+    _git(root, "init", "-qb", "main")
+    _git(root, "commit", "--allow-empty", "-qm", "old release")
+    old = _git(root, "rev-parse", "HEAD")
+    _git(root, "commit", "--allow-empty", "-qm", "current release")
+    current = _git(root, "rev-parse", "HEAD")
+    home = tmp_path / "home"
+    records = home / "work-scope-placements"
+    with ExitStack() as files:
+        placement._lock_background_admission(records, files)
+    state = "verified" if inventory_state == "verified" else "unresolved"
+    attempt = "1" * 32
+    receipt = records / f"{attempt}.json"
+    contents = ("{" if inventory_state == "unreadable" else
+                f'{{"version": 1, "role": "background_tool", "attempt_id": "{attempt}", "state": "{state}"}}')
+    receipt.write_text(contents, encoding="utf-8")
+    if inventory_state in {"missing", "replaced"}:
+        saved = home / "saved-placements"
+        records.rename(saved)
+        receipt = saved / receipt.name
+        if inventory_state == "replaced":
+            records.mkdir()
+    monkeypatch.setattr(hermes_main, "PROJECT_ROOT", root)
+    monkeypatch.setattr(commit, "preflight_refusal", lambda *_: None)
+    monkeypatch.setattr(hermes_main, "_resume_windows_gateways_after_update", lambda _: None)
+    update_cmd._refuse_before_commit_point(["git"], current, None)
+
+    with pytest.raises(SystemExit) as refused:
+        update_cmd._refuse_before_commit_point(["git"], old, None)
+    assert refused.value.code == 1
+    assert "background scope" in capsys.readouterr().out
+    assert receipt.read_text(encoding="utf-8") == contents
+    assert _git(root, "rev-parse", "HEAD") == current
+
+
 def test_arm_refuses_when_no_store_accepts_the_fleet_restart(root):
     """Both the host record and the per-home breadcrumb unwritable: the move must not start (F26)."""
     from hermes_cli.update_cmd_fleet import _fleet_restart_pending_marker_path

@@ -40,6 +40,21 @@ def _updater_git(git_cmd, root: Path) -> Callable[..., int]:
     return git
 
 
+def background_scope_refusal(git_cmd, root: Path, target_ref: str) -> str | None:
+    """Early refusal for the launch home's inventory, not downgrade clearance."""
+    import sys
+
+    if sys.platform != "linux":
+        return None
+    from tools.work_scope_placement import background_transition_hold
+
+    if (hold := background_transition_hold()) and _updater_git(git_cmd, root)(
+        "merge-base", "--is-ancestor", "HEAD", target_ref,
+    ) != 0:
+        return f"✗ Update refused: {hold}. The current install must remain available for recovery."
+    return None
+
+
 def defines_runtime(sources: Iterable[str]) -> bool:
     """Whether any of a tree's ``STATE_MODULES`` sources defines the runtime ledger. Lazy: stops at
     the first match, so a caller reading sources over the network fetches no more than it needs."""
