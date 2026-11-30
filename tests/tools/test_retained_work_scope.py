@@ -184,6 +184,18 @@ def test_worker_refuses_when_inventory_has_an_unknown_entry(tmp_path, monkeypatc
     assert (records / entry).read_bytes() == b""
 
 
+@pytest.mark.platforms("linux")
+def test_transition_holds_when_attempt_receipt_is_missing(tmp_path):
+    records = tmp_path / "work-scope-placements"
+    lock = Path("a" * 32 + ".lock")
+    with ExitStack() as files:
+        directory = work_scope_placement._lock_background_admission(records, files)
+        work_scope_placement._lock_background_attempt(lock, files, create=True, directory=directory)
+
+    assert work_scope_placement.background_transition_hold(tmp_path) is not None
+    assert (records / lock).is_file()
+
+
 def _assert_admission_refused(registry, command, use_pty, prior, prior_bytes, marker, manager_log, outcome):
     import fcntl
 

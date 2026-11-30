@@ -481,9 +481,9 @@ def background_transition_hold(home: Path) -> str | None:
             for item in files.enter_context(os.scandir(directory)):
                 if time.monotonic() >= deadline:
                     raise OSError("scope inventory scan timed out")
-                if item.name == "admission.lock" or re.fullmatch(r"[0-9a-f]{32}\.lock", item.name):
+                if item.name == "admission.lock":
                     continue
-                # Even a verified placement is not evidence that its original cgroup drained.
+                # An attempt lock alone is incomplete evidence, not an empty inventory.
                 return "background scope inventory has records without drain proof"
             _require_named_inventory(records, directory)
     except OSError:
