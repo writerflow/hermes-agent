@@ -496,11 +496,16 @@ def _require_background_admission_open(directory: int, deadline: float) -> None:
         for item in inventory:
             if time.monotonic() >= deadline:
                 raise OSError("scope placement inventory was not fully checked")
-            attempt, suffix = os.path.splitext(item.name)
-            if suffix != ".json":
+            if item.name == "admission.lock":
                 continue
-            if not re.fullmatch(r"[0-9a-f]{32}", attempt):
+            attempt, suffix = os.path.splitext(item.name)
+            if suffix not in {".json", ".lock"} or not re.fullmatch(r"[0-9a-f]{32}", attempt):
                 raise OSError("scope placement inventory contains an unknown record")
+            if suffix == ".lock":
+                receipt = os.stat(f"{attempt}.json", dir_fd=directory, follow_symlinks=False)
+                if not stat.S_ISREG(receipt.st_mode):
+                    raise OSError("scope attempt has no regular placement receipt")
+                continue
             data = _read_scope_receipt(attempt, directory)
             if (data.get("version"), data.get("role"), data.get("attempt_id"), data.get("state")) != (
                 1, "background_tool", attempt, "verified",

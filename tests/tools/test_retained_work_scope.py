@@ -161,6 +161,29 @@ def test_waiting_worker_releases_only_with_original_inventory(tmp_path, monkeypa
         assert peer.recv(1) == (b"" if replace else b"R")
 
 
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("entry", [".tmp_interrupted_receipt", "unknown.record", "a" * 32 + ".lock"])
+def test_worker_refuses_when_inventory_has_an_unknown_entry(tmp_path, monkeypatch, entry):
+    monkeypatch.setattr(work_scope_placement, "get_routing_process_hermes_home", lambda: tmp_path)
+    records = tmp_path / "work-scope-placements"
+    with ExitStack() as files:
+        work_scope_placement._lock_background_admission(records, files)
+    (records / entry).write_bytes(b"")
+    attempted = []
+
+    def spawn(argv, **_kwargs):
+        attempted.append(argv)
+        raise OSError("test wrapper has no worker")
+
+    dispatch = process_registry.GatewayChildDispatch(
+        "scoped", ["systemd-run", "--unit", "hermes-worker-test", "--", "worker"],
+    )
+    with pytest.raises(process_registry.RestartSafeScopeUnavailable):
+        dispatch.spawn(spawn, env={})
+    assert not attempted, "started a worker without a readable placement inventory"
+    assert (records / entry).read_bytes() == b""
+
+
 def _assert_admission_refused(registry, command, use_pty, prior, prior_bytes, marker, manager_log, outcome):
     import fcntl
 
