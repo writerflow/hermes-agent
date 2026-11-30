@@ -52,12 +52,12 @@ def test_scope_request_needs_the_matching_finished_job(case):
         bus_id, owner = _line(peer).split()
         args = (address, "0" * 32 if case == "wrong bus" else bus_id,
                 ":1.999" if case == "wrong manager" else owner, "test.scope", 67108864, time.monotonic() + 2)
-        if case == "done":
-            assert request_scope_job(*args) == "/org/freedesktop/systemd1/job/17"
+        if case in {"done", "failed"}:
+            assert request_scope_job(*args) == ("/org/freedesktop/systemd1/job/17", case)
         else:
             expected = {
                 "wrong bus": "identity", "wrong manager": "identity", "other job": "timed out",
-                "other unit": "timed out", "wrong sender": "timed out", "failed": "did not finish",
+                "other unit": "timed out", "wrong sender": "timed out",
             }
             with pytest.raises(OSError, match=expected[case]):
                 request_scope_job(*args)

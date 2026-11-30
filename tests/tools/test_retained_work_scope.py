@@ -359,7 +359,7 @@ def _assert_admission_refused(registry, command, use_pty, prior, prior_bytes, ma
     "refused", "admitted", "write failed", "birth changed", "manager changed",
     "invocation changed", "cgroup changed", *_REFUSED_EVENT_READS,
     "cgroup handle changed", "cgroup handle unreadable", "missing kill file",
-    "lost reply", "manager unreadable", "origin changed", "attempt changed", "no pidfd",
+    "lost reply", "job failed", "manager unreadable", "origin changed", "attempt changed", "no pidfd",
     "launch identity changed before request", "launch identity changed before release",
     "missing job", "job manager changed", "launcher exited after job", "empty scope events", "inventory moved",
     "request gate expired", "request record write failed",
@@ -507,7 +507,7 @@ def request(address, bus_id, owner, unit, memory_max, deadline):
         stream.write('intent found\\n')
     if {outcome == 'lost reply'!r}:
         raise OSError('reply lost')
-    return '/org/freedesktop/systemd1/job/17'
+    return '/org/freedesktop/systemd1/job/17', {'failed' if outcome == 'job failed' else 'done'!r}
 
 class Bus:
     bus_id = 'bus'
@@ -655,7 +655,7 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
             # The owner may close the channel before the launcher reads back placement.
             assert log in {requested, requested + "checked\n"}
         else:
-            assert log == requested + ("" if outcome == "lost reply" else "checked\n")
+            assert log == requested + ("" if outcome in {"lost reply", "job failed"} else "checked\n")
         record_file, = placement_dir.glob("*.json")
         receipt = json.loads(record_file.read_text())
         before_request = json.loads(request_record.read_text(encoding="utf-8"))
@@ -712,6 +712,12 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
                 assert (directory / "cgroup.freeze").read_text() == "0\n"
             if outcome in {"missing job", "job manager changed", "lost reply", "attempt changed"}:
                 assert "job" not in receipt
+            if outcome == "job failed":
+                assert receipt["job"] == {
+                    **receipt["expected_manager"], "unit": receipt["unit"],
+                    "path": "/org/freedesktop/systemd1/job/17", "result": "failed",
+                    "attempt_id": receipt["attempt_id"],
+                }
             if outcome in {"cgroup changed", "refused", "launcher exited after job", *_REFUSED_EVENT_READS}:
                 assert receipt["job"]["path"] == "/org/freedesktop/systemd1/job/17"
                 assert receipt["job"]["attempt_id"] == receipt["attempt_id"]

@@ -217,7 +217,8 @@ def before_scope_payload(control_fd: int, attempt: str, unit: str, command: list
     return [*probe_payload("--before-scope"), str(control_fd), attempt, unit, *command]
 
 
-def _request_background_job(address: str, bus_id: str, owner: str, name: str, memory_max: int, deadline: float) -> str:
+def _request_background_job(address: str, bus_id: str, owner: str, name: str, memory_max: int,
+                            deadline: float) -> tuple[str, str]:
     # The isolated entry point must not import from the payload's cwd or PYTHONPATH.
     request = runpy.run_path(str(Path(__file__).resolve().with_name("work_scope_bus.py")))["request_scope_job"]
     return request(address, bus_id, owner, name, memory_max, deadline)
@@ -238,11 +239,13 @@ def _run_before_scope(control_fd: int, attempt: str, name: str, command: list[st
                 return 1
             address, deadline = request["address"], request["deadline"]
             bus_id, owner = request["bus_id"], request["owner"]
-            path = _request_background_job(address, bus_id, owner, name, request["memory_max"], deadline)
-            job = {"bus_id": bus_id, "owner": owner, "unit": name, "path": path, "result": "done"}
+            path, result = _request_background_job(address, bus_id, owner, name, request["memory_max"], deadline)
+            job = {"bus_id": bus_id, "owner": owner, "unit": name, "path": path, "result": result}
             # Report the terminal job before policy readback can fail or the launcher exits.
             control.settimeout(max(0, deadline - time.monotonic()))
             control.sendall(json.dumps({"attempt_id": attempt, "job": job}).encode("ascii") + b"\n")
+            if result != "done":
+                return 1
             bus = ScopeBus(f"--address={address}", deadline, env={})
             if (bus.bus_id, bus.owner) != (bus_id, owner):
                 return 1

@@ -229,12 +229,14 @@ def _matches_completed_job(job: object, data: dict) -> bool:
     if not isinstance(job, dict) or not isinstance(manager, dict):
         return False
     path, bus_id, owner, unit = job.get("path"), manager.get("bus_id"), manager.get("owner"), data.get("unit")
+    result = job.get("result")
     return (isinstance(path, str) and re.fullmatch(r"/org/freedesktop/systemd1/job/[0-9]+", path) is not None
             and isinstance(bus_id, str) and bool(bus_id)
             and isinstance(owner, str) and owner.startswith(":")
             and isinstance(unit, str) and unit.endswith(".scope")
+            and isinstance(result, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,63}", result) is not None
             and job == {"bus_id": bus_id, "owner": owner, "unit": unit, "path": path,
-                        "result": "done", "attempt_id": data["attempt_id"]})
+                        "result": result, "attempt_id": data["attempt_id"]})
 
 
 def _record_completed_job(intent: tuple[Path, dict], stream: BinaryIO) -> tuple[Path, dict]:
@@ -258,6 +260,8 @@ def verify_background_placement(
 ) -> ScopeControls:
     with control.makefile("rb") as stream:
         path, data = _record_completed_job(intent, stream)
+        if data["job"]["result"] != "done":
+            raise OSError("systemd scope job did not finish successfully")
         remaining = bus.deadline - time.monotonic()
         if remaining <= 0:
             raise OSError("scope launch deadline expired")
@@ -680,8 +684,8 @@ def _observe_locked_scope(attempt: str, inventory: tuple[Path, int], entry: dict
         return
     # A current unit or a missing job cannot establish what happened to
     # this request. Use only the result captured on the launch connection.
-    job_done = _matches_completed_job(data.get("job"), data)
-    job_status = "done" if job_done else "outcome unknown"
+    job = data.get("job")
+    job_status = job["result"] if isinstance(job, dict) and _matches_completed_job(job, data) else "outcome unknown"
     logger.info("Scope attempt %s: manager job %s; checkpoint retained", attempt, job_status)
     members = _observe_saved_object(data["original_cgroup"]["identity"], data["unit"], deadline)
     _require_named_inventory(records, directory)
@@ -689,7 +693,7 @@ def _observe_locked_scope(attempt: str, inventory: tuple[Path, int], entry: dict
         logger.info("Scope attempt %s: original cgroup has %s members; checkpoint retained", attempt, len(members))
     else:
         # This read-only pass does not close admission or authorize cleanup.
-        hold = "admission closure unproved" if job_done else "manager job outcome unknown"
+        hold = "manager job outcome unknown" if job_status == "outcome unknown" else "admission closure unproved"
         logger.info("Scope attempt %s: original cgroup observed empty; %s; checkpoint retained", attempt, hold)
 
 

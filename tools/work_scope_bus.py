@@ -91,7 +91,7 @@ class _Connection:
             raise OSError("systemd bus reply had the wrong shape")
         return value.value
 
-    def wait_for_job(self, owner, job, unit):
+    def wait_for_job(self, owner, job, unit) -> str:
         lib = self.lib
         # sd_bus_call leaves unrelated incoming messages queued, including a
         # JobRemoved sent before the start method replies.
@@ -105,9 +105,9 @@ class _Connection:
                 finally:
                     lib.sd_bus_message_unref(message)
                 if result is not None:
-                    if result != b"done":
-                        raise OSError("systemd scope job did not finish successfully")
-                    return
+                    if not re.fullmatch(rb"[a-z][a-z0-9-]{0,63}", result):
+                        raise OSError("systemd scope job reported an invalid result")
+                    return result.decode("ascii")
             if progress == 0:
                 _checked(lib.sd_bus_wait(self.bus, self.remaining()), "wait")
 
@@ -128,8 +128,9 @@ def _job_result(lib, message, owner, job, unit):
     return None
 
 
-def request_scope_job(address: str, bus_id: str, owner: str, unit: str, memory_max: int, deadline: float) -> str:
-    """Return the exact successful job path, not proof of cgroup placement."""
+def request_scope_job(address: str, bus_id: str, owner: str, unit: str, memory_max: int,
+                      deadline: float) -> tuple[str, str]:
+    """Return the matching job path and result, not proof of cgroup placement."""
     if not (address and re.fullmatch(r":[0-9]+\.[0-9]+", owner) and 0 < memory_max < 2**64):
         raise OSError("systemd scope request identity or policy was invalid")
     lib = _load_bus()
@@ -165,7 +166,6 @@ def request_scope_job(address: str, bus_id: str, owner: str, unit: str, memory_m
             job = connection.reply_value(reply, b"o")
         if not job.startswith(_JOB_PATH) or not job[len(_JOB_PATH):].isdigit():
             raise OSError("systemd returned an invalid scope job")
-        connection.wait_for_job(expected_owner, job, name)
-        return job.decode("ascii")
+        return job.decode("ascii"), connection.wait_for_job(expected_owner, job, name)
     finally:
         lib.sd_bus_unref(bus)
