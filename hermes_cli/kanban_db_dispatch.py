@@ -33,6 +33,7 @@ from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_dispatch_recovery.storage import (
     reconcile_pending_runtime_timeouts as _reconcile_pending_runtime_timeouts,
 )
+from hermes_cli.kanban_worker_placement import KanbanWorkerPlacement
 
 _log = logging.getLogger(__name__)
 
@@ -2492,9 +2493,6 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     dispatch = _restart_safe_worker_argv(task, cmd)
     from tools.process_registry import systemd_user_bus_env
     env = systemd_user_bus_env(env)
-    # Placement opens board storage, which imports the dispatcher during initialization.
-    from hermes_cli.kanban_worker_placement import KanbanWorkerPlacement
-
     log_f = _open_worker_log(task, board)
     try:
         proc = dispatch.spawn(
