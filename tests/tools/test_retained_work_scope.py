@@ -21,6 +21,7 @@ _REFUSED_EVENT_READS = {
 _ADMISSION_HOLDS = {"unresolved prior placement", "unreadable prior placement", "busy admission", "pending drain"}
 _OWNER_EXITS = {
     "owner exited before request save", "owner exited after request save", "owner exited after job save",
+    "owner exited after cgroup save",
 }
 
 
@@ -475,13 +476,20 @@ def _assert_owner_exit_retains_attempt(registry, command, tmp_path, use_pty, out
     assert receipt["request_may_have_run"] is may_have_run
     with caplog.at_level("INFO", logger=work_scope_placement.__name__):
         work_scope_placement.observe_standalone_scopes(set(), time.monotonic() + 3)
-    if outcome == "owner exited after job save":
+    if outcome in {"owner exited after job save", "owner exited after cgroup save"}:
         assert manager_log.read_text().splitlines().count("requested") == 1
         assert receipt["job"] == {
             "attempt_id": record.stem, "unit": receipt["unit"], **receipt["expected_manager"],
             "path": "/org/freedesktop/systemd1/job/17", "result": "done",
         }
-        assert "original_cgroup" not in receipt
+        if outcome == "owner exited after cgroup save":
+            assert receipt["original_cgroup"]["populated"] is True
+            assert (
+                f"Scope attempt {record.stem}: original cgroup observed empty; "
+                "admission closure unproved; checkpoint retained"
+            ) in caplog.text
+        else:
+            assert "original_cgroup" not in receipt
         message = "manager job done"
     else:
         assert not manager_log.exists()
@@ -623,6 +631,13 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
         receipt = json.loads(content)
         if outcome == "owner exited after job save" and "job" in receipt:
             write_record(path, content, **kwargs)
+            os._exit(73)
+        if outcome == "owner exited after cgroup save" and "original_cgroup" in receipt:
+            write_record(path, content, **kwargs)
+            directory = cgroup_root / receipt["unit"]
+            # Model the held launcher leaving the saved cgroup as its owner exits.
+            (directory / "cgroup.procs").write_text("")
+            (directory / "cgroup.events").write_text("populated 0\nfrozen 0\n")
             os._exit(73)
         if receipt.get("request_may_have_run") is True:
             _save_request_with_fault(outcome, write_record, path, content, kwargs)
@@ -775,6 +790,7 @@ sys.exit(result)
 
     if outcome in _OWNER_EXITS:
         _assert_owner_exit_retains_attempt(registry, command, tmp_path, use_pty, outcome, caplog)
+        assert not stops
         return
     if outcome in _ADMISSION_HOLDS:
         _assert_admission_refused(registry, command, use_pty, prior, prior_bytes, marker, manager_log, outcome)
