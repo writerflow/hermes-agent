@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Optional
 
@@ -741,12 +743,21 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     """Run the gateway without ever turning an inherited daemon TTY (tmux respawn loop, hidden
     Windows console) into a lazy-install ``input()`` prompt that blocks the event loop (#125607)."""
     from pm.extras import suppress_interactive_install_prompts
-    with suppress_interactive_install_prompts():
-        return await _start_gateway_runtime(config, replace, verbosity, force, idle_exit)
+    with ExitStack() as admission, suppress_interactive_install_prompts():
+        if sys.platform == "linux":
+            from tools.work_scope_placement import lock_scope_transition
+
+            try:
+                lock_scope_transition(admission, exclusive=False)
+            except OSError:
+                logger.warning("Gateway start refused: could not acquire the scope transition lock")
+                return False
+        return await _start_gateway_runtime(config, replace, verbosity, force, idle_exit, admission)
 
 
-async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace: bool = False,
-                                 verbosity: Optional[int] = 0, force: bool = False, idle_exit: bool = False) -> bool:
+async def _start_gateway_runtime(config: Optional[GatewayConfig], replace: bool,
+                                 verbosity: Optional[int], force: bool, idle_exit: bool,
+                                 admission: ExitStack) -> bool:
     """Start the gateway and run until interrupted; False if it failed to start (non-zero exit so
     systemd can auto-restart). ``replace`` kills any existing instance first (avoids restart-loop
     deadlocks); ``force`` starts without consulting the host owner at all; ``idle_exit`` arms the
@@ -940,6 +951,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
                 # gateway (chat -q, TUI) only uses the native WebSocket; it mounts on first request.
                 from gateway.run_api import warm_gateway_dashboard
                 warm_gateway_dashboard(runner)
+            # Startup is complete. Steady-state launches take their own admission locks.
+            admission.close()
             await wait_gateway_runtime(runner)
         finally:
             try:

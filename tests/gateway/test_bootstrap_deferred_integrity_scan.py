@@ -85,6 +85,7 @@ def _startup(monkeypatch, tmp_path):
         events.append(("runtime_waited", release.is_set()))
 
     monkeypatch.setattr("gateway.run._host_attach_or_none", AsyncMock(return_value=None))
+    monkeypatch.setattr("gateway.run_startup.recover_left_core_at_gateway_start", lambda: False)
     monkeypatch.setattr("gateway.status.get_running_pid", lambda: None)
     monkeypatch.setattr("tools.skills_sync.sync_skills", lambda quiet=True: None)
     monkeypatch.setattr("hermes_logging.setup_logging", lambda hermes_home, mode: tmp_path)
@@ -128,3 +129,31 @@ async def test_clean_previous_exit_launches_no_scan(_startup):
 
     assert events == ["runner_started", "ready", ("runtime_waited", False)]
     assert not scan_entered.is_set()
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.asyncio
+async def test_startup_releases_transition_lock_before_serving(_startup, tmp_path, monkeypatch):
+    from contextlib import ExitStack
+
+    from gateway import run_runtime
+    from gateway.config import GatewayConfig
+    from tools.work_scope_placement import lock_scope_transition
+
+    monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "locks"))
+    phases = []
+
+    def publish_ready(runner):
+        with ExitStack() as transition, pytest.raises(BlockingIOError):
+            lock_scope_transition(transition, exclusive=True)
+        phases.append("ready")
+
+    async def serve(runner):
+        with ExitStack() as transition:
+            lock_scope_transition(transition, exclusive=True)
+        phases.append("serving")
+
+    monkeypatch.setattr(run_runtime, "publish_gateway_runtime_ready", publish_ready)
+    monkeypatch.setattr(run_runtime, "wait_gateway_runtime", serve)
+    assert await run_bootstrap.start_gateway(config=GatewayConfig(), verbosity=None) is True
+    assert phases == ["ready", "serving"]
