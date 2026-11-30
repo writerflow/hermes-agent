@@ -1363,6 +1363,13 @@ def _prepare_checkout_for_update(
             git_cmd, branch, current_branch, switch_branch=switch_branch,
             _windows_gateway_resume=_windows_gateway_resume)
 
+    if sys.platform == "linux" and not release_tag and not in_place_update and current_branch != branch:
+        # CP0 can visit the local tip before CP1 moves to the fetched target.
+        # Refuse that intermediate rollback before stashing or pausing anything.
+        local_tip = _resolved_commit(git_cmd, f"refs/heads/{branch}")
+        if local_tip:
+            _refuse_before_commit_point(git_cmd, local_tip, _windows_gateway_resume)
+
     if not release_tag and not in_place_update and current_branch == "HEAD" != branch:
         print(f"  ⚠ Currently on detached HEAD — switching to {branch} for update...")
         # Before the stash: its refs/stash would contain HEAD until it is dropped.

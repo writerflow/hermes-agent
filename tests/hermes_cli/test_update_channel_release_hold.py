@@ -145,6 +145,36 @@ def test_channel_switch_stops_when_scope_admission_cannot_be_closed(source, monk
     assert source.completed == []
 
 
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("local_ahead", [False, True], ids=["older-local-tip", "current-local-tip"])
+def test_parked_checkout_checks_local_branch_before_pausing(source, monkeypatch, capsys, local_ahead):
+    git(source.root, "switch", "-c", "parked")
+    if not local_ahead:
+        git(source.root, "branch", "-f", "main", "HEAD^")
+    origin = source.root.parent / "origin"
+    git(origin, "commit", "--allow-empty", "-qm", "forward update")
+    forward = git(origin, "rev-parse", "HEAD")
+    paused = []
+
+    def record_pause():
+        paused.append(git(source.root, "rev-parse", "HEAD"))
+        raise SystemExit(2)  # Stop at this boundary; never quiesce a service.
+
+    monkeypatch.setattr(update_cmd._posix_pause, "pause_at_commit_point", record_pause)
+    with pytest.raises(SystemExit) as stopped:
+        update_cmd._cmd_update_impl(source.parser.parse_args(["update", "--branch", "main", "--yes"]), False)
+
+    assert git(source.root, "rev-parse", "origin/main") == forward
+    assert git(source.root, "rev-parse", "HEAD") == source.installed
+    assert git(source.root, "branch", "--show-current") == "parked"
+    assert source.completed == []
+    if local_ahead:
+        assert stopped.value.code == 2 and paused == [source.installed]
+    else:
+        assert stopped.value.code == 1 and paused == []
+        assert "cannot close background scope admission across this host" in capsys.readouterr().out
+
+
 def test_an_explicit_branch_to_a_pre_runtime_commit_is_still_refused(source, monkeypatch, capsys):
     _ledgered(source.home)
 
