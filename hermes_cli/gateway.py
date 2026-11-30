@@ -3611,9 +3611,10 @@ def _require_service_installed(action: str, system: bool = False) -> None:
 def systemd_start(system: bool = False):
     system = _systemd_scope_preamble("start", system, preflight_user=True)
     gateway_service_owner.refuse_foreign_systemd_unit("start", system)
-    # HERMES_HOME sync happens in refresh's systemd_unit_is_current gate; the unit is guaranteed to exist here.
-    refresh_systemd_unit_if_needed(system=system)
-    _run_systemctl(["start", get_service_name()], system=system, check=True, timeout=30)
+    with contextlib.ExitStack() as admission:
+        gateway_service_owner.lock_user_service_activation(admission, system=system)
+        refresh_systemd_unit_if_needed(system=system)
+        _run_systemctl(["start", get_service_name()], system=system, check=True, timeout=30)
     print(f"✓ {_service_scope_label(system).capitalize()} service started")
 
 
@@ -3636,19 +3637,18 @@ def systemd_stop(system: bool = False):
 def systemd_restart(system: bool = False):
     system = _systemd_scope_preamble("restart", system, preflight_user=True)
     gateway_service_owner.refuse_foreign_systemd_unit("restart", system)
-    # HERMES_HOME sync happens in refresh's systemd_unit_is_current gate; its os.environ mutation
-    # persists for the get_running_pid / drain-timeout reads below.
+    with contextlib.ExitStack() as admission:
+        gateway_service_owner.lock_user_service_activation(admission, system=system)
+        _restart_admitted_systemd_service(system)
+
+
+def _restart_admitted_systemd_service(system: bool):
     refresh_systemd_unit_if_needed(system=system)
     from gateway.status import get_running_pid
     pid = get_running_pid() or _systemd_main_pid(system=system)
     if pid is not None and probe_gateway_loop_liveness(pid) == GATEWAY_LOOP_WEDGED:
-        # Event loop provably dead: SIGUSR1 can't drain it, so bounded SIGTERM → SIGKILL and let systemd relaunch.
+        # A wedged loop cannot handle SIGUSR1 (#81642); a busy but live loop still drains.
         print(
-            # Health probe says the event loop is provably dead (#81642): the gateway cannot process a
-            # graceful shutdown, so waiting the full drain budget only stalls the restart (and `hermes
-            # update` behind it) for 180s. Bounded escalation instead: SIGTERM grace → SIGKILL → proceed,
-            # ~10s worst case. Never taken for a busy-but-alive gateway — a fresh heartbeat keeps the drain
-            # path (and the #86684 cron drain floor) fully intact.
             f"⚠ Gateway PID {pid} event loop is unresponsive — "
             "skipping graceful drain and forcing a bounded stop..."
         )

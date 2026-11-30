@@ -16,8 +16,23 @@ from __future__ import annotations
 import os
 import plistlib
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 from xml.parsers.expat import ExpatError
+
+
+def lock_user_service_activation(admission: ExitStack, *, system: bool) -> None:
+    """Keep same-domain Linux service requests out of a scope transition."""
+    if system or sys.platform != "linux":
+        return  # A system unit can run in a different OS user's lock domain.
+    from tools.work_scope_placement import lock_scope_transition
+
+    try:
+        lock_scope_transition(admission, exclusive=False)
+    except OSError:
+        print("Cannot start or restart the gateway while the scope transition lock is busy or unavailable.",
+              file=sys.stderr)
+        raise SystemExit(1) from None
 
 
 def pinned_home(definition_path: Path) -> str | None:
