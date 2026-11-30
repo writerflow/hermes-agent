@@ -242,6 +242,13 @@ def _matches_completed_job(job: object, data: dict) -> bool:
 def _record_completed_job(intent: tuple[Path, dict], stream: BinaryIO) -> tuple[Path, dict]:
     path, data = intent
     message = _read_attempt_report(stream, data["attempt_id"])
+    if "manager_rejection" in message:
+        expected = {**data["expected_manager"], "unit": data["unit"]}
+        if message != {"attempt_id": data["attempt_id"], "manager_rejection": expected}:
+            raise OSError("launcher did not report the matching scope request rejection")
+        # An error reply does not prove placement had no side effects.
+        _save_placement(path, {**data, "manager_rejection": {**expected, "attempt_id": data["attempt_id"]}})
+        raise OSError("systemd manager rejected the scope request")
     reported_job = message.get("job")
     if not isinstance(reported_job, dict) or "attempt_id" in reported_job:
         raise OSError("launcher did not report the matching completed scope job")
@@ -704,7 +711,7 @@ def _background_request_hold(data: dict) -> str | None:
         return None
     if may_have_run is not False:
         return "request record is invalid"
-    if data["state"] != "unresolved" or {"job", "original_cgroup", "placement"} & data.keys():
+    if data["state"] != "unresolved" or {"job", "original_cgroup", "placement", "manager_rejection"} & data.keys():
         return "request record conflicts with placement evidence"
     return "launcher was not authorized to request placement"
 

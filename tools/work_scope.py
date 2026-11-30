@@ -218,10 +218,30 @@ def before_scope_payload(control_fd: int, attempt: str, unit: str, command: list
 
 
 def _request_background_job(address: str, bus_id: str, owner: str, name: str, memory_max: int,
-                            deadline: float) -> tuple[str, str]:
+                            deadline: float) -> tuple[str, str] | None:
+    """Return None only for an error reply from the pinned manager."""
     # The isolated entry point must not import from the payload's cwd or PYTHONPATH.
-    request = runpy.run_path(str(Path(__file__).resolve().with_name("work_scope_bus.py")))["request_scope_job"]
-    return request(address, bus_id, owner, name, memory_max, deadline)
+    wire = runpy.run_path(str(Path(__file__).resolve().with_name("work_scope_bus.py")))
+    try:
+        return wire["request_scope_job"](address, bus_id, owner, name, memory_max, deadline)
+    except wire["ScopeRequestRejected"]:
+        return None
+
+
+def _report_background_job(control, request, attempt, name) -> bool:
+    address, deadline = request["address"], request["deadline"]
+    bus_id, owner = request["bus_id"], request["owner"]
+    outcome = _request_background_job(address, bus_id, owner, name, request["memory_max"], deadline)
+    manager = {"bus_id": bus_id, "owner": owner, "unit": name}
+    if outcome is None:
+        report = {"attempt_id": attempt, "manager_rejection": manager}
+    else:
+        path, result = outcome
+        report = {"attempt_id": attempt, "job": {**manager, "path": path, "result": result}}
+    # Report the reply before policy readback can fail or the launcher exits.
+    control.settimeout(max(0, deadline - time.monotonic()))
+    control.sendall(json.dumps(report).encode("ascii") + b"\n")
+    return outcome is not None and outcome[1] == "done"
 
 
 def _run_before_scope(control_fd: int, attempt: str, name: str, command: list[str]) -> int:
@@ -239,12 +259,7 @@ def _run_before_scope(control_fd: int, attempt: str, name: str, command: list[st
                 return 1
             address, deadline = request["address"], request["deadline"]
             bus_id, owner = request["bus_id"], request["owner"]
-            path, result = _request_background_job(address, bus_id, owner, name, request["memory_max"], deadline)
-            job = {"bus_id": bus_id, "owner": owner, "unit": name, "path": path, "result": result}
-            # Report the terminal job before policy readback can fail or the launcher exits.
-            control.settimeout(max(0, deadline - time.monotonic()))
-            control.sendall(json.dumps({"attempt_id": attempt, "job": job}).encode("ascii") + b"\n")
-            if result != "done":
+            if not _report_background_job(control, request, attempt, name):
                 return 1
             bus = ScopeBus(f"--address={address}", deadline, env={})
             if (bus.bus_id, bus.owner) != (bus_id, owner):

@@ -353,13 +353,29 @@ def _assert_admission_refused(registry, command, use_pty, prior, prior_bytes, ma
         assert prior.read_bytes() == prior_bytes
 
 
+def _assert_request_rejection(outcome, receipt, record_file, spawn_again):
+    if outcome == "manager rejected":
+        assert receipt["manager_rejection"] == {
+            **receipt["expected_manager"], "unit": receipt["unit"],
+            "attempt_id": receipt["attempt_id"],
+        }
+        assert "job" not in receipt
+        assert "placement" not in receipt
+        with pytest.raises(RuntimeError):
+            spawn_again()
+        assert json.loads(record_file.read_text()) == receipt
+    else:
+        assert "manager_rejection" not in receipt
+
+
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize("use_pty", [False, True], ids=["pipe", "pty"])
 @pytest.mark.parametrize("outcome", [
     "refused", "admitted", "write failed", "birth changed", "manager changed",
     "invocation changed", "cgroup changed", *_REFUSED_EVENT_READS,
     "cgroup handle changed", "cgroup handle unreadable", "missing kill file",
-    "lost reply", "job failed", "manager unreadable", "origin changed", "attempt changed", "no pidfd",
+    "lost reply", "manager rejected", "rejection manager changed", "job failed",
+    "manager unreadable", "origin changed", "attempt changed", "no pidfd",
     "launch identity changed before request", "launch identity changed before release",
     "missing job", "job manager changed", "launcher exited after job", "empty scope events", "inventory moved",
     "request gate expired", "request record write failed",
@@ -507,6 +523,8 @@ def request(address, bus_id, owner, unit, memory_max, deadline):
         stream.write('intent found\\n')
     if {outcome == 'lost reply'!r}:
         raise OSError('reply lost')
+    if {outcome in {'manager rejected', 'rejection manager changed'}!r}:
+        return None
     return '/org/freedesktop/systemd1/job/17', {'failed' if outcome == 'job failed' else 'done'!r}
 
 class Bus:
@@ -552,6 +570,8 @@ def verify(*args, **kwargs):
             }})
         return observation
 def report_json(value):
+    if 'manager_rejection' in value and {outcome == 'rejection manager changed'!r}:
+        value['manager_rejection']['owner'] = ':1.999'
     if 'job' in value:
         if {outcome == 'attempt changed'!r}:
             value['attempt_id'] = '0' * 32
@@ -655,7 +675,8 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
             # The owner may close the channel before the launcher reads back placement.
             assert log in {requested, requested + "checked\n"}
         else:
-            assert log == requested + ("" if outcome in {"lost reply", "job failed"} else "checked\n")
+            refused_request = {"lost reply", "job failed", "manager rejected", "rejection manager changed"}
+            assert log == requested + ("" if outcome in refused_request else "checked\n")
         record_file, = placement_dir.glob("*.json")
         receipt = json.loads(record_file.read_text())
         before_request = json.loads(request_record.read_text(encoding="utf-8"))
@@ -693,6 +714,8 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
             }
         else:
             assert receipt["state"] == "unresolved"
+            _assert_request_rejection(outcome, receipt, record_file,
+                                      lambda: registry.spawn_local(command, cwd=str(tmp_path), use_pty=use_pty))
             if outcome in {"launch identity changed before release", *_REFUSED_EVENT_READS}:
                 observation = receipt["after_refusal"]
                 assert observation["launcher_exited"] is True
