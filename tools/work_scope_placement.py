@@ -208,10 +208,28 @@ def request_background_drain(attempt: str, session_id: str, unit: str) -> None:
                     data["session_id"], data["unit"]) != (1, "background_tool", attempt, _boot_id(), session_id, unit):
                 raise ValueError("scope receipt does not match the stop request")
             if data.get("drain_pending") is not True:
+                closure = _unreleased_request_closure(data)
+                if closure is not None:
+                    data["placement_request_closed"] = closure
                 _require_named_inventory(records, directory)
                 _save_placement(Path(f"/proc/self/fd/{directory}/{name}"), {**data, "drain_pending": True})
     except (OSError, ValueError, KeyError):
         logger.info("Scope attempt %s: could not record drain request; checkpoint retained", attempt)
+
+
+def _unreleased_request_closure(data: dict) -> str | None:
+    # The writer closes the one-shot gate before dropping the attempt lock.
+    # It persists verified state before release. This accounts for this
+    # request only, not cgroup drain or other possible sources of admission.
+    if data.get("state") != "unresolved" or {"placement", "after_refusal", "manager_rejection"} & data.keys():
+        return None
+    sent = data.get("request_may_have_run")
+    if sent is False and not {"job", "original_cgroup"} & data.keys():
+        return "not sent"
+    job = data.get("job")
+    if sent is True and isinstance(job, dict) and job.get("result") == "done" and _matches_completed_job(job, data):
+        return "job done"
+    return None
 
 
 def _read_attempt_report(stream: BinaryIO, attempt: str) -> dict:

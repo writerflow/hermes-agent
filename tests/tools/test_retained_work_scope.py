@@ -496,7 +496,19 @@ def _assert_owner_exit_retains_attempt(registry, command, tmp_path, use_pty, out
         message = ("manager job outcome unknown" if may_have_run
                    else "launcher was not authorized to request placement")
     assert f"Scope attempt {record.stem}: {message}" in caplog.text
-    _assert_admission_refused(registry, command, use_pty, record, saved, tmp_path / "payload",
+    assert record.read_bytes() == saved
+    with ExitStack() as files:
+        work_scope_placement._lock_background_attempt(record, files)
+        work_scope_placement.request_background_drain(record.stem, receipt["session_id"], receipt["unit"])
+        assert record.read_bytes() == saved
+    work_scope_placement.request_background_drain(record.stem, receipt["session_id"], receipt["unit"])
+    expected = {**receipt, "drain_pending": True}
+    if not may_have_run:
+        expected["placement_request_closed"] = "not sent"
+    elif "job" in receipt:
+        expected["placement_request_closed"] = "job done"
+    assert json.loads(record.read_bytes()) == expected
+    _assert_admission_refused(registry, command, use_pty, record, record.read_bytes(), tmp_path / "payload",
                               tmp_path / "manager", outcome)
 
 
@@ -626,8 +638,11 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
 
     monkeypatch.setattr(work_scope.ScopeBus, "_read", bus_read)
     write_record = work_scope_placement.atomic_write_text
+    recovery_pid = os.getpid()
 
     def write_with_fault(path, content, **kwargs):
+        if outcome in _OWNER_EXITS and os.getpid() == recovery_pid:
+            return write_record(path, content, **kwargs)
         receipt = json.loads(content)
         if outcome == "owner exited after job save" and "job" in receipt:
             write_record(path, content, **kwargs)
