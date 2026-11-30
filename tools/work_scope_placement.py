@@ -491,7 +491,7 @@ def background_transition_hold(home: Path) -> str | None:
     return None
 
 
-def _require_no_unresolved_background_placement(directory: int, deadline: float) -> None:
+def _require_background_admission_open(directory: int, deadline: float) -> None:
     with os.scandir(directory) as inventory:
         for item in inventory:
             if time.monotonic() >= deadline:
@@ -506,6 +506,8 @@ def _require_no_unresolved_background_placement(directory: int, deadline: float)
                 1, "background_tool", attempt, "verified",
             ):
                 raise OSError("a previous background scope placement is unresolved")
+            if data.get("drain_pending", False) is not False:
+                raise OSError("a previous background scope drain is pending")
 
 
 def _open_original_directory(parts: list[str], files: ExitStack) -> int:
@@ -624,7 +626,7 @@ def spawn_verified_background(name, session_id, argv, memory_max, address, spawn
             # A successor must see the prior intent, not race its publication.
             # Keep this guard until the private gate is closed on either outcome.
             directory = _lock_background_admission(records, admission)
-            _require_no_unresolved_background_placement(directory, time.monotonic() + 3)
+            _require_background_admission_open(directory, time.monotonic() + 3)
             owner, launcher = socket.socketpair()
             child.enter_context(owner)
             child.enter_context(launcher)

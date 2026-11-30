@@ -14,7 +14,7 @@ _REFUSED_EVENT_READS = {
     "receipt write failed": True, "empty after refusal": False, "unreadable after refusal": None,
     "member in a child group": True, "member moved out": True,
 }
-_ADMISSION_HOLDS = {"unresolved prior placement", "unreadable prior placement", "busy admission"}
+_ADMISSION_HOLDS = {"unresolved prior placement", "unreadable prior placement", "busy admission", "pending drain"}
 
 
 @pytest.mark.platforms("linux")
@@ -71,6 +71,21 @@ def _assert_moved_inventory(outcome, records):
 def _seed_prior_placement(prior, outcome):
     if outcome == "write failed":
         prior.parent.write_text("not a directory")
+    if outcome == "pending drain":
+        with ExitStack() as files:
+            directory = work_scope_placement._lock_background_admission(prior.parent, files)
+            work_scope_placement._lock_background_attempt(
+                Path(prior.name), files, create=True, directory=directory,
+            )
+        unit = "hermes-worker-proc_prior.scope"
+        prior.write_text(json.dumps({
+            "version": 1, "attempt_id": prior.stem, "session_id": "proc_prior",
+            "role": "background_tool", "unit": unit, "state": "verified",
+            "boot_id": work_scope_placement._boot_id(),
+        }))
+        work_scope_placement.request_background_drain(prior.stem, "proc_prior", unit)
+        assert json.loads(prior.read_bytes())["drain_pending"] is True
+        return prior.read_bytes()
     if outcome not in {"unresolved prior placement", "unreadable prior placement"}:
         return b""
     prior.parent.mkdir()
