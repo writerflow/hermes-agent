@@ -740,7 +740,7 @@ def test_checkpoint_keeps_scoped_attempt_without_signalling(monkeypatch, tmp_pat
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize("change", ["none", "new handle", "other boot", "symlink parent",
                                      "no checkpoint", "bad checkpoint", "intent only",
-                                     "completed job", "unreadable subtree", "population changed",
+                                     "completed job", "unreadable subtree", "population changed", "late placement",
                                      "busy checkpoint", "busy standalone", "missing lock",
                                      "replaced checkpoint inventory", "replaced standalone inventory"])
 def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, caplog, change):
@@ -782,7 +782,7 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
     }
     receipt = records / f"{attempt}.json"
     deferred = change in {"busy checkpoint", "busy standalone", "missing lock"}
-    if deferred:
+    if deferred or change == "late placement":
         data["drain_pending"] = True
     if deferred or change in {"completed job", "unreadable subtree", "population changed"}:
         manager = {"bus_id": "bus-fixture", "owner": ":1.7"}
@@ -831,6 +831,7 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
         "none": "original cgroup observed empty; manager job outcome unknown; checkpoint retained",
         "no checkpoint": "original cgroup observed empty; manager job outcome unknown; checkpoint retained",
         "bad checkpoint": "original cgroup observed empty; manager job outcome unknown; checkpoint retained",
+        "late placement": "original cgroup observed empty; manager job outcome unknown; checkpoint retained",
         "completed job": "original cgroup observed empty; admission closure unproved; checkpoint retained",
     }.get(change, "original cgroup observation unknown; checkpoint retained")
     if not (replaced and checkpoint_bytes is None):
@@ -846,6 +847,15 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
     else:
         assert json.loads(checkpoint.read_text()) == [entry]
     assert json.loads(receipt.read_text()) == data
+    if change == "late placement":
+        # A delayed manager effect can arrive after even a stable empty read.
+        (scope / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+        with pytest.raises(OSError, match="previous background scope placement is unresolved"):
+            work_scope_placement.spawn_verified_background(
+                "replacement.scope", "replacement", ["unused"], 64, "unused",
+                lambda *args, **kwargs: pytest.fail("replacement reached spawn"), {}, {},
+            )
+        assert json.loads(receipt.read_text()) == data
 
 
 @pytest.mark.platforms("linux")
