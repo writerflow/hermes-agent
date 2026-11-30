@@ -3,6 +3,7 @@
 import json
 import os
 import shlex
+import socket
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -125,6 +126,39 @@ def test_scoped_worker_does_not_start_while_launch_is_held(tmp_path, monkeypatch
     assert attempts == [], "started a worker while admission was held"
     if saved is not None:
         assert receipt.read_bytes() == saved
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("replace", [False, True], ids=["same-directory", "replacement-directory"])
+def test_waiting_worker_releases_only_with_original_inventory(tmp_path, monkeypatch, replace):
+    monkeypatch.setattr(work_scope_placement, "get_routing_process_hermes_home", lambda: tmp_path)
+    records = tmp_path / "work-scope-placements"
+    original = tmp_path / "saved-placements"
+    dispatch = process_registry.GatewayChildDispatch(
+        "scoped", ["systemd-run", "--unit", "hermes-worker-test", "--", "worker"],
+    )
+    worker = object()
+
+    peer = None
+    with ExitStack() as files:
+        def spawn(_argv, *, pass_fds, **_kwargs):
+            nonlocal peer
+            peer = files.enter_context(socket.socket(fileno=os.dup(pass_fds[0])))
+            peer.settimeout(3)
+            if replace:
+                records.rename(original)
+                records.mkdir()
+                (records / "admission.lock").write_bytes((original / "admission.lock").read_bytes())
+            peer.sendall(b"V")
+            return worker
+
+        if replace:
+            with pytest.raises(process_registry.RestartSafeScopeUnavailable):
+                dispatch.spawn(spawn, env={})
+        else:
+            assert dispatch.spawn(spawn, env={}) is worker
+        assert peer is not None
+        assert peer.recv(1) == (b"" if replace else b"R")
 
 
 def _assert_admission_refused(registry, command, use_pty, prior, prior_bytes, marker, manager_log, outcome):
