@@ -502,19 +502,26 @@ def test_checkpoint_keeps_scoped_attempt_without_signalling(monkeypatch, tmp_pat
 @pytest.mark.parametrize("change", ["none", "new handle", "other boot", "symlink parent",
                                      "no checkpoint", "bad checkpoint", "intent only",
                                      "completed job", "unreadable subtree", "population changed",
-                                     "busy checkpoint", "busy standalone", "missing lock"])
+                                     "busy checkpoint", "busy standalone", "missing lock",
+                                     "replaced checkpoint inventory", "replaced standalone inventory"])
 def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, caplog, change):
     attempt = "a" * 32
     unit = "hermes-worker-proc_fixture.scope"
     entry = {"session_id": "proc_fixture", "scope_placement_id": attempt, "systemd_unit": unit}
     checkpoint = tmp_path / "processes.json"
-    standalone = {"no checkpoint", "intent only", "busy standalone", "missing lock"}
+    standalone = {"no checkpoint", "intent only", "busy standalone", "missing lock", "replaced standalone inventory"}
     checkpoint_bytes = None if change in standalone else (
         "{" if change == "bad checkpoint" else json.dumps([entry]))
     if checkpoint_bytes is not None:
         checkpoint.write_text(checkpoint_bytes)
     records = tmp_path / "work-scope-placements"
-    records.mkdir()
+    moved = tmp_path / "saved-placements"
+    replaced = change.startswith("replaced ")
+    with ExitStack() as files:
+        work_scope_placement._lock_background_admission(records, files)
+    if replaced:
+        records.rename(moved)
+        records.mkdir()
     root = tmp_path / "cgroups"
     parent = root / "work.slice"
     scope = parent / unit
@@ -577,8 +584,8 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
                 work_scope_placement.fcntl.flock(lock.fileno(), work_scope_placement.fcntl.LOCK_EX)
         assert process_registry.ProcessRegistry().recover_from_checkpoint() == 0
 
-    if deferred:
-        assert reads == 0, "recovery read the cgroup without the attempt lock"
+    if deferred or replaced:
+        assert reads == 0, "recovery read the cgroup without the original inventory and attempt locks"
         assert not any("manager job" in msg for msg in caplog.messages)
         assert lock_path.exists() == (change != "missing lock")
     expected = {
@@ -587,7 +594,11 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
         "bad checkpoint": "original cgroup observed empty; manager job outcome unknown; checkpoint retained",
         "completed job": "original cgroup observed empty; admission closure unproved; checkpoint retained",
     }.get(change, "original cgroup observation unknown; checkpoint retained")
-    assert sum(attempt in msg and expected in msg for msg in caplog.messages) == 1
+    if not (replaced and checkpoint_bytes is None):
+        assert sum(attempt in msg and expected in msg for msg in caplog.messages) == 1
+    if replaced:
+        assert not (records / "admission.lock").exists()
+        assert (moved / "admission.lock").is_file()
     assert not named_stops
     if checkpoint_bytes is None:
         assert not checkpoint.exists()
@@ -621,7 +632,8 @@ def test_recovery_checks_saved_job_without_retrying(monkeypatch, tmp_path, caplo
         }.get(change, {}))
         data["job"] = job
     receipt = tmp_path / "work-scope-placements" / f"{attempt}.json"
-    receipt.parent.mkdir()
+    with ExitStack() as files:
+        work_scope_placement._lock_background_admission(receipt.parent, files)
     receipt.write_text(json.dumps(data))
     receipt.with_suffix(".lock").touch()
     checkpoint = tmp_path / "processes.json"

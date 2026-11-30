@@ -546,26 +546,30 @@ def _observe_saved_object(saved: dict, unit: str, deadline: float) -> list:
 
 
 def _observe_scope_receipt(attempt: str, deadline: float, *, entry: dict | None = None,
-                           directory: int | None = None) -> None:
+                           inventory: tuple[Path, int] | None = None) -> None:
     if (sys.platform != "linux" or time.monotonic() >= deadline
             or not isinstance(attempt, str) or not re.fullmatch(r"[0-9a-f]{32}", attempt)):
         return
     try:
         with ExitStack() as files:
-            if directory is None:
+            if inventory is None:
                 records = get_routing_process_hermes_home() / "work-scope-placements"
-                directory = os.open(records, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-                files.callback(os.close, directory)
+                directory = _lock_background_admission(records, files, initialize=False)
+            else:
+                records, directory = inventory
             # Use the same inventory directory for the lock and the receipt.
             # A missing lock cannot be recreated by a successor.
             _lock_background_attempt(Path(f"{attempt}.json"), files, directory=directory)
-            _observe_locked_scope(attempt, directory, entry, deadline)
+            _observe_locked_scope(attempt, (records, directory), entry, deadline)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, work_scope.ScopeVerificationError):
         logger.info("Scope attempt %s: original cgroup observation unknown; checkpoint retained", attempt)
 
 
-def _observe_locked_scope(attempt: str, directory: int, entry: dict | None, deadline: float) -> None:
+def _observe_locked_scope(attempt: str, inventory: tuple[Path, int], entry: dict | None, deadline: float) -> None:
+    records, directory = inventory
+    _require_named_inventory(records, directory)
     data = _read_scope_receipt(attempt, directory)
+    _require_named_inventory(records, directory)
     if (data["version"] != 1 or data["role"] != "background_tool" or data["attempt_id"] != attempt
             or data["boot_id"] != _boot_id()):
         raise ValueError("scope receipt does not match the attempt and boot")
@@ -577,6 +581,7 @@ def _observe_locked_scope(attempt: str, directory: int, entry: dict | None, dead
     job_status = "done" if job_done else "outcome unknown"
     logger.info("Scope attempt %s: manager job %s; checkpoint retained", attempt, job_status)
     members = _observe_saved_object(data["original_cgroup"]["identity"], data["unit"], deadline)
+    _require_named_inventory(records, directory)
     if members:
         logger.info("Scope attempt %s: original cgroup has %s members; checkpoint retained", attempt, len(members))
     else:
@@ -597,15 +602,14 @@ def observe_standalone_scopes(linked: set[str], deadline: float) -> None:
     path = get_routing_process_hermes_home() / "work-scope-placements"
     try:
         with ExitStack() as files:
-            directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            files.callback(os.close, directory)
+            directory = _lock_background_admission(path, files, initialize=False)
             for item in files.enter_context(os.scandir(directory)):
                 if time.monotonic() >= deadline:
                     logger.info("Standalone scope inventory not fully observed; holds unchanged")
                     return
                 attempt, suffix = os.path.splitext(item.name)
                 if suffix == ".json" and attempt not in linked:
-                    _observe_scope_receipt(attempt, deadline, directory=directory)
+                    _observe_scope_receipt(attempt, deadline, inventory=(path, directory))
     except OSError:
         logger.debug("Standalone scope inventory unavailable; holds unchanged")
 
