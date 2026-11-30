@@ -31,6 +31,36 @@ def test_admission_refuses_lost_inventory(tmp_path, replace):
     assert records.exists() == replace
 
 
+@pytest.mark.platforms("linux")
+def test_stop_leaves_receipts_alone_when_inventory_moves(monkeypatch, tmp_path):
+    records = tmp_path / "work-scope-placements"
+    moved = tmp_path / "saved-placements"
+    attempt = "a" * 32
+    unit = "hermes-worker-proc_fixture.scope"
+    with ExitStack() as files:
+        directory = work_scope_placement._lock_background_admission(records, files)
+        work_scope_placement._lock_background_attempt(Path(f"{attempt}.json"), files, create=True, directory=directory)
+    receipt = records / f"{attempt}.json"
+    data = json.dumps({"version": 1, "role": "background_tool", "attempt_id": attempt,
+                       "boot_id": work_scope_placement._boot_id(), "session_id": "proc_fixture", "unit": unit})
+    receipt.write_text(data)
+    monkeypatch.setattr(work_scope_placement, "get_routing_process_hermes_home", lambda: tmp_path)
+    read = work_scope_placement._read_scope_receipt
+
+    def read_before_move(*args, **kwargs):
+        result = read(*args, **kwargs)
+        records.rename(moved)
+        records.mkdir()
+        receipt.write_text("{}")
+        return result
+
+    monkeypatch.setattr(work_scope_placement, "_read_scope_receipt", read_before_move)
+    work_scope_placement.request_background_drain(attempt, "proc_fixture", unit)
+
+    assert receipt.read_text() == "{}"
+    assert (moved / receipt.name).read_text() == data
+
+
 def _assert_moved_inventory(outcome, records):
     if outcome == "inventory moved":
         assert not list(records.glob("*.json")), "wrote an intent into an unchecked directory"

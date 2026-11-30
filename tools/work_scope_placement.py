@@ -187,19 +187,22 @@ def _lock_background_attempt(path: Path, files: ExitStack, *, create: bool = Fal
 
 
 def request_background_drain(attempt: str, session_id: str, unit: str) -> None:
-    """Close this attempt's managed admission without authorizing signals."""
+    """Record a drain request without authorizing signals."""
     if sys.platform != "linux" or not re.fullmatch(r"[0-9a-f]{32}", attempt):
         return
-    path = get_routing_process_hermes_home() / "work-scope-placements" / f"{attempt}.json"
+    records = get_routing_process_hermes_home() / "work-scope-placements"
+    name = f"{attempt}.json"
     try:
         with ExitStack() as files:
-            _lock_background_attempt(path, files)
-            data = _read_scope_receipt(attempt)
+            directory = _lock_background_admission(records, files, initialize=False)
+            _lock_background_attempt(Path(name), files, directory=directory)
+            data = _read_scope_receipt(attempt, directory)
             if (data["version"], data["role"], data["attempt_id"], data["boot_id"],
                     data["session_id"], data["unit"]) != (1, "background_tool", attempt, _boot_id(), session_id, unit):
                 raise ValueError("scope receipt does not match the stop request")
             if data.get("drain_pending") is not True:
-                _save_placement(path, {**data, "drain_pending": True})
+                _require_named_inventory(records, directory)
+                _save_placement(Path(f"/proc/self/fd/{directory}/{name}"), {**data, "drain_pending": True})
     except (OSError, ValueError, KeyError):
         logger.info("Scope attempt %s: could not record drain request; checkpoint retained", attempt)
 
