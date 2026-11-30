@@ -221,17 +221,24 @@ def test_transition_keeps_worker_in_another_home_from_starting(tmp_path, monkeyp
 @pytest.mark.platforms("linux")
 def test_transition_waits_for_a_launch_in_another_home(tmp_path, monkeypatch):
     import hermes_constants
-    from hermes_cli import update_downgrade_guard
+    from hermes_cli import profiles, update_downgrade_guard
 
-    first, second = tmp_path / "first", tmp_path / "second"
-    first.mkdir()
-    second.mkdir()
+    first = tmp_path / "default"
+    second = first / "profiles" / "other"
+    second.mkdir(parents=True)
     monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "host-locks"))
+    monkeypatch.setattr(profiles, "_get_default_hermes_home", lambda: first)
     monkeypatch.setattr(hermes_constants, "get_routing_process_hermes_home", lambda: first)
     monkeypatch.setattr(work_scope_placement, "get_routing_process_hermes_home", lambda: second)
     monkeypatch.setattr(update_downgrade_guard, "_updater_git", lambda *_: lambda *args: 1)
     scans = []
-    monkeypatch.setattr(work_scope_placement, "background_transition_hold", lambda home: scans.append(home))
+    scan = work_scope_placement.background_transition_hold
+
+    def scan_home(home):
+        scans.append(home)
+        return scan(home)
+
+    monkeypatch.setattr(work_scope_placement, "background_transition_hold", scan_home)
     dispatch = process_registry.GatewayChildDispatch(
         "scoped", ["systemd-run", "--unit", "hermes-worker-test", "--", "worker"],
     )
@@ -244,8 +251,12 @@ def test_transition_waits_for_a_launch_in_another_home(tmp_path, monkeypatch):
 
     with pytest.raises(process_registry.RestartSafeScopeUnavailable):
         dispatch.spawn(spawn, env={})
-    assert update_downgrade_guard.background_scope_refusal("git", tmp_path, "target") is not None
-    assert scans and scans[0] == first
+    receipt = second / "work-scope-placements" / ("a" * 32 + ".json")
+    saved = _seed_prior_placement(receipt, "pending drain")
+    reason = update_downgrade_guard.background_scope_refusal("git", tmp_path, "target")
+    assert reason and str(second) in reason
+    assert scans == [first, second]
+    assert receipt.read_bytes() == saved
 
 
 @pytest.mark.platforms("linux")
@@ -1081,10 +1092,13 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
                 "replacement.scope", "replacement", ["unused"], 64, "unused",
                 lambda *args, **kwargs: pytest.fail("replacement reached spawn"), {}, {},
             )
-        assert json.loads(receipt.read_text()) == data
+        _assert_held_scope_unchanged(change, unit, receipt, data)
+
+
+def _assert_held_scope_unchanged(change, unit, receipt, data):
     if change == "closed request":
         _assert_workers_cannot_enter_retained_scope(unit)
-        assert json.loads(receipt.read_text()) == data
+    assert json.loads(receipt.read_text()) == data
 
 
 def _assert_workers_cannot_enter_retained_scope(unit):
