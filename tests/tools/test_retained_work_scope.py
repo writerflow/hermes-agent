@@ -867,7 +867,8 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
 
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize("change", ["none", "missing job", "wrong attempt", "wrong owner",
-                                     "wrong unit", "wrong bus", "bad path", "no result"])
+                                     "wrong unit", "wrong bus", "bad path", "no result",
+                                     "not sent", "may have sent", "job despite no send", "bad request record"])
 def test_recovery_checks_saved_job_without_retrying(monkeypatch, tmp_path, caplog, change):
     attempt = "a" * 32
     unit = "hermes-worker-proc_fixture.scope"
@@ -878,7 +879,7 @@ def test_recovery_checks_saved_job_without_retrying(monkeypatch, tmp_path, caplo
         "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
         "expected_manager": manager,
     }
-    if change != "missing job":
+    if change not in {"missing job", "not sent", "may have sent"}:
         job = {**manager, "unit": unit, "attempt_id": attempt,
                "path": "/org/freedesktop/systemd1/job/17", "result": "done"}
         job.update({
@@ -887,6 +888,8 @@ def test_recovery_checks_saved_job_without_retrying(monkeypatch, tmp_path, caplo
             "bad path": {"path": "/other/job/17"}, "no result": {"result": None},
         }.get(change, {}))
         data["job"] = job
+    if change in {"not sent", "job despite no send", "bad request record", "may have sent"}:
+        data["request_may_have_run"] = {"bad request record": 0, "may have sent": True}.get(change, False)
     receipt = tmp_path / "work-scope-placements" / f"{attempt}.json"
     with ExitStack() as files:
         work_scope_placement._lock_background_admission(receipt.parent, files)
@@ -904,8 +907,15 @@ def test_recovery_checks_saved_job_without_retrying(monkeypatch, tmp_path, caplo
     with caplog.at_level("INFO", logger="tools.work_scope_placement"):
         assert process_registry.ProcessRegistry().recover_from_checkpoint() == 0
 
-    expected = "manager job done" if change == "none" else "manager job outcome unknown"
+    expected = {
+        "none": "manager job done",
+        "not sent": "launcher was not authorized to request placement",
+        "job despite no send": "request record conflicts with placement evidence",
+        "bad request record": "request record is invalid",
+    }.get(change, "manager job outcome unknown")
     assert any(attempt in msg and expected in msg and "checkpoint retained" in msg for msg in caplog.messages)
-    assert any("original cgroup observation unknown" in msg for msg in caplog.messages)
+    assert any("original cgroup observation unknown" in msg for msg in caplog.messages) == (
+        change not in {"not sent", "job despite no send", "bad request record"}
+    )
     assert not checkpoint.exists()
     assert json.loads(receipt.read_text()) == data

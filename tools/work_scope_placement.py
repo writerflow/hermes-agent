@@ -675,6 +675,9 @@ def _observe_locked_scope(attempt: str, inventory: tuple[Path, int], entry: dict
         raise ValueError("scope receipt does not match the attempt and boot")
     if entry is not None and (data["session_id"] != entry["session_id"] or data["unit"] != entry["systemd_unit"]):
         raise ValueError("scope receipt does not match the checkpoint")
+    if (request_hold := _background_request_hold(data)) is not None:
+        logger.info("Scope attempt %s: %s; checkpoint retained", attempt, request_hold)
+        return
     # A current unit or a missing job cannot establish what happened to
     # this request. Use only the result captured on the launch connection.
     job_done = _matches_completed_job(data.get("job"), data)
@@ -688,6 +691,18 @@ def _observe_locked_scope(attempt: str, inventory: tuple[Path, int], entry: dict
         # This read-only pass does not close admission or authorize cleanup.
         hold = "admission closure unproved" if job_done else "manager job outcome unknown"
         logger.info("Scope attempt %s: original cgroup observed empty; %s; checkpoint retained", attempt, hold)
+
+
+def _background_request_hold(data: dict) -> str | None:
+    # Older receipts lack this field. Absence cannot establish a no-send.
+    may_have_run = data.get("request_may_have_run", True)
+    if may_have_run is True:
+        return None
+    if may_have_run is not False:
+        return "request record is invalid"
+    if data["state"] != "unresolved" or {"job", "original_cgroup", "placement"} & data.keys():
+        return "request record conflicts with placement evidence"
+    return "launcher was not authorized to request placement"
 
 
 def observe_checkpoint_scope(entry: dict, deadline: float) -> None:
