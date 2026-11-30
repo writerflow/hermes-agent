@@ -460,9 +460,8 @@ def _lock_background_admission(records: Path, files: ExitStack, *, initialize: b
     return directory
 
 
-def background_transition_hold() -> str | None:
+def background_transition_hold(home: Path) -> str | None:
     """Find a reason to refuse a transition; absence here is not drain proof."""
-    home = get_routing_process_hermes_home()
     records = home / "work-scope-placements"
     try:
         for path in (home / "work-scope-admission.lock", records):

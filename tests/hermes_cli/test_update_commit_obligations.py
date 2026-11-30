@@ -36,10 +36,11 @@ def root(tmp_path) -> Path:
 
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize("inventory_state", ["unresolved", "unreadable", "missing", "replaced", "verified"])
-def test_downgrade_preflight_keeps_scope_inventory(root, tmp_path, monkeypatch, capsys, inventory_state):
+@pytest.mark.parametrize("launch_home", ["invoking", "sibling"])
+def test_downgrade_preflight_keeps_scope_inventory(root, tmp_path, monkeypatch, capsys, inventory_state, launch_home):
     from contextlib import ExitStack
 
-    from hermes_cli import main as hermes_main, update_cmd
+    from hermes_cli import main as hermes_main, profiles, update_cmd
     from tools import work_scope_placement as placement
 
     _git(root, "init", "-qb", "main")
@@ -47,7 +48,14 @@ def test_downgrade_preflight_keeps_scope_inventory(root, tmp_path, monkeypatch, 
     old = _git(root, "rev-parse", "HEAD")
     _git(root, "commit", "--allow-empty", "-qm", "current release")
     current = _git(root, "rev-parse", "HEAD")
-    home = tmp_path / "home"
+    default_home = tmp_path / "home"
+    profiles_root = tmp_path / "profiles"
+    monkeypatch.setattr(profiles, "_get_default_hermes_home", lambda: default_home)
+    monkeypatch.setattr(profiles, "_get_profiles_root", lambda: profiles_root)
+    home = default_home
+    if launch_home == "sibling":
+        home = profiles_root / "worker"
+        home.mkdir(parents=True)
     records = home / "work-scope-placements"
     with ExitStack() as files:
         placement._lock_background_admission(records, files)
@@ -71,7 +79,9 @@ def test_downgrade_preflight_keeps_scope_inventory(root, tmp_path, monkeypatch, 
     with pytest.raises(SystemExit) as refused:
         update_cmd._refuse_before_commit_point(["git"], old, None)
     assert refused.value.code == 1
-    assert "background scope" in capsys.readouterr().out
+    message = capsys.readouterr().out
+    assert "background scope" in message
+    assert f"in {home}." in message
     assert receipt.read_text(encoding="utf-8") == contents
     assert _git(root, "rev-parse", "HEAD") == current
 
