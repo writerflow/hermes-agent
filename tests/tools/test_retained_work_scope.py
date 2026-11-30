@@ -17,6 +17,27 @@ _REFUSED_EVENT_READS = {
 _ADMISSION_HOLDS = {"unresolved prior placement", "unreadable prior placement", "busy admission"}
 
 
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("replace", [False, True], ids=["missing", "replaced"])
+def test_admission_refuses_lost_inventory(tmp_path, replace):
+    records = tmp_path / "work-scope-placements"
+    with ExitStack() as files:
+        work_scope_placement._lock_background_admission(records, files)
+    records.rename(tmp_path / "saved-placements")
+    if replace:
+        records.mkdir()
+    with ExitStack() as files, pytest.raises(OSError):
+        work_scope_placement._lock_background_admission(records, files)
+    assert records.exists() == replace
+
+
+def _assert_moved_inventory(outcome, records):
+    if outcome == "inventory moved":
+        assert not list(records.glob("*.json")), "wrote an intent into an unchecked directory"
+        saved, = (records.parent / "saved-placements").glob("*.json")
+        assert json.loads(saved.read_bytes())["state"] == "unresolved"
+
+
 def _seed_prior_placement(prior, outcome):
     if outcome == "write failed":
         prior.parent.write_text("not a directory")
@@ -67,7 +88,7 @@ def _assert_admission_refused(registry, command, use_pty, prior, prior_bytes, ma
     "cgroup handle changed", "cgroup handle unreadable", "missing kill file",
     "lost reply", "manager unreadable", "origin changed", "attempt changed", "no pidfd",
     "launch identity changed before request", "launch identity changed before release",
-    "missing job", "job manager changed", "launcher exited after job", "empty scope events",
+    "missing job", "job manager changed", "launcher exited after job", "empty scope events", "inventory moved",
     *sorted(_ADMISSION_HOLDS),
 ])
 def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, use_pty, outcome):
@@ -152,6 +173,9 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
         assert not marker.exists()
         if operation == "call":
             method = args[3]
+            if outcome == "inventory moved" and method == "GetId":
+                placement_dir.rename(tmp_path / "saved-placements")
+                placement_dir.mkdir()
             owner = ":1.9" if outcome == "manager changed" and manager_log.exists() else ":1.2"
             if outcome == "manager unreadable" and method == "GetNameOwner":
                 owner = None
@@ -343,8 +367,9 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
             pytest.fail("launch did not report the refusal")
         assert not marker.exists()
         assert not registry._running
+    _assert_moved_inventory(outcome, placement_dir)
     if outcome in {"write failed", "manager unreadable", "origin changed", "no pidfd",
-                   "launch identity changed before request"}:
+                   "launch identity changed before request", "inventory moved"}:
         assert not manager_log.exists(), "manager was called without a usable placement record"
         if outcome in {"origin changed", "launch identity changed before request"}:
             record_file, = placement_dir.glob("*.json")

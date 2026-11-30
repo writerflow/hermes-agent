@@ -120,7 +120,8 @@ def _verify_launcher_identity(proc: Path, data: dict) -> None:
     verify_background_birth(data["pid"], data["start_time"])
 
 
-def record_background_intent(pid: int, unit: str, session_id: str, bus: ScopeBus, attempt: str) -> tuple[Path, dict]:
+def record_background_intent(pid: int, unit: str, session_id: str, bus: ScopeBus, attempt: str,
+                             directory: int) -> tuple[Path, dict]:
     """Persist the held child's origin before it requests placement."""
     proc = Path(f"/proc/{pid}")
     birth = _live_child_birth(pid)
@@ -140,7 +141,7 @@ def record_background_intent(pid: int, unit: str, session_id: str, bus: ScopeBus
         "origin_handle": read_cgroup_member_handle(origin, pid),
         "expected_manager": {"bus_id": bus.bus_id, "owner": bus.owner},
     }
-    path = get_routing_process_hermes_home() / "work-scope-placements" / f"{attempt}.json"
+    path = Path(f"/proc/self/fd/{directory}/{attempt}.json")
     _save_placement(path, data)
     return path, data
 
@@ -163,14 +164,13 @@ def _unified_membership(proc: Path) -> str:
 
 def _save_placement(path: Path, data: dict) -> None:
     atomic_write_text(path, json.dumps(data), mode=0o600)
-    # The normal utility's directory fsync is best effort. Here a failed
-    # fsync must keep the gate closed, including on the first mkdir.
-    for parent in (path.parent, path.parent.parent):
-        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+    # Admission syncs directory creation; the receipt itself needs a
+    # mandatory directory fsync before the launch gate can open.
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _lock_background_attempt(path: Path, files: ExitStack, *, create: bool = False,
@@ -244,7 +244,7 @@ def _record_completed_job(intent: tuple[Path, dict], stream: BinaryIO) -> tuple[
 
 def verify_background_placement(
     intent: tuple[Path, dict], control: socket.socket, bus: ScopeBus,
-    files: ExitStack, poller,
+    files: ExitStack, poller, inventory: tuple[Path, int],
 ) -> ScopeControls:
     with control.makefile("rb") as stream:
         path, data = _record_completed_job(intent, stream)
@@ -277,16 +277,17 @@ def verify_background_placement(
     # This is historical evidence, not a drain or member-ownership check.
     data = {**data, "original_cgroup": {"identity": placement, "populated": True}}
     _save_placement(path, data)
-    _release_background(path, data, control, controls, bus.deadline, poller)
+    _release_background(path, data, control, controls, bus.deadline, poller, inventory)
     return controls
 
 
-def _release_background(path, data, control, controls, deadline, poller) -> None:
+def _release_background(path, data, control, controls, deadline, poller, inventory) -> None:
     # This records launch-time placement, not a durable handle for cleanup.
     placement = data["original_cgroup"]["identity"]
     try:
         _save_placement(path, {**data, "state": "verified", "placement": placement})
         _verify_launcher_identity(Path(f"/proc/{data['pid']}"), data)
+        _require_named_inventory(*inventory)
         if poller.poll(0) or time.monotonic() >= deadline:
             raise OSError("held launcher did not remain live within the release deadline")
         control.sendall(b"R")
@@ -408,16 +409,54 @@ def _read_scope_receipt(attempt: str, directory: int | None = None) -> dict:
     return data
 
 
-def _lock_background_admission(records: Path, files: ExitStack) -> int:
-    records.mkdir(mode=0o700, parents=True, exist_ok=True)
-    directory = os.open(records, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    files.callback(os.close, directory)
-    lock = os.open("admission.lock", os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK | os.O_CREAT,
-                   0o600, dir_fd=directory)
+def _lock_inventory_file(name: str, directory: int, files: ExitStack, *, create: bool) -> int:
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    lock = os.open(name, flags | (os.O_CREAT if create else 0), 0o600, dir_fd=directory)
     files.callback(os.close, lock)
     if not stat.S_ISREG(os.fstat(lock).st_mode):
         raise OSError("scope admission lock is not a regular file")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return lock
+
+
+def _write_inventory_id(fd: int, identity: bytes) -> None:
+    if os.pwrite(fd, identity, 0) != len(identity):
+        raise OSError("scope inventory identity write was incomplete")
+    os.fsync(fd)
+
+
+def _require_named_inventory(records: Path, directory: int) -> None:
+    if not os.path.samestat(records.lstat(), os.fstat(directory)):
+        raise OSError("scope placement inventory moved")
+
+
+def _lock_background_admission(records: Path, files: ExitStack) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    home = os.open(records.parent, flags)
+    files.callback(os.close, home)
+    # The outer identity survives loss of the inventory directory.
+    binding = _lock_inventory_file("work-scope-admission.lock", home, files, create=True)
+    expected = os.pread(binding, 33, 0)
+    if not expected:
+        try:
+            os.mkdir(records.name, mode=0o700, dir_fd=home)
+        except FileExistsError:
+            pass  # An existing, unbound inventory is checked in place.
+    directory = os.open(records.name, flags, dir_fd=home)
+    files.callback(os.close, directory)
+    marker = _lock_inventory_file("admission.lock", directory, files, create=not expected)
+    actual = os.pread(marker, 33, 0)
+    if not expected and not actual:
+        identity = uuid.uuid4().hex.encode("ascii")
+        # Commit the outer identity first so interrupted initialization
+        # leaves a mismatch rather than authorizing an empty replacement.
+        _write_inventory_id(binding, identity)
+        os.fsync(home)
+        _write_inventory_id(marker, identity)
+        os.fsync(directory)
+    elif expected != actual or not re.fullmatch(rb"[0-9a-f]{32}", expected):
+        raise OSError("scope placement inventory identity did not match")
+    _require_named_inventory(records, directory)
     return directory
 
 
@@ -569,15 +608,16 @@ def spawn_verified_background(name, session_id, argv, memory_max, address, spawn
             poller.register(pidfd, select.POLLIN)
             bus = ScopeBus(f"--address={address}", deadline, env={})
             _lock_background_attempt(Path(f"{attempt}.json"), admission, create=True, directory=directory)
-            intent = record_background_intent(proc.pid, name, session_id, bus, attempt)
+            intent = record_background_intent(proc.pid, name, session_id, bus, attempt, directory)
             bus.verify_owner()
             verify_background_origin(intent)
+            _require_named_inventory(records, directory)
             if poller.poll(0) or time.monotonic() >= deadline:
                 raise OSError("held launcher did not remain live within the request deadline")
             request = {"attempt_id": attempt, "unit": name, "address": address, "deadline": deadline,
                        "bus_id": bus.bus_id, "owner": bus.owner, "memory_max": memory_max}
             owner.sendall(json.dumps(request).encode("ascii") + b"\n")
-            controls = verify_background_placement(intent, owner, bus, files, poller)
+            controls = verify_background_placement(intent, owner, bus, files, poller, (records, directory))
     except BaseException:
         files.close()
         raise
