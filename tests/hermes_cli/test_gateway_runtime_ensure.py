@@ -685,6 +685,39 @@ def _no_spawn_targets(monkeypatch, runtime, *, reserved=None, second="absent"):
     monkeypatch.setattr(runtime, "_missing_owner_verdict", lambda home: runtime.GatewayDiscovery(second))
 
 
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("installed", [False, True], ids=["unmanaged", "service"])
+def test_cold_gateway_start_waits_for_scope_transition(tmp_path, monkeypatch, installed):
+    from contextlib import ExitStack
+
+    from hermes_cli import gateway_runtime as runtime, gateway_runtime_service as service
+    from hermes_cli import gateway_runtime_start as start
+    from tools.work_scope_placement import lock_scope_transition
+
+    _no_spawn_targets(monkeypatch, runtime)
+    monkeypatch.setattr(runtime, "_update_fenced", lambda homes: False)
+    monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "locks"))
+    target = object() if installed else None
+    monkeypatch.setattr(service, "discover_existing_gateway_service", lambda *a, **k: target)
+    requests = []
+
+    def record_start(*args, **kwargs):
+        requests.append(args[0])
+        raise service.RuntimeStartError("test_start_requested")
+
+    monkeypatch.setattr(service, "start_existing_gateway_service", record_start)
+    monkeypatch.setattr(start, "spawn_unmanaged_gateway", record_start)
+    home = tmp_path / "profile"
+    with ExitStack() as transition:
+        lock_scope_transition(transition, exclusive=True)
+        result = runtime.ensure_gateway_runtime(home, timeout=3)
+        assert requests == []
+        assert (result.state, result.reason_code) == ("draining", "scope_transition")
+
+    assert runtime.ensure_gateway_runtime(home, timeout=3).reason_code == "test_start_requested"
+    assert requests == [target if installed else home]
+
+
 def test_a_start_seen_only_by_the_race_closing_probe_is_still_sampled(fast_runway, tmp_path, monkeypatch):
     runtime, progress = fast_runway
     _no_spawn_targets(monkeypatch, runtime, second="starting")

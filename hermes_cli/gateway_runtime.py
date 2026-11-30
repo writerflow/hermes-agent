@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 import ipaddress
 import math
 import os
 from pathlib import Path
+import sys
 from typing import TYPE_CHECKING, Callable, Literal
 from urllib.parse import urlsplit
 
@@ -411,6 +413,18 @@ def _observe_replacing_stale(home: Path, deadline: float, replaced: set[Path]) -
     return GatewayDiscovery("draining", reason_code="replaced")
 
 
+def _lock_gateway_start(admission: ExitStack) -> None:
+    if sys.platform != "linux":
+        return
+    from hermes_cli.gateway_runtime_service import RuntimeStartError
+    from tools.work_scope_placement import lock_scope_transition
+
+    try:
+        lock_scope_transition(admission, exclusive=False)
+    except OSError as exc:
+        raise RuntimeStartError("scope_transition", "draining") from exc
+
+
 def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None = None,
                            idle_exit: bool = False) -> GatewayDiscovery:
     """Ensure once; pending remains pending at deadline.
@@ -521,12 +535,14 @@ def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None = 
                 if observed.state != "absent":
                     waiting.update(dict.fromkeys([home] if observed.state == "starting" else []))
                     continue
-                if service is not None:
-                    start_existing_gateway_service(service, deadline=deadline)
-                else:
-                    from hermes_cli.gateway_runtime_start import spawn_unmanaged_gateway, stdio_log_size
-                    child_home, child_offset = target, stdio_log_size(target)
-                    child = spawn_unmanaged_gateway(target, deadline=deadline, idle_exit=idle_exit)
+                with ExitStack() as admission:
+                    _lock_gateway_start(admission)
+                    if service is not None:
+                        start_existing_gateway_service(service, deadline=deadline)
+                    else:
+                        from hermes_cli.gateway_runtime_start import spawn_unmanaged_gateway, stdio_log_size
+                        child_home, child_offset = target, stdio_log_size(target)
+                        child = spawn_unmanaged_gateway(target, deadline=deadline, idle_exit=idle_exit)
                 requested = True
                 waiting[target] = None
             # Never raises: an exhausted budget gets one more sample (top of loop) before its verdict.
