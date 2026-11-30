@@ -26,6 +26,7 @@ from agent.deadline import poll_until
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing
 from hermes_cli.sqlite_pragmas import IntegerPragma, set_integer_pragma
 from hermes_cli.kanban_db_receipts_schema import DRIFT_TABLES, READY_CLAIM_TRIGGER_SQL
+from hermes_cli.kanban_storage.authorization import writable_tables_for
 from pathlib import Path
 from typing import Any
 from typing import Optional
@@ -388,59 +389,7 @@ def _protected_connection(path: str | Path, *, operation: str):
     conn.text_factory = _kb._lossy_text
     _PROTECTED_CONNECTION_OPERATIONS[id(conn)] = operation
 
-    writable_tables = {
-        "block": {
-            "tasks", "task_runs", "task_events", "task_transition_receipts",
-            "kanban_claim_admissions", "kanban_writer_faults",
-        },
-        "classify_block": {
-            "tasks", "task_events", "task_transition_receipts",
-            "kanban_claim_admissions", "kanban_writer_faults",
-        },
-        "archive": {
-            "tasks", "task_runs", "task_events", "task_transition_receipts",
-            "kanban_claim_admissions", "kanban_writer_faults",
-        },
-        "delete": {
-            "tasks", "task_links", "task_comments", "task_events", "task_runs",
-            "kanban_notify_subs", "task_attachments", "task_transition_receipts",
-            "kanban_claim_admissions", "kanban_writer_faults",
-        },
-        "claim": {
-            "tasks", "task_runs", "task_events", "task_transition_receipts",
-            "kanban_claim_admissions", "kanban_writer_faults",
-            "kanban_ready_state", "kanban_ready_episodes",
-        },
-        "graph": {
-            "tasks", "task_links", "task_comments", "task_events",
-            "task_transition_receipts", "kanban_notify_subs", "kanban_claim_admissions", "kanban_writer_faults",
-        },
-        "create": {
-            "tasks", "task_runs", "task_links", "task_comments", "task_events",
-            "task_transition_receipts", "kanban_notify_subs", "kanban_claim_admissions", "kanban_writer_faults",
-        },
-        "lifecycle": {
-            "tasks", "task_runs", "task_events", "task_attachments",
-            "task_transition_receipts", "kanban_claim_admissions", "kanban_writer_faults",
-        },
-        "direct_status": {
-            "tasks", "task_runs", "task_comments", "task_events",
-            "task_transition_receipts", "kanban_claim_admissions", "kanban_writer_faults",
-        },
-        "edit_fields": {
-            "tasks", "task_events", "task_transition_receipts",
-            "kanban_claim_admissions", "kanban_writer_faults",
-        },
-        "recovery": {
-            "tasks", "task_runs", "task_events", "task_comments", "task_transition_receipts",
-            "kanban_claim_admissions", "kanban_writer_faults",
-        },
-        "authenticated_action": {
-            "tasks", "task_events", "task_comments", "action_receipts",
-            "operation_keys", "task_transition_receipts", "kanban_claim_admissions",
-            "kanban_writer_faults",
-        },
-    }.get(operation, set())
+    writable_tables = writable_tables_for(operation)
     schema_actions = {
         sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH, sqlite3.SQLITE_ALTER_TABLE,
         sqlite3.SQLITE_CREATE_INDEX, sqlite3.SQLITE_CREATE_TABLE,
