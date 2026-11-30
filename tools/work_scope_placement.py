@@ -173,13 +173,14 @@ def _save_placement(path: Path, data: dict) -> None:
             os.close(fd)
 
 
-def _lock_background_attempt(path: Path, files: ExitStack, *, create: bool = False) -> None:
+def _lock_background_attempt(path: Path, files: ExitStack, *, create: bool = False,
+                             directory: int | None = None) -> None:
     flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     if create:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         flags |= os.O_CREAT | os.O_EXCL
     # Never replace or unlink this inode while the receipt can be used.
-    fd = os.open(path.with_suffix(".lock"), flags, 0o600)
+    fd = os.open(path.with_suffix(".lock"), flags, 0o600, dir_fd=directory)
     files.callback(os.close, fd)
     if not stat.S_ISREG(os.fstat(fd).st_mode):
         raise OSError("scope attempt lock is not a regular file")
@@ -451,21 +452,32 @@ def _observe_scope_receipt(attempt: str, deadline: float, *, entry: dict | None 
             or not isinstance(attempt, str) or not re.fullmatch(r"[0-9a-f]{32}", attempt)):
         return
     try:
-        data = _read_scope_receipt(attempt, directory)
-        if (data["version"] != 1 or data["role"] != "background_tool" or data["attempt_id"] != attempt
-                or data["boot_id"] != _boot_id()):
-            raise ValueError("scope receipt does not match the attempt and boot")
-        if entry is not None and (data["session_id"] != entry["session_id"] or data["unit"] != entry["systemd_unit"]):
-            raise ValueError("scope receipt does not match the checkpoint")
-        # A current unit or a missing job cannot establish what happened to
-        # this request. Use only the result captured on the launch connection.
-        job_done = _matches_completed_job(data.get("job"), data)
-        job_status = "done" if job_done else "outcome unknown"
-        logger.info("Scope attempt %s: manager job %s; checkpoint retained", attempt, job_status)
-        members = _observe_saved_object(data["original_cgroup"]["identity"], data["unit"], deadline)
+        with ExitStack() as files:
+            if directory is None:
+                records = get_routing_process_hermes_home() / "work-scope-placements"
+                directory = os.open(records, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                files.callback(os.close, directory)
+            # Use the same inventory directory for the lock and the receipt.
+            # A missing lock cannot be recreated by a successor.
+            _lock_background_attempt(Path(f"{attempt}.json"), files, directory=directory)
+            _observe_locked_scope(attempt, directory, entry, deadline)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, work_scope.ScopeVerificationError):
         logger.info("Scope attempt %s: original cgroup observation unknown; checkpoint retained", attempt)
-        return
+
+
+def _observe_locked_scope(attempt: str, directory: int, entry: dict | None, deadline: float) -> None:
+    data = _read_scope_receipt(attempt, directory)
+    if (data["version"] != 1 or data["role"] != "background_tool" or data["attempt_id"] != attempt
+            or data["boot_id"] != _boot_id()):
+        raise ValueError("scope receipt does not match the attempt and boot")
+    if entry is not None and (data["session_id"] != entry["session_id"] or data["unit"] != entry["systemd_unit"]):
+        raise ValueError("scope receipt does not match the checkpoint")
+    # A current unit or a missing job cannot establish what happened to
+    # this request. Use only the result captured on the launch connection.
+    job_done = _matches_completed_job(data.get("job"), data)
+    job_status = "done" if job_done else "outcome unknown"
+    logger.info("Scope attempt %s: manager job %s; checkpoint retained", attempt, job_status)
+    members = _observe_saved_object(data["original_cgroup"]["identity"], data["unit"], deadline)
     if members:
         logger.info("Scope attempt %s: original cgroup has %s members; checkpoint retained", attempt, len(members))
     else:

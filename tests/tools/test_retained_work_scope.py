@@ -3,6 +3,7 @@
 import json
 import os
 import shlex
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -396,13 +397,15 @@ def test_checkpoint_keeps_scoped_attempt_without_signalling(monkeypatch, tmp_pat
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize("change", ["none", "new handle", "other boot", "symlink parent",
                                      "no checkpoint", "bad checkpoint", "intent only",
-                                     "completed job", "unreadable subtree", "population changed"])
+                                     "completed job", "unreadable subtree", "population changed",
+                                     "busy checkpoint", "busy standalone", "missing lock"])
 def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, caplog, change):
     attempt = "a" * 32
     unit = "hermes-worker-proc_fixture.scope"
     entry = {"session_id": "proc_fixture", "scope_placement_id": attempt, "systemd_unit": unit}
     checkpoint = tmp_path / "processes.json"
-    checkpoint_bytes = None if change in {"no checkpoint", "intent only"} else (
+    standalone = {"no checkpoint", "intent only", "busy standalone", "missing lock"}
+    checkpoint_bytes = None if change in standalone else (
         "{" if change == "bad checkpoint" else json.dumps([entry]))
     if checkpoint_bytes is not None:
         checkpoint.write_text(checkpoint_bytes)
@@ -428,7 +431,10 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
         }},
     }
     receipt = records / f"{attempt}.json"
-    if change in {"completed job", "unreadable subtree", "population changed"}:
+    deferred = change in {"busy checkpoint", "busy standalone", "missing lock"}
+    if deferred:
+        data["drain_pending"] = True
+    if deferred or change in {"completed job", "unreadable subtree", "population changed"}:
         manager = {"bus_id": "bus-fixture", "owner": ":1.7"}
         data["expected_manager"] = manager
         data["job"] = {**manager, "unit": unit, "attempt_id": attempt,
@@ -459,9 +465,18 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
     named_stops = []
     monkeypatch.setattr(process_registry, "_stop_systemd_unit", lambda name: named_stops.append(name))
 
-    with caplog.at_level("INFO", logger="tools.work_scope_placement"):
+    lock_path = receipt.with_suffix(".lock")
+    with ExitStack() as files, caplog.at_level("INFO", logger="tools.work_scope_placement"):
+        if change != "missing lock":
+            lock = files.enter_context(lock_path.open("xb"))
+            if deferred:
+                work_scope_placement.fcntl.flock(lock.fileno(), work_scope_placement.fcntl.LOCK_EX)
         assert process_registry.ProcessRegistry().recover_from_checkpoint() == 0
 
+    if deferred:
+        assert reads == 0, "recovery read the cgroup without the attempt lock"
+        assert not any("manager job" in msg for msg in caplog.messages)
+        assert lock_path.exists() == (change != "missing lock")
     expected = {
         "none": "original cgroup observed empty; manager job outcome unknown; checkpoint retained",
         "no checkpoint": "original cgroup observed empty; manager job outcome unknown; checkpoint retained",
@@ -504,6 +519,7 @@ def test_recovery_checks_saved_job_without_retrying(monkeypatch, tmp_path, caplo
     receipt = tmp_path / "work-scope-placements" / f"{attempt}.json"
     receipt.parent.mkdir()
     receipt.write_text(json.dumps(data))
+    receipt.with_suffix(".lock").touch()
     checkpoint = tmp_path / "processes.json"
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(process_registry, "_checkpoint_path", lambda: checkpoint)
