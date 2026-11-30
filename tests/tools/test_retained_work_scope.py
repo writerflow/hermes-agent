@@ -1082,6 +1082,25 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
                 lambda *args, **kwargs: pytest.fail("replacement reached spawn"), {}, {},
             )
         assert json.loads(receipt.read_text()) == data
+    if change == "closed request":
+        _assert_workers_cannot_enter_retained_scope(unit)
+        assert json.loads(receipt.read_text()) == data
+
+
+def _assert_workers_cannot_enter_retained_scope(unit):
+    dispatch = process_registry.GatewayChildDispatch(
+        "scoped", ["systemd-run", "--unit", unit.removesuffix(".scope"),
+                   "--property", "MemoryMax=64", "--", "worker"],
+    )
+
+    def no_spawn(*_args, **_kwargs):
+        pytest.fail("worker reached spawn while the original scope was on hold")
+
+    env = {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/unused"}
+    for options in ({}, {"cron_execution_id": "execution"}, {"kanban_placement": object()}):
+        with pytest.raises(process_registry.RestartSafeScopeUnavailable) as exc:
+            dispatch.spawn(no_spawn, env=env, **options)
+        assert "previous background scope placement is unresolved" in str(exc.value.__cause__)
 
 
 @pytest.mark.platforms("linux")
