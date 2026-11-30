@@ -131,6 +131,48 @@ def test_scoped_worker_does_not_start_while_launch_is_held(tmp_path, monkeypatch
 
 
 @pytest.mark.platforms("linux")
+def test_transition_keeps_worker_in_another_home_from_starting(tmp_path, monkeypatch):
+    from hermes_cli import update_downgrade_guard
+    import hermes_constants
+
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "host-locks"))
+    monkeypatch.setattr(hermes_constants, "get_routing_process_hermes_home", lambda: first)
+    monkeypatch.setattr(work_scope_placement, "get_routing_process_hermes_home", lambda: second)
+    monkeypatch.setattr(update_downgrade_guard, "_updater_git", lambda *_: lambda *args: 1)
+    dispatch = process_registry.GatewayChildDispatch(
+        "scoped", ["systemd-run", "--unit", "hermes-worker-test", "--", "worker"],
+    )
+    attempts = []
+    scanned = []
+    scan = work_scope_placement.background_transition_hold
+
+    def spawn(argv, **_kwargs):
+        attempts.append(argv)
+        raise OSError("test wrapper has no worker")
+
+    def scan_home(home):
+        if home == first:
+            scanned.append(home)
+            with pytest.raises(process_registry.RestartSafeScopeUnavailable):
+                dispatch.spawn(spawn, env={})
+            assert attempts == [], "started a worker in another home during the transition check"
+        return scan(home)
+
+    monkeypatch.setattr(work_scope_placement, "background_transition_hold", scan_home)
+    assert update_downgrade_guard.background_scope_refusal("git", tmp_path, "target") is not None
+    assert scanned == [first]
+    assert not (second / "work-scope-placements").exists()
+    # An attempted transition must not leave a launch locked out after refusal.
+    with pytest.raises(process_registry.RestartSafeScopeUnavailable):
+        dispatch.spawn(spawn, env={})
+    assert len(attempts) == 1
+
+
+@pytest.mark.platforms("linux")
 @pytest.mark.parametrize("replace", [False, True], ids=["same-directory", "replacement-directory"])
 def test_waiting_worker_releases_only_with_original_inventory(tmp_path, monkeypatch, replace):
     monkeypatch.setattr(work_scope_placement, "get_routing_process_hermes_home", lambda: tmp_path)

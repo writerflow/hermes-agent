@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable, Iterable
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 from typing import Optional
 
@@ -50,12 +50,18 @@ def background_scope_refusal(git_cmd, root: Path, target_ref: str) -> str | None
         return None
     from hermes_cli.backup import _sibling_profile_homes
     from hermes_constants import get_routing_process_hermes_home
-    from tools.work_scope_placement import background_transition_hold
+    from tools.work_scope_placement import background_transition_hold, lock_scope_transition
 
     launch_home = get_routing_process_hermes_home()
-    for home in (launch_home, *(path for _, path in _sibling_profile_homes(launch_home))):
-        if hold := background_transition_hold(home):
-            return f"✗ Update refused: {hold} in {home}. The current install must remain available for recovery."
+    with ExitStack() as files:
+        try:
+            lock_scope_transition(files, exclusive=True)
+        except OSError:
+            return ("✗ Update refused: the background scope transition lock is busy or unavailable. "
+                    "The current install must remain available for recovery.")
+        for home in (launch_home, *(path for _, path in _sibling_profile_homes(launch_home))):
+            if hold := background_transition_hold(home):
+                return f"✗ Update refused: {hold} in {home}. The current install must remain available for recovery."
     # A clear snapshot of known profiles neither excludes new writers nor covers every board.
     return ("✗ Update refused: cannot close background scope admission across this host. "
             "The current install must remain available for recovery.")

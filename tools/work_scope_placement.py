@@ -422,14 +422,33 @@ def _read_scope_receipt(attempt: str, directory: int | None = None) -> dict:
     return data
 
 
-def _lock_inventory_file(name: str, directory: int, files: ExitStack, *, create: bool) -> int:
+def _lock_inventory_file(
+    name: str, directory: int, files: ExitStack, *, create: bool, exclusive: bool = True,
+) -> int:
     flags = (os.O_RDWR if create else os.O_RDONLY) | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     lock = os.open(name, flags | (os.O_CREAT if create else 0), 0o600, dir_fd=directory)
     files.callback(os.close, lock)
     if not stat.S_ISREG(os.fstat(lock).st_mode):
         raise OSError("scope admission lock is not a regular file")
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    fcntl.flock(lock, mode | fcntl.LOCK_NB)
     return lock
+
+
+def lock_scope_transition(files: ExitStack, *, exclusive: bool) -> None:
+    """Fence participating homes in the same OS-user gateway lock domain."""
+    from gateway.status import _get_lock_dir
+
+    root = _get_lock_dir()
+    if not root.is_absolute():
+        raise OSError("scope transition lock directory is not absolute")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    files.callback(os.close, directory)
+    name = "work-scope-transition.lock"
+    lock = _lock_inventory_file(name, directory, files, create=True, exclusive=exclusive)
+    if not os.path.samestat((root / name).lstat(), os.fstat(lock)):
+        raise OSError("scope transition lock moved")
 
 
 def _write_inventory_id(fd: int, identity: bytes) -> None:
@@ -531,7 +550,8 @@ def _require_background_admission_open(directory: int, deadline: float) -> None:
 
 
 def _claim_scope_launch_admission(files: ExitStack) -> tuple[Path, int]:
-    """Check pending placements while holding the launch home's inventory lock."""
+    """Check pending placements under the transition and launch-home locks."""
+    lock_scope_transition(files, exclusive=False)
     records = get_routing_process_hermes_home() / "work-scope-placements"
     directory = _lock_background_admission(records, files)
     _require_background_admission_open(directory, time.monotonic() + 3)
