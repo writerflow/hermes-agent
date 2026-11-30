@@ -3,12 +3,38 @@
 import json
 import os
 import subprocess
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
 
 from hermes_cli import update_abort_recovery, update_cmd_commit, update_cmd_posix_pause as pause
-from tools import process_registry, work_scope
+from tools import process_registry, work_scope, work_scope_placement
+
+
+@pytest.mark.platforms("linux")
+def test_abort_recovery_refuses_during_scope_transition(monkeypatch, tmp_path):
+    monkeypatch.setattr("gateway.status._get_lock_dir", lambda: tmp_path)
+    monkeypatch.setattr(update_abort_recovery.shutil, "which", lambda name: "/usr/bin/systemd-run")
+    monkeypatch.setattr(process_registry, "systemd_user_bus_env", lambda env: {
+        **env, "DBUS_SESSION_BUS_ADDRESS": "unix:path=/fixture/bus",
+    })
+    launches = []
+
+    def run(argv, **kwargs):
+        launches.append(argv[0])
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(update_abort_recovery.subprocess, "run", run)
+    options = {"gateway_mode": True, "recover_serve": False, "skip_units": []}
+    with ExitStack() as transition:
+        work_scope_placement.lock_scope_transition(transition, exclusive=True)
+        assert update_abort_recovery._run_fresh_recovery_process([], {}, **options) is None
+        assert launches == []
+    result = update_abort_recovery._run_fresh_recovery_process([], {}, **options)
+    assert result is not None
+    assert result.returncode == 0
+    assert launches == ["/usr/bin/systemd-run"]
 
 
 @pytest.mark.platforms("linux")

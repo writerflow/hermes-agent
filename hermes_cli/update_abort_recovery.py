@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import uuid
+from contextlib import ExitStack
 
 from tools.work_scope import OOM_POLICY, scoped_payload
 
@@ -111,7 +112,8 @@ def _run_fresh_recovery_process(
     # A gateway-triggered update may run inside the gateway's systemd cgroup: put the recovery in a
     # transient user scope or KillMode terminates it with the old service. No systemd-run -> fail
     # closed rather than pretend the in-cgroup child is independent.
-    if gateway_mode and sys.platform == "linux":
+    scoped = gateway_mode and sys.platform == "linux"
+    if scoped:
         systemd_run = shutil.which("systemd-run")
         if not systemd_run:
             logger.warning("Cannot isolate fresh gateway recovery from the gateway cgroup")
@@ -150,7 +152,12 @@ def _run_fresh_recovery_process(
         # detached-spawn: ok — awaited with a timeout; the gateway restart it runs must not share the updater's group
         kwargs["start_new_session"] = True
     try:
-        return subprocess.run(command, **kwargs, check=False)
+        with ExitStack() as files:
+            if scoped:
+                from tools.work_scope_placement import lock_scope_transition
+
+                lock_scope_transition(files, exclusive=False)
+            return subprocess.run(command, **kwargs, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         logger.warning("Fresh gateway restart recovery failed: %s", exc)
         return None
