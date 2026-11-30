@@ -8,6 +8,19 @@ from contextlib import contextmanager
 logger = logging.getLogger("hermes_cli.update_cmd")
 
 
+def _update_movement_baseline(run_git, git_cmd, pre_pull_sha, pre_sync_sha, rollback_branch, target_sha):
+    """Distinguish a branch awaiting repair from an already-applied early sync."""
+    if rollback_branch is not None and pre_pull_sha and target_sha:
+        # Target already in the branch => checkout/early sync did the moving (even if its push
+        # failed), so count from pre_sync. Anything else (rc 1, or 128 for an unresolvable SHA)
+        # verifies from the branch tip, so a no-op merge fails loudly instead of passing.
+        contains_target = run_git(
+            git_cmd, ["merge-base", "--is-ancestor", target_sha, pre_pull_sha])
+        if contains_target.returncode != 0:
+            return pre_pull_sha
+    return pre_sync_sha or pre_pull_sha
+
+
 def _record_stop(reason: str, *, without_receipt: str | None = None) -> None:
     """Name the exit about to stop this update as one closed token (see update_receipt.record_stop_reason).
 

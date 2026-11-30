@@ -239,7 +239,7 @@ def test_parked_checkout_preserves_the_checked_branch_at_switch(source, monkeypa
         if taking_branch and not attempts:
             result = subprocess.run(
                 ["git", "update-ref", "refs/heads/main", older],
-                cwd=source.root, capture_output=True, text=True, timeout=5,
+                cwd=source.root, capture_output=True, text=True, timeout=5, check=False,
             )
             attempts.append(result.returncode)
         return run(git_cmd, args, *a, **kw)

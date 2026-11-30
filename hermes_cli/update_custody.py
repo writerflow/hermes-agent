@@ -361,6 +361,7 @@ def verified_branch_ref(git_cmd, root, ref, commit):
         process = subprocess.Popen(
             git_argv(git_cmd, ["update-ref", "--stdin", "-z"]), cwd=root, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            # detached-spawn: ok — the Git lock must survive until the checkout closes its inherited pipe
             pass_fds=_lock_fds(True), start_new_session=True,
         )
     except OSError:

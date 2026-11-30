@@ -21,7 +21,7 @@ from typing import NoReturn
 from hermes_cli._subprocess_compat import no_prompt_git_kwargs as _no_prompt_git_kwargs
 from hermes_cli.config import get_hermes_home
 from hermes_cli import update_handoff as _update_handoff
-from hermes_cli.update_cmd_common import _best_effort, _record_stop
+from hermes_cli.update_cmd_common import _best_effort, _record_stop, _update_movement_baseline
 from hermes_cli.update_custody import verified_branch_ref
 # Captured BEFORE a checkout swap: parent transport/lifecycle never imports new code.
 from hermes_cli.update_completion import run_completion
@@ -999,18 +999,6 @@ def _upstream_broken_header(broken) -> str:
     return f"✗ upstream/main ({broken.sha[:10]}) has a syntax error in a critical file; it was not merged:"
 
 
-def _update_movement_baseline(git_cmd, pre_pull_sha, pre_sync_sha, rollback_branch, target_sha):
-    """Distinguish a branch awaiting repair from an already-applied early sync."""
-    if rollback_branch is not None and pre_pull_sha and target_sha:
-        # Target already in the branch => checkout/early sync did the moving (even if its push
-        # failed), so count from pre_sync. Anything else (rc 1, or 128 for an unresolvable SHA)
-        # verifies from the branch tip, so a no-op merge fails loudly instead of passing.
-        contains_target = _git_run(
-            git_cmd, ["merge-base", "--is-ancestor", target_sha, pre_pull_sha])
-        if contains_target.returncode != 0:
-            return pre_pull_sha
-    return pre_sync_sha or pre_pull_sha
-
 
 def _resolved_commit(git_cmd, ref: str) -> str:
     """The commit *ref* names now, or ``""`` when it names none."""
@@ -1076,7 +1064,7 @@ def _pull_updates(
             _record_stop("target_unresolved")
             sys.exit(1)
         movement_baseline = _update_movement_baseline(
-            git_cmd, pre_pull_sha, pre_sync_sha, rollback_branch, target_sha)
+            _git_run, git_cmd, pre_pull_sha, pre_sync_sha, rollback_branch, target_sha)
         if expected_sha and target_sha != expected_sha:
             # Channel verification is a precondition: refuse before anything moves.
             print(f"✗ {merge_ref} resolves to {target_sha[:10]}, not the selected channel commit "
