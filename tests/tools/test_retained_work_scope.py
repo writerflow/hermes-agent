@@ -260,6 +260,36 @@ def test_transition_waits_for_a_launch_in_another_home(tmp_path, monkeypatch):
 
 
 @pytest.mark.platforms("linux")
+@pytest.mark.parametrize("named_profile", [True, False], ids=["named", "standalone"])
+def test_rollback_refuses_with_another_lock_directory(tmp_path, monkeypatch, named_profile):
+    import hermes_constants
+    from hermes_cli import profiles, update_downgrade_guard
+
+    first = tmp_path / "default"
+    second = first / "profiles" / "other" if named_profile else tmp_path / "standalone"
+    second.mkdir(parents=True)
+    first.mkdir(exist_ok=True)
+    monkeypatch.setattr(profiles, "_get_default_hermes_home", lambda: first)
+    monkeypatch.setattr(hermes_constants, "get_routing_process_hermes_home", lambda: first)
+    monkeypatch.setattr(work_scope_placement, "get_routing_process_hermes_home", lambda: second)
+    monkeypatch.setattr(update_downgrade_guard, "_updater_git", lambda *_: lambda *args: 1)
+    receipt = second / "work-scope-placements" / ("a" * 32 + ".json")
+    monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "worker-locks"))
+    saved = _seed_prior_placement(receipt, "pending drain")
+    with ExitStack() as worker:
+        work_scope_placement.lock_scope_transition(worker, exclusive=False)
+        monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "updater-locks"))
+        reason = update_downgrade_guard.background_scope_refusal("git", tmp_path, "target")
+
+    assert reason is not None
+    if named_profile:
+        assert f"in {second}." in reason
+    else:
+        assert "cannot close background scope admission" in reason
+    assert receipt.read_bytes() == saved
+
+
+@pytest.mark.platforms("linux")
 @pytest.mark.parametrize("replace", [False, True], ids=["same-directory", "replacement-directory"])
 def test_waiting_worker_releases_only_with_original_inventory(tmp_path, monkeypatch, replace):
     monkeypatch.setattr(work_scope_placement, "get_routing_process_hermes_home", lambda: tmp_path)
