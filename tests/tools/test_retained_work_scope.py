@@ -173,6 +173,36 @@ def test_transition_keeps_worker_in_another_home_from_starting(tmp_path, monkeyp
 
 
 @pytest.mark.platforms("linux")
+def test_transition_waits_for_a_launch_in_another_home(tmp_path, monkeypatch):
+    import hermes_constants
+    from hermes_cli import update_downgrade_guard
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "host-locks"))
+    monkeypatch.setattr(hermes_constants, "get_routing_process_hermes_home", lambda: first)
+    monkeypatch.setattr(work_scope_placement, "get_routing_process_hermes_home", lambda: second)
+    monkeypatch.setattr(update_downgrade_guard, "_updater_git", lambda *_: lambda *args: 1)
+    scans = []
+    monkeypatch.setattr(work_scope_placement, "background_transition_hold", lambda home: scans.append(home))
+    dispatch = process_registry.GatewayChildDispatch(
+        "scoped", ["systemd-run", "--unit", "hermes-worker-test", "--", "worker"],
+    )
+
+    def spawn(_argv, **_kwargs):
+        reason = update_downgrade_guard.background_scope_refusal("git", tmp_path, "target")
+        assert reason and "transition lock is busy" in reason
+        assert scans == []
+        raise OSError("test wrapper has no worker")
+
+    with pytest.raises(process_registry.RestartSafeScopeUnavailable):
+        dispatch.spawn(spawn, env={})
+    assert update_downgrade_guard.background_scope_refusal("git", tmp_path, "target") is not None
+    assert scans and scans[0] == first
+
+
+@pytest.mark.platforms("linux")
 @pytest.mark.parametrize("replace", [False, True], ids=["same-directory", "replacement-directory"])
 def test_waiting_worker_releases_only_with_original_inventory(tmp_path, monkeypatch, replace):
     monkeypatch.setattr(work_scope_placement, "get_routing_process_hermes_home", lambda: tmp_path)
