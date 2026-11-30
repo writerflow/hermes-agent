@@ -558,12 +558,21 @@ def _require_background_admission_open(directory: int, deadline: float) -> None:
             if ((data.get("version"), data.get("attempt_id"), data.get("state")) != (1, attempt, "verified")
                     or not known_role):
                 raise OSError("a previous background scope placement is unresolved")
-            if role == "background_tool" and (
-                _background_request_hold(data) is not None or "manager_rejection" in data
-            ):
+            if role == "background_tool" and not _background_verification_is_consistent(data):
                 raise OSError("a previous background scope placement receipt conflicts with verification")
             if data.get("drain_pending", False) is not False:
                 raise OSError("a previous background scope drain is pending")
+
+
+def _background_verification_is_consistent(data: dict) -> bool:
+    if _background_request_hold(data) is not None or "manager_rejection" in data:
+        return False
+    # Older receipts did not record send intent. Current writers save the
+    # matching successful job before marking a sent request verified.
+    if "request_may_have_run" not in data:
+        return True
+    job = data.get("job")
+    return isinstance(job, dict) and job.get("result") == "done" and _matches_completed_job(job, data)
 
 
 def _claim_scope_launch_admission(files: ExitStack) -> tuple[Path, int]:
