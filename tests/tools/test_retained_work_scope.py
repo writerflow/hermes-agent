@@ -97,6 +97,36 @@ def _seed_prior_placement(prior, outcome):
     return prior.read_bytes()
 
 
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("hold", ["pending drain", "busy launch"])
+def test_scoped_worker_does_not_start_while_launch_is_held(tmp_path, monkeypatch, hold):
+    import fcntl
+
+    monkeypatch.setattr(work_scope_placement, "get_routing_process_hermes_home", lambda: tmp_path)
+    receipt = tmp_path / "work-scope-placements" / ("a" * 32 + ".json")
+    attempts = []
+
+    def spawn(argv, **_kwargs):
+        attempts.append(argv)
+
+    dispatch = process_registry.GatewayChildDispatch(
+        "scoped", ["systemd-run", "--unit", "hermes-worker-test", "--", "worker"],
+    )
+    saved = None
+    with ExitStack() as files:
+        if hold == "pending drain":
+            saved = _seed_prior_placement(receipt, hold)
+        else:
+            lock = files.enter_context((tmp_path / "work-scope-admission.lock").open("xb"))
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(process_registry.RestartSafeScopeUnavailable):
+            dispatch.spawn(spawn, env={})
+
+    assert attempts == [], "started a worker while admission was held"
+    if saved is not None:
+        assert receipt.read_bytes() == saved
+
+
 def _assert_admission_refused(registry, command, use_pty, prior, prior_bytes, marker, manager_log, outcome):
     import fcntl
 

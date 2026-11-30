@@ -19,7 +19,7 @@ from typing import BinaryIO, Generator
 
 from hermes_constants import get_routing_process_hermes_home
 from tools import work_scope
-from tools.work_scope import ScopeBus, before_scope_payload, read_cgroup_member_handle
+from tools.work_scope import OOM_POLICY, ScopeBus, before_scope_payload, held_scope_payload, read_cgroup_member_handle
 from utils.files import atomic_write_text
 
 if sys.platform == "linux":
@@ -510,6 +510,38 @@ def _require_background_admission_open(directory: int, deadline: float) -> None:
                 raise OSError("a previous background scope drain is pending")
 
 
+def _claim_scope_launch_admission(files: ExitStack) -> tuple[Path, int]:
+    """Check pending placements while holding the launch home's inventory lock."""
+    records = get_routing_process_hermes_home() / "work-scope-placements"
+    directory = _lock_background_admission(records, files)
+    _require_background_admission_open(directory, time.monotonic() + 3)
+    return records, directory
+
+
+def spawn_scoped_worker(argv, popen, env, kwargs):
+    """Hold launch admission through the Cron or Kanban worker's release gate."""
+    separator = argv.index("--")
+    unit = argv[argv.index("--unit") + 1] + ".scope"
+    scoped_env = dict(env)
+    scoped_env.pop("INVOCATION_ID", None)
+    with ExitStack() as admission:
+        inventory = _claim_scope_launch_admission(admission)
+        owner, launcher = socket.socketpair()
+        with owner, launcher:
+            command = [
+                *argv[:separator], "--property", f"OOMPolicy={OOM_POLICY}", "--",
+                *held_scope_payload(unit, launcher.fileno(), argv[separator + 1:]),
+            ]
+            owner.settimeout(3)
+            proc = popen(command, env=scoped_env, pass_fds=(launcher.fileno(),), **kwargs)
+            launcher.close()
+            if owner.recv(1) != b"V":
+                raise OSError("launcher did not confirm placement")
+            _require_named_inventory(*inventory)
+            owner.sendall(b"R")
+            return proc
+
+
 def _open_original_directory(parts: list[str], files: ExitStack) -> int:
     flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     parent = os.open(work_scope._CGROUP_ROOT, flags)
@@ -622,11 +654,9 @@ def spawn_verified_background(name, session_id, argv, memory_max, address, spawn
     attempt = uuid.uuid4().hex
     try:
         with ExitStack() as admission, ExitStack() as child:
-            records = get_routing_process_hermes_home() / "work-scope-placements"
             # A successor must see the prior intent, not race its publication.
             # Keep this guard until the private gate is closed on either outcome.
-            directory = _lock_background_admission(records, admission)
-            _require_background_admission_open(directory, time.monotonic() + 3)
+            records, directory = _claim_scope_launch_admission(admission)
             owner, launcher = socket.socketpair()
             child.enter_context(owner)
             child.enter_context(launcher)
