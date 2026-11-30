@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.work_scope_bus import request_scope_job
+from tools.work_scope_bus import ScopeRequestRejected, request_scope_job
 
 
 def _line(proc):
@@ -29,7 +29,10 @@ def _reap(proc):
 
 
 @pytest.mark.platforms("linux")
-@pytest.mark.parametrize("case", ["done", "other job", "other unit", "failed", "wrong sender", "wrong bus", "wrong manager"])
+@pytest.mark.parametrize("case", [
+    "done", "late signal", "other job", "other unit", "failed", "wrong sender", "wrong bus", "wrong manager",
+    "rejected", "no reply", "manager left",
+])
 def test_scope_request_needs_the_matching_finished_job(case):
     daemon = shutil.which("dbus-daemon")
     python = Path("/usr/bin/python3")
@@ -52,8 +55,12 @@ def test_scope_request_needs_the_matching_finished_job(case):
         bus_id, owner = _line(peer).split()
         args = (address, "0" * 32 if case == "wrong bus" else bus_id,
                 ":1.999" if case == "wrong manager" else owner, "test.scope", 67108864, time.monotonic() + 2)
-        if case in {"done", "failed"}:
-            assert request_scope_job(*args) == ("/org/freedesktop/systemd1/job/17", case)
+        if case in {"done", "late signal", "failed"}:
+            assert request_scope_job(*args) == ("/org/freedesktop/systemd1/job/17", "failed" if case == "failed" else "done")
+        elif case in {"rejected", "no reply", "manager left"}:
+            with pytest.raises(OSError) as exc:
+                request_scope_job(*args)
+            assert isinstance(exc.value, ScopeRequestRejected) == (case == "rejected")
         else:
             expected = {
                 "wrong bus": "identity", "wrong manager": "identity", "other job": "timed out",
@@ -64,4 +71,5 @@ def test_scope_request_needs_the_matching_finished_job(case):
         if case not in {"wrong bus", "wrong manager"}:
             assert _line(peer) == "request"
         assert peer.stdout is not None
-        assert not select.select([peer.stdout], [], [], 0)[0], "unexpected extra request"
+        if case != "manager left":
+            assert not select.select([peer.stdout], [], [], 0)[0], "unexpected extra request"

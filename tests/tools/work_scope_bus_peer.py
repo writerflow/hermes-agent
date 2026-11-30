@@ -48,15 +48,27 @@ def serve(bus, case):
             invocation.return_dbus_error(SYSTEMD + ".TestError", "Invalid scope request")
             return
         print("request", flush=True)
+        if case == "rejected":
+            invocation.return_dbus_error(SYSTEMD + ".UnitExists", "The scope already exists")
+            return
+        if case == "no reply":
+            return
+        if case == "manager left":
+            connection.close_sync(None)
+            return
         signal = (18, PATH + "/job/18", unit, "done") if case == "other job" else (
             17, JOB, "other.scope" if case == "other unit" else unit, "failed" if case == "failed" else "done"
         )
-        # Deliver the signal before replying to the method call.
+        reply = GLib.Variant("(o)", (JOB,))
+        if case == "late signal":
+            invocation.return_value(reply)
+        # Usually deliver the signal before replying to the method call.
         # Direct delivery from the other peer bypasses the broadcast match.
         other.emit_signal(sender if case == "wrong sender" else None,
                           PATH, MANAGER, "JobRemoved", GLib.Variant("(uoss)", signal))
         other.flush_sync(None)
-        invocation.return_value(GLib.Variant("(o)", (JOB,)))
+        if case != "late signal":
+            invocation.return_value(reply)
 
     bus.register_object(PATH, schema.interfaces[0], handle, None, None)
     call = bus.call_sync
