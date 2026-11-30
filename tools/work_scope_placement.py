@@ -717,7 +717,8 @@ def _observe_locked_scope(attempt: str, inventory: tuple[Path, int], entry: dict
         raise ValueError("scope receipt does not match the attempt and boot")
     if entry is not None and (data["session_id"] != entry["session_id"] or data["unit"] != entry["systemd_unit"]):
         raise ValueError("scope receipt does not match the checkpoint")
-    if "placement_request_closed" in data:
+    request_closed = "placement_request_closed" in data
+    if request_closed:
         closure = _unreleased_request_closure(data)
         if closure is None or data.get("drain_pending") is not True or data["placement_request_closed"] != closure:
             logger.info("Scope attempt %s: placement closure record is invalid; checkpoint retained", attempt)
@@ -740,6 +741,9 @@ def _observe_locked_scope(attempt: str, inventory: tuple[Path, int], entry: dict
     _require_named_inventory(records, directory)
     if members:
         logger.info("Scope attempt %s: original cgroup has %s members; checkpoint retained", attempt, len(members))
+    elif request_closed:
+        # Closure accounts for this request, not all admission to the cgroup.
+        logger.info("Scope attempt %s: original cgroup observed empty after placement request closed; checkpoint retained", attempt)
     else:
         # This read-only pass does not close admission or authorize cleanup.
         hold = "manager job outcome unknown" if job_status == "outcome unknown" else "admission closure unproved"

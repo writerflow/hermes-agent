@@ -954,6 +954,8 @@ def test_checkpoint_keeps_scoped_attempt_without_signalling(monkeypatch, tmp_pat
 @pytest.mark.parametrize("change", ["none", "new handle", "other boot", "symlink parent",
                                      "no checkpoint", "bad checkpoint", "intent only",
                                      "completed job", "unreadable subtree", "population changed", "late placement",
+                                     "closed request", "closed request new handle", "closed request missing scope",
+                                     "closed request population changed",
                                      "busy checkpoint", "busy standalone", "missing lock",
                                      "replaced checkpoint inventory", "replaced standalone inventory"])
 def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, caplog, change):
@@ -983,7 +985,8 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
     (scope / "cgroup.procs").write_text("")
     st = scope.stat()
     handle = {"mount_id": 12, "handle_type": 254, "handle": "0100000000000000"}
-    saved_handle = {**handle, "handle": "0200000000000000"} if change == "new handle" else handle
+    wrong_handle = change in {"new handle", "closed request new handle"}
+    saved_handle = {**handle, "handle": "0200000000000000"} if wrong_handle else handle
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     data = {
         "version": 1, "attempt_id": attempt, "session_id": "proc_fixture", "role": "background_tool",
@@ -997,11 +1000,16 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
     deferred = change in {"busy checkpoint", "busy standalone", "missing lock"}
     if deferred or change == "late placement":
         data["drain_pending"] = True
-    if deferred or change in {"completed job", "unreadable subtree", "population changed"}:
+    closed_request = change.startswith("closed request")
+    if deferred or closed_request or change in {"completed job", "unreadable subtree", "population changed"}:
         manager = {"bus_id": "bus-fixture", "owner": ":1.7"}
         data["expected_manager"] = manager
         data["job"] = {**manager, "unit": unit, "attempt_id": attempt,
                        "path": "/org/freedesktop/systemd1/job/17", "result": "done"}
+    if closed_request:
+        data.update(request_may_have_run=True, drain_pending=True, placement_request_closed="job done")
+    if change == "closed request missing scope":
+        scope.rename(parent / "removed.scope")
     if change == "unreadable subtree":
         (scope / "child").mkdir()  # A sample of the root alone is not enough.
 
@@ -1020,7 +1028,7 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
     def read_handle(fd):
         nonlocal reads
         reads += 1
-        if change == "population changed" and reads == 2:
+        if change in {"population changed", "closed request population changed"} and reads == 2:
             (scope / "cgroup.events").write_text("populated 1\nfrozen 0\n")
         return handle
 
@@ -1040,15 +1048,19 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
         assert reads == 0, "recovery read the cgroup without the original inventory and attempt locks"
         assert not any("manager job" in msg for msg in caplog.messages)
         assert lock_path.exists() == (change != "missing lock")
+    closed_empty = "original cgroup observed empty after placement request closed; checkpoint retained"
     expected = {
         "none": "original cgroup observed empty; manager job outcome unknown; checkpoint retained",
         "no checkpoint": "original cgroup observed empty; manager job outcome unknown; checkpoint retained",
         "bad checkpoint": "original cgroup observed empty; manager job outcome unknown; checkpoint retained",
         "late placement": "original cgroup observed empty; manager job outcome unknown; checkpoint retained",
         "completed job": "original cgroup observed empty; admission closure unproved; checkpoint retained",
+        "closed request": closed_empty,
     }.get(change, "original cgroup observation unknown; checkpoint retained")
     if not (replaced and checkpoint_bytes is None):
         assert sum(attempt in msg and expected in msg for msg in caplog.messages) == 1
+    if change != "closed request":
+        assert not any(closed_empty in msg for msg in caplog.messages)
     if replaced:
         assert not (records / "admission.lock").exists()
         assert (moved / "admission.lock").is_file()
@@ -1060,9 +1072,10 @@ def test_checkpoint_observes_only_the_original_scope(monkeypatch, tmp_path, capl
     else:
         assert json.loads(checkpoint.read_text()) == [entry]
     assert json.loads(receipt.read_text()) == data
-    if change == "late placement":
-        # A delayed manager effect can arrive after even a stable empty read.
-        (scope / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+    if change == "late placement" or closed_request:
+        if change == "late placement":
+            # A delayed manager effect can arrive after even a stable empty read.
+            (scope / "cgroup.events").write_text("populated 1\nfrozen 0\n")
         with pytest.raises(OSError, match="previous background scope placement is unresolved"):
             work_scope_placement.spawn_verified_background(
                 "replacement.scope", "replacement", ["unused"], 64, "unused",
