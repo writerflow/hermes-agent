@@ -1,4 +1,4 @@
-"""Dispatcher-owned placement intent for the exact Kanban board claim."""
+"""Dispatcher-owned placement records for the exact Kanban board claim."""
 
 from __future__ import annotations
 
@@ -46,15 +46,23 @@ class KanbanWorkerPlacement:
                 if not row:
                     raise OSError("Kanban worker claim is no longer current")
                 yield conn
-                # Guard-only calls close with no DB changes; the intent writer
-                # explicitly commits before the request gate can open.
+                # Gate checks close with no changes. Event writers commit
+                # before the corresponding gate can open.
         except sqlite3.Error as exc:
             raise OSError("Kanban worker claim could not be recorded or checked") from exc
 
     def record_intent(self, data: dict) -> None:
+        self._record("scope_placement_intent", data)
+
+    def record_verified(self, data: dict) -> None:
+        # Verification is not a statement that the gate opened or that the
+        # worker entered its payload. The dispatcher still owns that decision.
+        self._record("scope_placement_verified", data)
+
+    def _record(self, kind: str, data: dict) -> None:
         from hermes_cli import kanban_db as kb
 
         with self.guard() as conn:
-            kb._append_event(conn, self.task.id, "scope_placement_intent", {**data, "claim_lock": self.task.claim_lock},
+            kb._append_event(conn, self.task.id, kind, {**data, "claim_lock": self.task.claim_lock},
                              run_id=self.task.current_run_id)
             conn.commit()

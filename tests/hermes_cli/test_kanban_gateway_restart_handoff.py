@@ -129,6 +129,70 @@ sys.exit(entry(int(sys.argv[4]), sys.argv[5], sys.argv[6], []))
 
 
 @pytest.mark.platforms("linux")
+@pytest.mark.parametrize("case", ["current", "write-failed", "replaced"])
+def test_held_worker_needs_verified_board_record_to_release(worker_setup, monkeypatch, case):
+    from hermes_cli.kanban_worker_placement import KanbanWorkerPlacement
+    from tools import work_scope_placement as placement
+
+    workspace, _ = worker_setup
+    task = _claim_worker()
+    board = KanbanWorkerPlacement(kb.kanban_db_path(), task)
+    identity = {"membership": "/fixture.scope", "invocation_id": "fixture"}
+    pid = os.getpid()
+    monkeypatch.setattr(placement, "_live_child_birth", lambda _: 1)
+    data = {
+        **board.owner, **placement._launcher_identity(Path(f"/proc/{pid}")),
+        "attempt_id": "test-attempt", "pid": pid, "state": "unresolved",
+        "start_time": 1,
+        "original_cgroup": {"identity": identity, "populated": True},
+    }
+    board.record_intent(data)
+    with connect_closing() as conn:
+        if case == "write-failed":
+            conn.execute("""CREATE TRIGGER refuse_verification BEFORE INSERT ON task_events
+                WHEN NEW.kind = 'scope_placement_verified'
+                BEGIN SELECT RAISE(ABORT, 'write failed'); END""")
+        elif case == "replaced":
+            conn.execute("UPDATE tasks SET claim_lock='replacement' WHERE id=?", (task.id,))
+
+    directory = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        owner, worker = socket.socketpair()
+        with owner, worker:
+            def send(value):
+                with connect_closing() as conn:
+                    rows = conn.execute(
+                        "SELECT task_id, run_id, payload FROM task_events WHERE kind='scope_placement_verified'",
+                    ).fetchall()
+                assert case == "current", "worker was released without a verified board record"
+                assert len(rows) == 1, "verified placement was not committed before release"
+                seen_task, seen_run, payload = rows[0]
+                assert (seen_task, seen_run) == (task.id, task.current_run_id)
+                receipt = json.loads(payload)
+                assert receipt["claim_lock"] == task.claim_lock
+                assert receipt["attempt_id"] == data["attempt_id"]
+                assert receipt["pid"] == pid
+                assert receipt["placement"] == identity
+                owner.sendall(value)
+
+            path = workspace / "receipt.json"
+            gate = Mock(settimeout=owner.settimeout, sendall=send, close=owner.close)
+            args = (path, data, gate, Mock(), time.monotonic() + 3,
+                    Mock(poll=Mock(return_value=[])), (workspace, directory), board)
+            worker.settimeout(2)
+            if case == "current":
+                placement._release_background(*args)
+                assert worker.recv(1) == b"R"
+            else:
+                with pytest.raises(OSError):
+                    placement._release_background(*args)
+                assert worker.recv(1) == b""
+                assert json.loads(path.read_text(encoding="utf-8"))["state"] == "unresolved"
+    finally:
+        os.close(directory)
+
+
+@pytest.mark.platforms("linux")
 @pytest.mark.parametrize("verified", [False, True], ids=["refused", "verified"])
 def test_managed_gateway_worker_is_spawned_in_restart_safe_scope(
     worker_setup: tuple[Path, kb.Task], monkeypatch: pytest.MonkeyPatch, verified: bool,

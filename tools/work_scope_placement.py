@@ -291,9 +291,11 @@ def verify_background_placement(
 
 def _release_background(path, data, control, controls, deadline, poller, inventory, kanban_placement=None) -> None:
     # This records launch-time placement, not a durable handle for cleanup.
-    placement = data["original_cgroup"]["identity"]
+    verified = {**data, "state": "verified", "placement": data["original_cgroup"]["identity"]}
     try:
-        _save_placement(path, {**data, "state": "verified", "placement": placement})
+        if kanban_placement is not None:
+            kanban_placement.record_verified(verified)
+        _save_placement(path, verified)
         _verify_launcher_identity(Path(f"/proc/{data['pid']}"), data)
         _require_named_inventory(*inventory)
         with kanban_placement.guard() if kanban_placement else nullcontext():
