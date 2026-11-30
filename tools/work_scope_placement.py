@@ -177,7 +177,6 @@ def _lock_background_attempt(path: Path, files: ExitStack, *, create: bool = Fal
                              directory: int | None = None) -> None:
     flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     if create:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         flags |= os.O_CREAT | os.O_EXCL
     # Never replace or unlink this inode while the receipt can be used.
     fd = os.open(path.with_suffix(".lock"), flags, 0o600, dir_fd=directory)
@@ -409,6 +408,36 @@ def _read_scope_receipt(attempt: str, directory: int | None = None) -> dict:
     return data
 
 
+def _lock_background_admission(records: Path, files: ExitStack) -> int:
+    records.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = os.open(records, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    files.callback(os.close, directory)
+    lock = os.open("admission.lock", os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK | os.O_CREAT,
+                   0o600, dir_fd=directory)
+    files.callback(os.close, lock)
+    if not stat.S_ISREG(os.fstat(lock).st_mode):
+        raise OSError("scope admission lock is not a regular file")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return directory
+
+
+def _require_no_unresolved_background_placement(directory: int, deadline: float) -> None:
+    with os.scandir(directory) as inventory:
+        for item in inventory:
+            if time.monotonic() >= deadline:
+                raise OSError("scope placement inventory was not fully checked")
+            attempt, suffix = os.path.splitext(item.name)
+            if suffix != ".json":
+                continue
+            if not re.fullmatch(r"[0-9a-f]{32}", attempt):
+                raise OSError("scope placement inventory contains an unknown record")
+            data = _read_scope_receipt(attempt, directory)
+            if (data.get("version"), data.get("role"), data.get("attempt_id"), data.get("state")) != (
+                1, "background_tool", attempt, "verified",
+            ):
+                raise OSError("a previous background scope placement is unresolved")
+
+
 def _open_original_directory(parts: list[str], files: ExitStack) -> int:
     flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     parent = os.open(work_scope._CGROUP_ROOT, flags)
@@ -516,8 +545,15 @@ def spawn_verified_background(name, session_id, argv, memory_max, address, spawn
     files = ExitStack()
     attempt = uuid.uuid4().hex
     try:
-        owner, launcher = socket.socketpair()
-        with ExitStack() as child, owner, launcher:
+        with ExitStack() as admission, ExitStack() as child:
+            records = get_routing_process_hermes_home() / "work-scope-placements"
+            # A successor must see the prior intent, not race its publication.
+            # Keep this guard until the private gate is closed on either outcome.
+            directory = _lock_background_admission(records, admission)
+            _require_no_unresolved_background_placement(directory, time.monotonic() + 3)
+            owner, launcher = socket.socketpair()
+            child.enter_context(owner)
+            child.enter_context(launcher)
             owner.settimeout(3)
             pending = before_scope_payload(launcher.fileno(), attempt, name, argv)
             proc = spawn(pending, env=env, pass_fds=(launcher.fileno(),), **kwargs)
@@ -532,8 +568,7 @@ def spawn_verified_background(name, session_id, argv, memory_max, address, spawn
             poller = select.poll()
             poller.register(pidfd, select.POLLIN)
             bus = ScopeBus(f"--address={address}", deadline, env={})
-            path = get_routing_process_hermes_home() / "work-scope-placements" / f"{attempt}.json"
-            _lock_background_attempt(path, child, create=True)
+            _lock_background_attempt(Path(f"{attempt}.json"), admission, create=True, directory=directory)
             intent = record_background_intent(proc.pid, name, session_id, bus, attempt)
             bus.verify_owner()
             verify_background_origin(intent)

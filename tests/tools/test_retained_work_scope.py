@@ -14,6 +14,49 @@ _REFUSED_EVENT_READS = {
     "receipt write failed": True, "empty after refusal": False, "unreadable after refusal": None,
     "member in a child group": True, "member moved out": True,
 }
+_ADMISSION_HOLDS = {"unresolved prior placement", "unreadable prior placement", "busy admission"}
+
+
+def _seed_prior_placement(prior, outcome):
+    if outcome == "write failed":
+        prior.parent.write_text("not a directory")
+    if outcome not in {"unresolved prior placement", "unreadable prior placement"}:
+        return b""
+    prior.parent.mkdir()
+    prior.write_text(json.dumps({
+        "version": 1, "attempt_id": prior.stem, "session_id": "proc_prior",
+        "role": "background_tool", "unit": "hermes-worker-proc_prior.scope",
+        "state": "unresolved", "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+    }) if outcome == "unresolved prior placement" else "{")
+    return prior.read_bytes()
+
+
+def _assert_admission_refused(registry, command, use_pty, prior, prior_bytes, marker, manager_log, outcome):
+    import fcntl
+
+    records = prior.parent
+    with ExitStack() as files:
+        if outcome == "busy admission":
+            records.mkdir()
+            lock = files.enter_context((records / "admission.lock").open("xb"))
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            session = registry.spawn_local(command, cwd=str(records.parent), use_pty=use_pty)
+        except process_registry.RestartSafeScopeUnavailable:
+            pass
+        else:
+            assert session._reader_thread is not None
+            session._reader_thread.join(timeout=5)
+            assert not marker.exists(), "command ran while admission was held"
+            pytest.fail("launch did not report the admission refusal")
+    assert not registry._running
+    assert not marker.exists()
+    assert not manager_log.exists()
+    if outcome == "busy admission":
+        assert not list(records.glob("*.json"))
+    else:
+        assert list(records.glob("*.json")) == [prior]
+        assert prior.read_bytes() == prior_bytes
 
 
 @pytest.mark.platforms("linux")
@@ -25,6 +68,7 @@ _REFUSED_EVENT_READS = {
     "lost reply", "manager unreadable", "origin changed", "attempt changed", "no pidfd",
     "launch identity changed before request", "launch identity changed before release",
     "missing job", "job manager changed", "launcher exited after job", "empty scope events",
+    *sorted(_ADMISSION_HOLDS),
 ])
 def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, use_pty, outcome):
     launcher_admits = outcome not in {"refused", "write failed"}
@@ -44,8 +88,8 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
         monkeypatch.setattr(Path, "read_text", read_stat)
     placement_dir = tmp_path / "work-scope-placements"
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    if outcome == "write failed":
-        placement_dir.write_text("not a directory")
+    prior = placement_dir / f"{'a' * 32}.json"
+    prior_bytes = _seed_prior_placement(prior, outcome)
     if outcome == "no pidfd":
         def deny_pidfd(pid):
             raise OSError("cannot open the held child")
@@ -152,7 +196,7 @@ def request(address, bus_id, owner, unit, memory_max, deadline):
     assert (address, bus_id, owner) == ('unix:path=/fixture-bus', 'bus', ':1.2')
     assert memory_max == 67108864
     log.write_text('requested\\n')
-    record_file, = Path({str(placement_dir)!r}).glob('*.json')
+    record_file, = (p for p in Path({str(placement_dir)!r}).glob('*.json') if p != Path({str(prior)!r}))
     receipt = json.loads(record_file.read_text())
     assert receipt['state'] == 'unresolved'
     assert receipt['pid'] == os.getpid()
@@ -260,6 +304,11 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
         monkeypatch.setattr(registry, "_track_started", track_with_controls)
     command = (f"cp {shlex.quote(str(placement_dir))}/*.json {shlex.quote(str(released_record))}; "
                f"printf x >> {shlex.quote(str(marker))}; printf 'output\\n'; exit 23")
+
+    if outcome in _ADMISSION_HOLDS:
+        _assert_admission_refused(registry, command, use_pty, prior, prior_bytes, marker, manager_log, outcome)
+        assert not stops
+        return
 
     if verified:
         import fcntl
