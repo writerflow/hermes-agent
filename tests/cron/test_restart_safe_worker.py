@@ -506,7 +506,7 @@ def test_launch_external_worker_uses_restart_safe_scope_and_acknowledges(
     monkeypatch.setattr(placement, "_live_child_birth", lambda _: 1)
     monkeypatch.setattr(placement, "read_cgroup_member_handle", lambda *a: {"handle": "source"})
 
-    def confirm_placement(intent, gate, *_):
+    def confirm_placement(intent, gate, *_, **_kwargs):
         path, _ = intent
         receipt = json.loads(path.read_text(encoding="utf-8-sig"))
         assert receipt["role"] == "cron_worker"

@@ -33,6 +33,7 @@ from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_dispatch_recovery.storage import (
     reconcile_pending_runtime_timeouts as _reconcile_pending_runtime_timeouts,
 )
+from hermes_cli.kanban_worker_placement import KanbanWorkerPlacement
 
 _log = logging.getLogger(__name__)
 
@@ -2488,9 +2489,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # `No module named 'hermes_cli'` (#112729). Pinned last, after every other env decision.
     from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
     env = pin_hermes_tree_on_pythonpath(env, Path(project_root_str()))
-    # A worker spawned by a managed systemd gateway must leave the gateway's
-    # cgroup before startup; otherwise restarting the service kills the worker
-    # that is performing the handoff.
+    # Leave the gateway cgroup before startup so the worker survives the restart.
     dispatch = _restart_safe_worker_argv(task, cmd)
     from tools.process_registry import systemd_user_bus_env
     env = systemd_user_bus_env(env)
@@ -2498,6 +2497,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     try:
         proc = dispatch.spawn(
             subprocess.Popen,
+            kanban_placement=KanbanWorkerPlacement(Path(env["HERMES_KANBAN_DB"]).resolve(), task),
             cwd=workspace if os.path.isdir(workspace) else None,
             stdin=subprocess.DEVNULL,
             stdout=log_f,

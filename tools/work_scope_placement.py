@@ -12,7 +12,7 @@ import stat
 import sys
 import time
 import uuid
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import BinaryIO, Generator
@@ -252,7 +252,7 @@ def _record_completed_job(intent: tuple[Path, dict], stream: BinaryIO) -> tuple[
 
 def verify_background_placement(
     intent: tuple[Path, dict], control: socket.socket, bus: ScopeBus,
-    files: ExitStack, poller, inventory: tuple[Path, int],
+    files: ExitStack, poller, inventory: tuple[Path, int], *, kanban_placement=None,
 ) -> ScopeControls:
     with control.makefile("rb") as stream:
         path, data = _record_completed_job(intent, stream)
@@ -285,20 +285,23 @@ def verify_background_placement(
     # This is historical evidence, not a drain or member-ownership check.
     data = {**data, "original_cgroup": {"identity": placement, "populated": True}}
     _save_placement(path, data)
-    _release_background(path, data, control, controls, bus.deadline, poller, inventory)
+    _release_background(path, data, control, controls, bus.deadline, poller, inventory, kanban_placement)
     return controls
 
 
-def _release_background(path, data, control, controls, deadline, poller, inventory) -> None:
+def _release_background(path, data, control, controls, deadline, poller, inventory, kanban_placement=None) -> None:
     # This records launch-time placement, not a durable handle for cleanup.
     placement = data["original_cgroup"]["identity"]
     try:
         _save_placement(path, {**data, "state": "verified", "placement": placement})
         _verify_launcher_identity(Path(f"/proc/{data['pid']}"), data)
         _require_named_inventory(*inventory)
-        if poller.poll(0) or time.monotonic() >= deadline:
-            raise OSError("held launcher did not remain live within the release deadline")
-        control.sendall(b"R")
+        with kanban_placement.guard() if kanban_placement else nullcontext():
+            remaining = deadline - time.monotonic()
+            if poller.poll(0) or remaining <= 0:
+                raise OSError("held launcher did not remain live within the release deadline")
+            control.settimeout(remaining)
+            control.sendall(b"R")
     except (OSError, ValueError, IndexError):
         # Close the gate before waiting on the original launcher, not its PID.
         control.close()
@@ -514,7 +517,10 @@ def _require_background_admission_open(directory: int, deadline: float) -> None:
             data = _read_scope_receipt(attempt, directory)
             role = data.get("role")
             execution = data.get("execution_id")
-            known_role = role == "background_tool" or (role == "cron_worker" and isinstance(execution, str) and execution)
+            known_role = (role == "background_tool"
+                          or (role == "cron_worker" and isinstance(execution, str) and execution)
+                          or (role == "kanban_worker" and isinstance(data.get("board_db"), str)
+                              and isinstance(data.get("task_id"), str) and type(data.get("run_id")) is int))
             if ((data.get("version"), data.get("attempt_id"), data.get("state")) != (1, attempt, "verified")
                     or not known_role):
                 raise OSError("a previous background scope placement is unresolved")
@@ -530,10 +536,10 @@ def _claim_scope_launch_admission(files: ExitStack) -> tuple[Path, int]:
     return records, directory
 
 
-def spawn_scoped_worker(argv, popen, env, kwargs, *, cron_execution_id: str | None = None):
+def spawn_scoped_worker(argv, popen, env, kwargs, *, cron_execution_id: str | None = None, kanban_placement=None):
     """Hold launch admission through the Cron or Kanban worker's release gate."""
-    if cron_execution_id is not None:
-        return _spawn_scoped_cron_worker(argv, cron_execution_id, popen, env, kwargs)
+    if cron_execution_id is not None or kanban_placement is not None:
+        return _spawn_recorded_worker(argv, popen, env, kwargs, cron_execution_id, kanban_placement)
     separator = argv.index("--")
     unit = argv[argv.index("--unit") + 1] + ".scope"
     scoped_env = dict(env)
@@ -556,23 +562,23 @@ def spawn_scoped_worker(argv, popen, env, kwargs, *, cron_execution_id: str | No
             return proc
 
 
-def _spawn_scoped_cron_worker(argv, execution_id: str, popen, env, kwargs):
-    """Persist a Cron attempt in the launch-home inventory, not the routed profile."""
+def _spawn_recorded_worker(argv, popen, env, kwargs, execution_id, kanban_placement):
+    """Keep workers held while their launch owner saves the placement intent."""
     separator = argv.index("--")
     unit = argv[argv.index("--unit") + 1] + ".scope"
     scoped_env = dict(env)
     scoped_env.pop("INVOCATION_ID", None)
     address = scoped_env.get("DBUS_SESSION_BUS_ADDRESS")
-    if not address or not execution_id:
-        raise OSError("Cron scope request identity was unavailable")
+    if not address or not (execution_id or kanban_placement):
+        raise OSError("worker scope request identity was unavailable")
     memory_max, = (int(value.removeprefix("MemoryMax=")) for value in argv[:separator]
                    if value.startswith("MemoryMax="))
     with ExitStack() as files:
         proc, _, _ = _spawn_with_placement_intent(
             unit, "", argv[separator + 1:], memory_max, address, popen, scoped_env, kwargs, files,
-            cron_execution_id=execution_id,
+            cron_execution_id=execution_id, kanban_placement=kanban_placement,
         )
-        # The durable record is retained. Cron does not yet own live drain controls.
+        # The durable record is retained; workers do not yet own live drain controls.
         return proc
 
 
@@ -693,7 +699,7 @@ def spawn_verified_background(name, session_id, argv, memory_max, address, spawn
 
 
 def _spawn_with_placement_intent(name, session_id, argv, memory_max, address, spawn, env, kwargs, files,
-                                 *, cron_execution_id: str | None = None):
+                                 *, cron_execution_id: str | None = None, kanban_placement=None):
     attempt = uuid.uuid4().hex
     with ExitStack() as admission, ExitStack() as child:
         # A successor must see the prior intent, not race its publication.
@@ -720,7 +726,10 @@ def _spawn_with_placement_intent(name, session_id, argv, memory_max, address, sp
         poller.register(pidfd, select.POLLIN)
         bus = ScopeBus(f"--address={address}", deadline, env={})
         _lock_background_attempt(Path(f"{attempt}.json"), admission, create=True, directory=directory)
-        if cron_execution_id is None:
+        if kanban_placement is not None:
+            intent = _record_placement_intent(proc.pid, name, bus, attempt, directory, kanban_placement.owner)
+            kanban_placement.record_intent(intent[1])
+        elif cron_execution_id is None:
             intent = record_background_intent(proc.pid, name, session_id, bus, attempt, directory)
         else:
             intent = _record_placement_intent(proc.pid, name, bus, attempt, directory,
@@ -728,12 +737,14 @@ def _spawn_with_placement_intent(name, session_id, argv, memory_max, address, sp
         bus.verify_owner()
         verify_background_origin(intent)
         _require_named_inventory(records, directory)
-        remaining = deadline - time.monotonic()
-        if poller.poll(0) or remaining <= 0:
-            raise OSError("held launcher did not remain live within the request deadline")
         request = {"attempt_id": attempt, "unit": name, "address": address, "deadline": deadline,
                    "bus_id": bus.bus_id, "owner": bus.owner, "memory_max": memory_max}
-        owner.settimeout(remaining)
-        owner.sendall(json.dumps(request).encode("ascii") + b"\n")
-        controls = verify_background_placement(intent, owner, bus, files, poller, (records, directory))
+        with kanban_placement.guard() if kanban_placement else nullcontext():
+            remaining = deadline - time.monotonic()
+            if poller.poll(0) or remaining <= 0:
+                raise OSError("held launcher did not remain live within the request deadline")
+            owner.settimeout(remaining)
+            owner.sendall(json.dumps(request).encode("ascii") + b"\n")
+        controls = verify_background_placement(intent, owner, bus, files, poller, (records, directory),
+                                               kanban_placement=kanban_placement)
     return proc, controls, attempt

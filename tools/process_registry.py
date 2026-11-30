@@ -389,12 +389,14 @@ class GatewayChildDispatch(NamedTuple):
     mode: Literal["in_process", "scoped", "degraded"]
     argv: list[str]
 
-    def spawn(self, popen, *, env: dict[str, str], cron_execution_id: str | None = None, **kwargs):
+    def spawn(self, popen, *, env: dict[str, str], cron_execution_id: str | None = None,
+              kanban_placement=None, **kwargs):
         if self.mode != "scoped":
             return popen(self.argv, env=env, **kwargs)
 
         try:
-            return spawn_scoped_worker(self.argv, popen, env, kwargs, cron_execution_id=cron_execution_id)
+            return spawn_scoped_worker(self.argv, popen, env, kwargs, cron_execution_id=cron_execution_id,
+                                       kanban_placement=kanban_placement)
         except (ValueError, IndexError, OSError, ScopeVerificationError) as exc:
             # Do not stop a unit by name or launch another worker after an uncertain move.
             raise RestartSafeScopeUnavailable("restart-safe systemd scope placement was not verified") from exc

@@ -2027,7 +2027,7 @@ class TestSystemdCgroupIsolation:
         ))
         monkeypatch.setattr("tools.work_scope_placement.record_background_intent", lambda *args: None)
         monkeypatch.setattr("tools.work_scope_placement.verify_background_origin", lambda *args: None)
-        monkeypatch.setattr("tools.work_scope_placement.verify_background_placement", lambda *args: None)
+        monkeypatch.setattr("tools.work_scope_placement.verify_background_placement", lambda *args, **kwargs: None)
 
     @pytest.mark.platforms("linux")
     def test_wraps_in_systemd_scope_when_supervisor_and_available(
