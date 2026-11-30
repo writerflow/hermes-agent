@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.waiting import wait_until
 from tools import process_registry, work_scope, work_scope_placement
 
 _REFUSED_EVENT_READS = {
@@ -18,6 +19,7 @@ _REFUSED_EVENT_READS = {
     "member in a child group": True, "member moved out": True,
 }
 _ADMISSION_HOLDS = {"unresolved prior placement", "unreadable prior placement", "busy admission", "pending drain"}
+_OWNER_EXITS = {"owner exited before request save", "owner exited after request save"}
 
 
 @pytest.mark.platforms("linux")
@@ -429,6 +431,71 @@ def _assert_request_rejection(outcome, receipt, record_file, spawn_again):
         assert "manager_rejection" not in receipt
 
 
+def _save_request_with_fault(outcome, write_record, path, content, kwargs):
+    if outcome == "request record write failed":
+        raise OSError("could not save request authorization")
+    if outcome == "owner exited before request save":
+        os._exit(73)
+    if outcome == "owner exited after request save":
+        write_record(path, content, **kwargs)
+        os._exit(73)
+
+
+def _assert_owner_exit_retains_attempt(registry, command, tmp_path, use_pty, outcome, caplog):
+    from multiprocessing import get_context
+
+    def launch():
+        registry.spawn_local(command, cwd=str(tmp_path), use_pty=use_pty)
+
+    owner = get_context("fork").Process(target=launch)
+    owner.start()
+    try:
+        owner.join(timeout=8)
+        assert owner.exitcode == 73
+    finally:
+        if owner.is_alive():
+            owner.kill()
+            owner.join(timeout=3)
+        owner.close()
+
+    exit_marker = tmp_path / "launcher-result"
+    wait_until(exit_marker.exists, timeout=6, what="launcher exit")
+    assert exit_marker.read_text() == "1\n"
+    assert not (tmp_path / "manager").exists()
+    assert not (tmp_path / "payload").exists()
+    record, = (tmp_path / "work-scope-placements").glob("*.json")
+    saved = record.read_bytes()
+    receipt = json.loads(saved)
+    assert receipt["attempt_id"] == record.stem
+    assert receipt["state"] == "unresolved"
+    may_have_run = outcome == "owner exited after request save"
+    assert receipt["request_may_have_run"] is may_have_run
+    with caplog.at_level("INFO", logger=work_scope_placement.__name__):
+        work_scope_placement.observe_standalone_scopes(set(), time.monotonic() + 3)
+    message = ("manager job outcome unknown" if may_have_run
+               else "launcher was not authorized to request placement")
+    assert f"Scope attempt {record.stem}: {message}" in caplog.text
+    _assert_admission_refused(registry, command, use_pty, record, saved, tmp_path / "payload",
+                              tmp_path / "manager", outcome)
+
+
+def _open_scope_files(cgroup_root):
+    return {path: fd for descriptor in Path("/proc/self/fd").iterdir()
+            if (fd := int(descriptor.name)) >= 0
+            and (path := Path(os.path.realpath(descriptor))).is_relative_to(cgroup_root)}
+
+
+def _use_fixture_manager(monkeypatch):
+    monkeypatch.setattr(process_registry, "systemd_user_bus_env", lambda env: dict(env))
+    monkeypatch.setattr(process_registry, "_worker_memory_max_bytes", lambda: 67108864)
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/fixture-bus")
+    monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
+    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr(process_registry, "worker_output_log", lambda _: None)
+    monkeypatch.setattr(process_registry.ProcessRegistry, "_spawn_env", staticmethod(lambda _: dict(os.environ)))
+    monkeypatch.setenv("INVOCATION_ID", "parent")
+
+
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize("use_pty", [False, True], ids=["pipe", "pty"])
 @pytest.mark.parametrize("outcome", [
@@ -439,10 +506,10 @@ def _assert_request_rejection(outcome, receipt, record_file, spawn_again):
     "manager unreadable", "origin changed", "attempt changed", "no pidfd",
     "launch identity changed before request", "launch identity changed before release",
     "missing job", "job manager changed", "launcher exited after job", "empty scope events", "inventory moved",
-    "request gate expired", "request record write failed",
+    "request gate expired", "request record write failed", *sorted(_OWNER_EXITS),
     *sorted(_ADMISSION_HOLDS),
 ])
-def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, use_pty, outcome):
+def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, use_pty, outcome, caplog):
     launcher_admits = outcome not in {"refused", "write failed"}
     verified = outcome == "admitted"
     if outcome == "birth changed":
@@ -540,8 +607,8 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
     write_record = work_scope_placement.atomic_write_text
 
     def write_with_fault(path, content, **kwargs):
-        if outcome == "request record write failed" and json.loads(content).get("request_may_have_run") is True:
-            raise OSError("could not save request authorization")
+        if json.loads(content).get("request_may_have_run") is True:
+            _save_request_with_fault(outcome, write_record, path, content, kwargs)
         if outcome in _REFUSED_EVENT_READS and json.loads(content)["state"] == "verified":
             events = cgroup_root / unit_file.read_text() / "cgroup.events"
             if outcome == "empty after refusal":
@@ -563,9 +630,13 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
 import json
 import os
 import runpy
+import signal
 import sys
 from pathlib import Path
 
+if {outcome in _OWNER_EXITS!r}:
+    # In the PTY case, exercise control-channel EOF even after the master closes.
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
 entry = runpy.run_path({str(Path(work_scope.__file__).resolve())!r})['_run_before_scope']
 log = Path({str(manager_log)!r})
 
@@ -645,7 +716,12 @@ def report_json(value):
 from types import SimpleNamespace
 entry.__globals__.update(_request_background_job=request, ScopeBus=Bus, _verify_scope_launch=verify,
                          json=SimpleNamespace(loads=json.loads, dumps=report_json))
-sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
+result = entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:])
+if {outcome in _OWNER_EXITS!r}:
+    marker = Path({str(tmp_path / 'launcher-result')!r})
+    marker.with_suffix('.tmp').write_text(str(result) + '\\n')
+    marker.with_suffix('.tmp').rename(marker)
+sys.exit(result)
 """, encoding="utf-8")
     before_scope = work_scope_placement.before_scope_payload
     elapsed = 0
@@ -660,29 +736,17 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
         return argv
 
     monkeypatch.setattr(work_scope_placement, "before_scope_payload", fixture_launcher)
-    monkeypatch.setattr(process_registry, "systemd_user_bus_env", lambda env: dict(env))
-    monkeypatch.setattr(process_registry, "_worker_memory_max_bytes", lambda: 67108864)
-    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/fixture-bus")
-    monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
-    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: True)
-
-    monkeypatch.setattr(process_registry, "worker_output_log", lambda _: None)
-    monkeypatch.setattr(process_registry.ProcessRegistry, "_spawn_env", staticmethod(lambda _: dict(os.environ)))
-    monkeypatch.setenv("INVOCATION_ID", "parent")
+    _use_fixture_manager(monkeypatch)
     stops = []
     monkeypatch.setattr(process_registry, "_stop_systemd_unit", lambda name: stops.append(name))
     registry = process_registry.ProcessRegistry()
-    def open_scope_files():
-        return {path: fd for descriptor in Path("/proc/self/fd").iterdir()
-                if (fd := int(descriptor.name)) >= 0
-                and (path := Path(os.path.realpath(descriptor))).is_relative_to(cgroup_root)}
 
     if verified:
         track = registry._track_started
 
         def track_with_controls(*args, **kwargs):
             directory = cgroup_root / unit_file.read_text()
-            files = open_scope_files()
+            files = _open_scope_files(cgroup_root)
             assert files.keys() == {directory, *(directory / f"cgroup.{name}" for name in ("events", "kill", "freeze"))}
             assert not any(os.get_inheritable(fd) for fd in files.values())
             return track(*args, **kwargs)
@@ -691,6 +755,9 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
     command = (f"cp {shlex.quote(str(placement_dir))}/*.json {shlex.quote(str(released_record))}; "
                f"printf x >> {shlex.quote(str(marker))}; printf 'output\\n'; exit 23")
 
+    if outcome in _OWNER_EXITS:
+        _assert_owner_exit_retains_attempt(registry, command, tmp_path, use_pty, outcome, caplog)
+        return
     if outcome in _ADMISSION_HOLDS:
         _assert_admission_refused(registry, command, use_pty, prior, prior_bytes, marker, manager_log, outcome)
         assert not stops
@@ -807,7 +874,7 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
                 assert receipt["job"]["attempt_id"] == receipt["attempt_id"]
         assert record_file.stat().st_mode & 0o777 == 0o600
     assert not stops
-    assert not open_scope_files()
+    assert not _open_scope_files(cgroup_root)
 
 
 @pytest.mark.platforms("linux")
