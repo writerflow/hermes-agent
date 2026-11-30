@@ -199,6 +199,31 @@ def test_parked_checkout_refuses_a_branch_changed_during_pause(source, monkeypat
 
 
 @pytest.mark.platforms("linux")
+@pytest.mark.parametrize("ref_moves", [False, True], ids=["unchanged-ref", "moved-ref"])
+def test_update_applies_the_commit_checked_before_pause(source, monkeypatch, ref_moves):
+    git(source.root, "switch", "-c", "parked")
+    origin = source.root.parent / "origin"
+    git(origin, "commit", "--allow-empty", "-qm", "checked update")
+    checked = git(origin, "rev-parse", "HEAD")
+    git(origin, "switch", "-c", "next")
+    git(origin, "commit", "--allow-empty", "-qm", "later update")
+    later = git(origin, "rev-parse", "HEAD")
+    git(source.root, "fetch", "-q", "origin", "next")
+    git(origin, "switch", "main")
+
+    def pause():
+        if ref_moves:
+            git(source.root, "update-ref", "refs/remotes/origin/main", later)
+
+    monkeypatch.setattr(update_cmd._posix_pause, "pause_at_commit_point", pause)
+    update_cmd._cmd_update_impl(source.parser.parse_args(["update", "--branch", "main", "--yes"]), False)
+
+    assert git(source.root, "rev-parse", "HEAD") == checked
+    assert git(source.root, "rev-parse", "origin/main") == (later if ref_moves else checked)
+    assert len(source.completed) == 1
+
+
+@pytest.mark.platforms("linux")
 @pytest.mark.parametrize("branch_exists", [True, False], ids=["existing", "missing"])
 def test_parked_checkout_preserves_the_checked_branch_at_switch(source, monkeypatch, branch_exists):
     git(source.root, "switch", "-c", "parked")
