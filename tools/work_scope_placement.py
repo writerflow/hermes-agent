@@ -558,6 +558,10 @@ def _require_background_admission_open(directory: int, deadline: float) -> None:
             if ((data.get("version"), data.get("attempt_id"), data.get("state")) != (1, attempt, "verified")
                     or not known_role):
                 raise OSError("a previous background scope placement is unresolved")
+            if role == "background_tool" and (
+                _background_request_hold(data) is not None or "manager_rejection" in data
+            ):
+                raise OSError("a previous background scope placement receipt conflicts with verification")
             if data.get("drain_pending", False) is not False:
                 raise OSError("a previous background scope drain is pending")
 

@@ -300,6 +300,32 @@ def test_worker_refuses_when_inventory_has_an_unknown_entry(tmp_path, monkeypatc
 
 
 @pytest.mark.platforms("linux")
+@pytest.mark.parametrize("evidence", [{"request_may_have_run": False}, {"manager_rejection": {}},
+                                      {"request_may_have_run": 1}])
+def test_worker_refuses_conflicting_placement_receipt(tmp_path, monkeypatch, evidence):
+    monkeypatch.setattr(work_scope_placement, "get_routing_process_hermes_home", lambda: tmp_path)
+    records = tmp_path / "work-scope-placements"
+    attempt = "a" * 32
+    receipt = records / f"{attempt}.json"
+    with ExitStack() as files:
+        directory = work_scope_placement._lock_background_admission(records, files)
+        work_scope_placement._lock_background_attempt(receipt, files, create=True, directory=directory)
+    recorded = json.dumps({"version": 1, "attempt_id": attempt, "role": "background_tool",
+                           "state": "verified", **evidence})
+    receipt.write_text(recorded)
+
+    def spawn(*_args, **_kwargs):
+        pytest.fail("started a worker while the previous placement was unresolved")
+
+    dispatch = process_registry.GatewayChildDispatch(
+        "scoped", ["systemd-run", "--unit", "hermes-worker-test", "--", "worker"],
+    )
+    with pytest.raises(process_registry.RestartSafeScopeUnavailable):
+        dispatch.spawn(spawn, env={})
+    assert receipt.read_text() == recorded
+
+
+@pytest.mark.platforms("linux")
 def test_transition_holds_when_attempt_receipt_is_missing(tmp_path):
     records = tmp_path / "work-scope-placements"
     lock = Path("a" * 32 + ".lock")
