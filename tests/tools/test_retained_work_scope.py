@@ -19,7 +19,9 @@ _REFUSED_EVENT_READS = {
     "member in a child group": True, "member moved out": True,
 }
 _ADMISSION_HOLDS = {"unresolved prior placement", "unreadable prior placement", "busy admission", "pending drain"}
-_OWNER_EXITS = {"owner exited before request save", "owner exited after request save"}
+_OWNER_EXITS = {
+    "owner exited before request save", "owner exited after request save", "owner exited after job save",
+}
 
 
 @pytest.mark.platforms("linux")
@@ -392,6 +394,7 @@ def _assert_admission_refused(registry, command, use_pty, prior, prior_bytes, ma
     import fcntl
 
     records = prior.parent
+    requests = manager_log.read_bytes() if manager_log.exists() else None
     with ExitStack() as files:
         if outcome == "busy admission":
             records.mkdir()
@@ -408,7 +411,7 @@ def _assert_admission_refused(registry, command, use_pty, prior, prior_bytes, ma
             pytest.fail("launch did not report the admission refusal")
     assert not registry._running
     assert not marker.exists()
-    assert not manager_log.exists()
+    assert (manager_log.read_bytes() if manager_log.exists() else None) == requests
     if outcome == "busy admission":
         assert not list(records.glob("*.json"))
     else:
@@ -461,19 +464,29 @@ def _assert_owner_exit_retains_attempt(registry, command, tmp_path, use_pty, out
     exit_marker = tmp_path / "launcher-result"
     wait_until(exit_marker.exists, timeout=6, what="launcher exit")
     assert exit_marker.read_text() == "1\n"
-    assert not (tmp_path / "manager").exists()
+    manager_log = tmp_path / "manager"
     assert not (tmp_path / "payload").exists()
     record, = (tmp_path / "work-scope-placements").glob("*.json")
     saved = record.read_bytes()
     receipt = json.loads(saved)
     assert receipt["attempt_id"] == record.stem
     assert receipt["state"] == "unresolved"
-    may_have_run = outcome == "owner exited after request save"
+    may_have_run = outcome != "owner exited before request save"
     assert receipt["request_may_have_run"] is may_have_run
     with caplog.at_level("INFO", logger=work_scope_placement.__name__):
         work_scope_placement.observe_standalone_scopes(set(), time.monotonic() + 3)
-    message = ("manager job outcome unknown" if may_have_run
-               else "launcher was not authorized to request placement")
+    if outcome == "owner exited after job save":
+        assert manager_log.read_text().splitlines().count("requested") == 1
+        assert receipt["job"] == {
+            "attempt_id": record.stem, "unit": receipt["unit"], **receipt["expected_manager"],
+            "path": "/org/freedesktop/systemd1/job/17", "result": "done",
+        }
+        assert "original_cgroup" not in receipt
+        message = "manager job done"
+    else:
+        assert not manager_log.exists()
+        message = ("manager job outcome unknown" if may_have_run
+                   else "launcher was not authorized to request placement")
     assert f"Scope attempt {record.stem}: {message}" in caplog.text
     _assert_admission_refused(registry, command, use_pty, record, saved, tmp_path / "payload",
                               tmp_path / "manager", outcome)
@@ -607,7 +620,11 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
     write_record = work_scope_placement.atomic_write_text
 
     def write_with_fault(path, content, **kwargs):
-        if json.loads(content).get("request_may_have_run") is True:
+        receipt = json.loads(content)
+        if outcome == "owner exited after job save" and "job" in receipt:
+            write_record(path, content, **kwargs)
+            os._exit(73)
+        if receipt.get("request_may_have_run") is True:
             _save_request_with_fault(outcome, write_record, path, content, kwargs)
         if outcome in _REFUSED_EVENT_READS and json.loads(content)["state"] == "verified":
             events = cgroup_root / unit_file.read_text() / "cgroup.events"
@@ -643,7 +660,8 @@ log = Path({str(manager_log)!r})
 def request(address, bus_id, owner, unit, memory_max, deadline):
     assert (address, bus_id, owner) == ('unix:path=/fixture-bus', 'bus', ':1.2')
     assert memory_max == 67108864
-    log.write_text('requested\\n')
+    with log.open('a') as stream:
+        stream.write('requested\\n')
     record_file, = (p for p in Path({str(placement_dir)!r}).glob('*.json') if p != Path({str(prior)!r}))
     receipt = json.loads(record_file.read_text())
     assert receipt['state'] == 'unresolved'
