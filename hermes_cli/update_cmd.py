@@ -1228,7 +1228,7 @@ def _refuse_before_commit_point(git_cmd, target_ref, _windows_gateway_resume) ->
     if reason is None:
         from hermes_cli.update_downgrade_guard import background_scope_refusal, downgrade_refusal
         root = _m().PROJECT_ROOT
-        reason = background_scope_refusal(git_cmd, root, target_ref) or downgrade_refusal(git_cmd, root, target_ref)
+        reason = downgrade_refusal(git_cmd, root, target_ref) or background_scope_refusal(git_cmd, root, target_ref)
         if reason is not None:
             _record_stop("downgrade_refused")
     if reason is None:

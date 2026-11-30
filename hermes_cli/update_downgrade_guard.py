@@ -41,7 +41,7 @@ def _updater_git(git_cmd, root: Path) -> Callable[..., int]:
 
 
 def background_scope_refusal(git_cmd, root: Path, target_ref: str) -> str | None:
-    """Early refusal for known profile inventories, not downgrade clearance."""
+    """Refuse Linux rollback while host-wide scope admission cannot be closed."""
     import sys
 
     if sys.platform != "linux" or _updater_git(git_cmd, root)(
@@ -56,7 +56,9 @@ def background_scope_refusal(git_cmd, root: Path, target_ref: str) -> str | None
     for home in (launch_home, *(path for _, path in _sibling_profile_homes(launch_home))):
         if hold := background_transition_hold(home):
             return f"✗ Update refused: {hold} in {home}. The current install must remain available for recovery."
-    return None
+    # A clear snapshot of known profiles neither excludes new writers nor covers every board.
+    return ("✗ Update refused: cannot close background scope admission across this host. "
+            "The current install must remain available for recovery.")
 
 
 def defines_runtime(sources: Iterable[str]) -> bool:

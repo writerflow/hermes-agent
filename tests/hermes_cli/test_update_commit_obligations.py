@@ -86,6 +86,41 @@ def test_downgrade_preflight_keeps_scope_inventory(root, tmp_path, monkeypatch, 
     assert _git(root, "rev-parse", "HEAD") == current
 
 
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("initialized", [False, True], ids=["no-inventory", "empty-inventory"])
+def test_rollback_requires_exclusion_even_without_scope_records(root, tmp_path, monkeypatch, capsys, initialized):
+    from contextlib import ExitStack
+
+    from hermes_cli import main as hermes_main, profiles, update_cmd
+    from tools import work_scope_placement as placement
+
+    _git(root, "init", "-qb", "main")
+    _git(root, "commit", "--allow-empty", "-qm", "old release")
+    old = _git(root, "rev-parse", "HEAD")
+    _git(root, "commit", "--allow-empty", "-qm", "current release")
+    current = _git(root, "rev-parse", "HEAD")
+    home = tmp_path / "home"
+    records = home / "work-scope-placements"
+    if initialized:
+        with ExitStack() as files:
+            placement._lock_background_admission(records, files)
+    monkeypatch.setattr(profiles, "_get_default_hermes_home", lambda: home)
+    monkeypatch.setattr(profiles, "_get_profiles_root", lambda: tmp_path / "profiles")
+    monkeypatch.setattr(hermes_main, "PROJECT_ROOT", root)
+    monkeypatch.setattr(commit, "preflight_refusal", lambda *_: None)
+    monkeypatch.setattr(hermes_main, "_resume_windows_gateways_after_update", lambda _: None)
+
+    with pytest.raises(SystemExit) as refused:
+        update_cmd._refuse_before_commit_point(["git"], old, None)
+    assert refused.value.code == 1
+    assert "cannot close background scope admission across this host" in capsys.readouterr().out
+    assert _git(root, "rev-parse", "HEAD") == current
+    assert records.exists() is initialized
+    if initialized:
+        assert {entry.name for entry in records.iterdir()} == {"admission.lock"}
+    update_cmd._refuse_before_commit_point(["git"], current, None)
+
+
 def test_arm_refuses_when_no_store_accepts_the_fleet_restart(root):
     """Both the host record and the per-home breadcrumb unwritable: the move must not start (F26)."""
     from hermes_cli.update_cmd_fleet import _fleet_restart_pending_marker_path

@@ -117,6 +117,7 @@ def test_a_channel_release_older_than_the_runtime_holds_the_install_and_exits_cl
     assert source.completed[0]["completion_message"] == f"✓ Holding at this build until a newer {name} release ships."
 
 
+@pytest.mark.platforms("not linux")
 def test_the_same_release_still_applies_while_no_store_holds_runtime_history(source, monkeypatch, capsys):
     name = "preview-before-runtime"
     set_install_channel(name, source.root)
@@ -127,6 +128,21 @@ def test_the_same_release_still_applies_while_no_store_holds_runtime_history(sou
     assert git(source.root, "rev-parse", "HEAD") == source.release
     assert "newer than the" not in capsys.readouterr().out
     assert source.completed[0]["expected_sha"] == source.release
+
+
+@pytest.mark.platforms("linux")
+def test_channel_switch_stops_when_scope_admission_cannot_be_closed(source, monkeypatch, capsys):
+    name = "preview-before-runtime"
+    set_install_channel(name, source.root)
+    _channel_publishes(monkeypatch, source, name)
+
+    with pytest.raises(SystemExit) as stopped:
+        update_cmd._cmd_update_impl(source.parser.parse_args(["update", "--yes"]), False)
+
+    assert stopped.value.code == 1
+    assert "cannot close background scope admission across this host" in capsys.readouterr().out
+    assert git(source.root, "rev-parse", "HEAD") == source.installed
+    assert source.completed == []
 
 
 def test_an_explicit_branch_to_a_pre_runtime_commit_is_still_refused(source, monkeypatch, capsys):
