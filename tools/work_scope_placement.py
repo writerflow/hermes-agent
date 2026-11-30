@@ -665,13 +665,16 @@ def spawn_verified_background(name, session_id, argv, memory_max, address, spawn
             owner, launcher = socket.socketpair()
             child.enter_context(owner)
             child.enter_context(launcher)
-            owner.settimeout(3)
+            deadline = time.monotonic() + 3
             pending = before_scope_payload(launcher.fileno(), attempt, name, argv)
             proc = spawn(pending, env=env, pass_fds=(launcher.fileno(),), **kwargs)
             launcher.close()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise OSError("scope launch deadline expired")
+            owner.settimeout(remaining)
             if owner.recv(1) != b"P":
                 raise OSError("launcher did not reach the request gate")
-            deadline = time.monotonic() + 3
             # Keep a kernel reference to this child across the /proc reads and
             # placement. A recycled numeric PID cannot clear a ready pidfd.
             pidfd = os.pidfd_open(proc.pid)
@@ -684,10 +687,12 @@ def spawn_verified_background(name, session_id, argv, memory_max, address, spawn
             bus.verify_owner()
             verify_background_origin(intent)
             _require_named_inventory(records, directory)
-            if poller.poll(0) or time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if poller.poll(0) or remaining <= 0:
                 raise OSError("held launcher did not remain live within the request deadline")
             request = {"attempt_id": attempt, "unit": name, "address": address, "deadline": deadline,
                        "bus_id": bus.bus_id, "owner": bus.owner, "memory_max": memory_max}
+            owner.settimeout(remaining)
             owner.sendall(json.dumps(request).encode("ascii") + b"\n")
             controls = verify_background_placement(intent, owner, bus, files, poller, (records, directory))
     except BaseException:

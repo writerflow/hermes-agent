@@ -4,8 +4,10 @@ import json
 import os
 import shlex
 import socket
+import time
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -233,6 +235,7 @@ def _assert_admission_refused(registry, command, use_pty, prior, prior_bytes, ma
     "lost reply", "manager unreadable", "origin changed", "attempt changed", "no pidfd",
     "launch identity changed before request", "launch identity changed before release",
     "missing job", "job manager changed", "launcher exited after job", "empty scope events", "inventory moved",
+    "request gate expired",
     *sorted(_ADMISSION_HOLDS),
 ])
 def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, use_pty, outcome):
@@ -435,10 +438,15 @@ entry.__globals__.update(_request_background_job=request, ScopeBus=Bus, _verify_
 sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
 """, encoding="utf-8")
     before_scope = work_scope_placement.before_scope_payload
+    elapsed = 0
+    if outcome == "request gate expired":
+        monkeypatch.setattr(work_scope_placement, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + elapsed))
 
     def fixture_launcher(*args):
+        nonlocal elapsed
         argv = before_scope(*args)
         argv[2] = str(launcher)
+        elapsed = 4
         return argv
 
     monkeypatch.setattr(work_scope_placement, "before_scope_payload", fixture_launcher)
@@ -513,7 +521,7 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
         assert not registry._running
     _assert_moved_inventory(outcome, placement_dir)
     if outcome in {"write failed", "manager unreadable", "origin changed", "no pidfd",
-                   "launch identity changed before request", "inventory moved"}:
+                   "launch identity changed before request", "inventory moved", "request gate expired"}:
         assert not manager_log.exists(), "manager was called without a usable placement record"
         if outcome in {"origin changed", "launch identity changed before request"}:
             record_file, = placement_dir.glob("*.json")
