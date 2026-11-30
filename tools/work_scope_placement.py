@@ -124,11 +124,12 @@ def record_background_intent(pid: int, unit: str, session_id: str, bus: ScopeBus
                              directory: int) -> tuple[Path, dict]:
     """Persist the held child's origin before it requests placement."""
     return _record_placement_intent(pid, unit, bus, attempt, directory,
-                                    {"role": "background_tool", "session_id": session_id})
+                                    {"role": "background_tool", "session_id": session_id,
+                                     "request_may_have_run": False})
 
 
 def _record_placement_intent(pid: int, unit: str, bus: ScopeBus, attempt: str, directory: int,
-                             owner: dict[str, str]) -> tuple[Path, dict]:
+                             owner: dict[str, str | bool]) -> tuple[Path, dict]:
     proc = Path(f"/proc/{pid}")
     birth = _live_child_birth(pid)
     origin = _unified_membership(proc)
@@ -765,6 +766,13 @@ def _spawn_with_placement_intent(name, session_id, argv, memory_max, address, sp
         _require_named_inventory(records, directory)
         request = {"attempt_id": attempt, "unit": name, "address": address, "deadline": deadline,
                    "bus_id": bus.bus_id, "owner": bus.owner, "memory_max": memory_max}
+        path, data = intent
+        if data["role"] == "background_tool":
+            # A crash after this save can leave an outstanding request, even
+            # if the owner never receives a reply. Keep that case ambiguous.
+            intent = path, {**data, "request_may_have_run": True}
+            _save_placement(*intent)
+            _require_named_inventory(records, directory)
         with kanban_placement.guard() if kanban_placement else nullcontext():
             remaining = deadline - time.monotonic()
             if poller.poll(0) or remaining <= 0:

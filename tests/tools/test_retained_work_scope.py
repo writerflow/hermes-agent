@@ -362,7 +362,7 @@ def _assert_admission_refused(registry, command, use_pty, prior, prior_bytes, ma
     "lost reply", "manager unreadable", "origin changed", "attempt changed", "no pidfd",
     "launch identity changed before request", "launch identity changed before release",
     "missing job", "job manager changed", "launcher exited after job", "empty scope events", "inventory moved",
-    "request gate expired",
+    "request gate expired", "request record write failed",
     *sorted(_ADMISSION_HOLDS),
 ])
 def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, use_pty, outcome):
@@ -463,6 +463,8 @@ def test_background_payload_waits_for_scope_verification(monkeypatch, tmp_path, 
     write_record = work_scope_placement.atomic_write_text
 
     def write_with_fault(path, content, **kwargs):
+        if outcome == "request record write failed" and json.loads(content).get("request_may_have_run") is True:
+            raise OSError("could not save request authorization")
         if outcome in _REFUSED_EVENT_READS and json.loads(content)["state"] == "verified":
             events = cgroup_root / unit_file.read_text() / "cgroup.events"
             if outcome == "empty after refusal":
@@ -638,11 +640,14 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
         _assert_scope_launch_refused(registry, command, tmp_path, use_pty, outcome, marker)
     _assert_moved_inventory(outcome, placement_dir)
     if outcome in {"write failed", "manager unreadable", "origin changed", "no pidfd",
-                   "launch identity changed before request", "inventory moved", "request gate expired"}:
+                   "launch identity changed before request", "inventory moved", "request gate expired",
+                   "request record write failed"}:
         assert not manager_log.exists(), "manager was called without a usable placement record"
-        if outcome in {"origin changed", "launch identity changed before request"}:
+        if outcome in {"origin changed", "launch identity changed before request", "request record write failed"}:
             record_file, = placement_dir.glob("*.json")
-            assert json.loads(record_file.read_text())["state"] == "unresolved"
+            receipt = json.loads(record_file.read_text())
+            assert receipt["state"] == "unresolved"
+            assert receipt.get("request_may_have_run") is False
     else:
         requested = "requested\nintent found\n"
         log = manager_log.read_text(encoding="utf-8-sig")
@@ -654,6 +659,8 @@ sys.exit(entry(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]))
         record_file, = placement_dir.glob("*.json")
         receipt = json.loads(record_file.read_text())
         before_request = json.loads(request_record.read_text(encoding="utf-8"))
+        assert before_request.get("request_may_have_run") is True
+        assert receipt.get("request_may_have_run") is True
         assert before_request.get("expected_manager") == {"bus_id": "bus", "owner": ":1.2"}
         assert before_request.get("origin_handle") == {
             "mount_id": 12, "handle_type": 254, "handle": "0300000000000000",
