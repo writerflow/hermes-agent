@@ -38,6 +38,25 @@ def test_abort_recovery_refuses_during_scope_transition(monkeypatch, tmp_path):
 
 
 @pytest.mark.platforms("linux")
+def test_updater_does_not_move_during_scope_transition(monkeypatch, tmp_path):
+    monkeypatch.setattr("gateway.status._get_lock_dir", lambda: tmp_path)
+    monkeypatch.setattr(pause, "_escape_failed", False)
+    monkeypatch.setattr(pause, "_pid_cgroup", lambda pid="self": "/gateway.service")
+    monkeypatch.setattr(pause, "_ppid", lambda pid: 1)
+    unit = {"pid": 1, "cgroup": "/gateway.service"}
+    requests = []
+    monkeypatch.setattr(pause, "_create_escape_scope", lambda unit, pids: requests.append(pids))
+
+    with ExitStack() as transition:
+        work_scope_placement.lock_scope_transition(transition, exclusive=True)
+        assert not pause._escape_cgroup(unit)
+        assert requests == []
+
+    assert pause._escape_cgroup(unit)
+    assert requests == [[os.getpid()]]
+
+
+@pytest.mark.platforms("linux")
 @pytest.mark.parametrize("case", ["verified", "wrong policy", "wrong invocation", "missing invocation"])
 def test_abort_recovery_checks_the_scope_before_starting_the_worker(monkeypatch, tmp_path, case):
     monkeypatch.setattr(update_abort_recovery.shutil, "which", lambda name: "/usr/bin/systemd-run")

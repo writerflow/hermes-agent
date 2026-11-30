@@ -41,7 +41,7 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 from tools.work_scope import OOM_POLICY, ScopeBus, ScopeVerificationError
@@ -299,13 +299,21 @@ def _escape_cgroup(unit: dict) -> bool:
         pid = _ppid(pid)
     if not pids:
         return False
-    try:
-        _create_escape_scope(unit, pids)
-    except ScopeVerificationError:
-        # Even an unreadable response can have moved us. Do not let a subsequent
-        # cgroup-only check authorize the protected transition.
-        _escape_failed = True
-        return False
+    from tools.work_scope_placement import lock_scope_transition
+
+    with ExitStack() as files:
+        try:
+            lock_scope_transition(files, exclusive=False)
+        except OSError:
+            # Nothing was sent; a later attempt may still acquire the lock.
+            return False
+        try:
+            _create_escape_scope(unit, pids)
+        except ScopeVerificationError:
+            # Even an unreadable response can have moved us. Do not let a subsequent
+            # cgroup-only check authorize the protected transition.
+            _escape_failed = True
+            return False
     return True
 
 
