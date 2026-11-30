@@ -129,7 +129,7 @@ sys.exit(entry(int(sys.argv[4]), sys.argv[5], sys.argv[6], []))
 
 
 @pytest.mark.platforms("linux")
-@pytest.mark.parametrize("case", ["current", "write-failed", "replaced"])
+@pytest.mark.parametrize("case", ["current", "write-failed", "replaced", "replaced-after-save"])
 def test_held_worker_needs_verified_board_record_to_release(worker_setup, monkeypatch, case):
     from hermes_cli.kanban_worker_placement import KanbanWorkerPlacement
     from tools import work_scope_placement as placement
@@ -154,6 +154,21 @@ def test_held_worker_needs_verified_board_record_to_release(worker_setup, monkey
                 BEGIN SELECT RAISE(ABORT, 'write failed'); END""")
         elif case == "replaced":
             conn.execute("UPDATE tasks SET claim_lock='replacement' WHERE id=?", (task.id,))
+
+    if case == "replaced-after-save":
+        save = placement._save_placement
+
+        def save_after_claim_change(path, record):
+            if record["state"] == "verified":
+                with connect_closing() as conn:
+                    assert conn.execute(
+                        "SELECT 1 FROM task_events WHERE run_id=? AND kind='scope_placement_verified'",
+                        (task.current_run_id,),
+                    ).fetchone(), "the verified event must already be committed"
+                    conn.execute("UPDATE tasks SET claim_lock='replacement' WHERE id=?", (task.id,))
+            save(path, record)
+
+        monkeypatch.setattr(placement, "_save_placement", save_after_claim_change)
 
     directory = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY)
     try:
