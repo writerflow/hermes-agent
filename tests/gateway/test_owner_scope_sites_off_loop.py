@@ -512,10 +512,10 @@ async def test_site_detached_mounted_enters_no_scope_for_a_session_already_mount
 @pytest.mark.asyncio
 async def test_site_detached_mounted_a_draining_store_still_leaves_the_event_unchanged(tmp_path, reads, n0, monkeypatch):
     from gateway.session_detached import follow_detached_pin
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
 
     def draining():
-        raise RuntimeStoreError("runtime_draining")
+        raise AuthorityRefusal("runtime_draining")
 
     _home, runner, evt, _restored = _detached_world(tmp_path, monkeypatch, restore=draining)
     before = _bound()
@@ -669,7 +669,7 @@ async def test_site_session_hosted_transport_admission_check_runs_through_the_cl
                          session_setting_commands)
     from gateway.config import Platform
     from gateway.session_contract import SessionRef
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     home = _make_home(tmp_path, "admission")
     row = {"status": "queued", "request_id": "hosted:r1", "admission_id": "a1", "payload": {}}
 
@@ -689,7 +689,7 @@ async def test_site_session_hosted_transport_admission_check_runs_through_the_cl
     monkeypatch.setattr(session_setting_commands, "apply_pending_reasoning", no_op)
     monkeypatch.setattr(session_deferred_pick, "apply_deferred_pick", no_op)
     monkeypatch.setattr(session_local_recovery, "restore_local_session", lambda *a: None)
-    with pytest.raises(RuntimeStoreError) as raised:
+    with pytest.raises(AuthorityRefusal) as raised:
         await session_authority.SessionAuthority._claim_next(authority, SessionRef(str(home), "sid"), live)
     assert raised.value.reason == "permission_denied"
     _assert_reach(reads, home, n0)
@@ -735,8 +735,8 @@ async def test_site_session_hosted_transport_source_handler_runs_on_a_control_wo
 
 @pytest.mark.asyncio
 async def test_site_session_hosted_transport_target_handler_runs_on_a_producer_worker(tmp_path, reads, n0):
-    from hermes_state_runtime import RuntimeStoreError
-    with pytest.raises(RuntimeStoreError) as raised:  # a malformed envelope: refused right after the scope is entered
+    from persistence.core.errors import AuthorityRefusal
+    with pytest.raises(AuthorityRefusal) as raised:  # a malformed envelope: refused right after the scope is entered
         await _hosted_dispatch(tmp_path, "hosted-producer", {"bogus": 1}, lambda *a: {"owner": "o"})
     assert raised.value.reason == "invalid_params"
     homes = {r[2].parent for r in reads.reads}
@@ -1342,7 +1342,7 @@ async def test_site_cron_submit_reads_the_profile_off_the_loop(tmp_path, reads, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("how", ["retiring", "runner_draining"])
 async def test_site_cron_submit_a_drain_during_the_hop_is_refused_and_creates_nothing(tmp_path, reads, n0, monkeypatch, how):
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     _home, authority, created, params, session_cron = _submit_world(tmp_path, monkeypatch)
     gate = _HopGate(monkeypatch)
     task = asyncio.create_task(session_cron.operation(authority, "submit", params))
@@ -1352,7 +1352,7 @@ async def test_site_cron_submit_a_drain_during_the_hop_is_refused_and_creates_no
     else:
         authority.runner._draining = True  # the drain begins while the profile read is in flight
     gate.release.set()
-    with pytest.raises(RuntimeStoreError) as raised:
+    with pytest.raises(AuthorityRefusal) as raised:
         await task
     assert raised.value.reason == "runtime_draining"
     assert created == []
@@ -1361,14 +1361,14 @@ async def test_site_cron_submit_a_drain_during_the_hop_is_refused_and_creates_no
 @pytest.mark.asyncio
 @pytest.mark.parametrize("how", ["retiring", "runner_draining"])
 async def test_site_cron_submit_an_already_draining_authority_is_refused_before_any_file_read(tmp_path, reads, n0, monkeypatch, how):
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     home, authority, created, params, session_cron = _submit_world(tmp_path, monkeypatch)
     reads.reads.clear()
     if how == "retiring":
         authority.retiring = True
     else:
         authority.runner._draining = True
-    with pytest.raises(RuntimeStoreError) as raised:
+    with pytest.raises(AuthorityRefusal) as raised:
         await session_cron.operation(authority, "submit", params)
     assert raised.value.reason == "runtime_draining"
     assert created == [] and reads.reads_for(home) == []

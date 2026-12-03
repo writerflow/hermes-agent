@@ -27,10 +27,9 @@ logger = logging.getLogger(__name__)
 
 
 def _registry():
-    """tools.process_registry, imported on use: its import chain reaches tools.environments.local,
-    which imports this module."""
-    from tools import process_registry
-    return process_registry
+    """Use the common scope probe and teardown helpers."""
+    from gateway import systemd_scope
+    return systemd_scope
 
 _GRADLE_PER_COMMAND = "per_command"
 _GRADLE_MODES = (_GRADLE_PER_COMMAND, "shared")
@@ -126,8 +125,12 @@ def scope_command(args: list[str], run_env: Mapping[str, str]) -> ScopedSpawn | 
     no_expand = ["--expand-environment=no"] if _registry()._SYSTEMD_RUN_NO_EXPAND else []
     argv = [binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit, "--collect",
             "--property", "MemoryAccounting=yes", "--", *args]
-    env = _gradle_env(_registry().systemd_user_bus_env(dict(run_env)), settings.gradle_mode)
-    return ScopedSpawn(argv, env, f"{unit}.scope")
+    probe_env = dict(run_env)
+    own_bus = probe_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    bus_env = _registry().systemd_user_bus_env(probe_env)
+    if own_bus and own_bus != bus_env.get("DBUS_SESSION_BUS_ADDRESS"):
+        argv = [*argv[:argv.index("--") + 1], "env", f"DBUS_SESSION_BUS_ADDRESS={own_bus}", *args]
+    return ScopedSpawn(argv, _gradle_env(bus_env, settings.gradle_mode), f"{unit}.scope")
 
 
 def scope_unit_of(proc: object) -> str:

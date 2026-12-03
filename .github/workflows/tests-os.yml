@@ -19,11 +19,9 @@ name: OS-specific tests
 # platforms`` expression selects "this host's own marked tests" on either
 # lane — the helper narrows WHICH FILES get imported first.)
 #
-# Deliberately NOT sliced. The marked set is small (tens of tests, not
-# thousands), so one plain ``pytest`` process per OS is both faster and far
-# less machinery than the per-file parallel runner the Linux lane uses.
-# Each lane FAILS when it selects zero tests (pytest exit code 5) — a
-# renamed marker or bad selector can never report a green job that ran
+# macOS and Windows arm64 each run two slices. Windows x64 runs one job.
+# Each lane fails when it selects zero tests (pytest exit code 5). A
+# renamed marker or bad selector cannot report a green job that ran
 # nothing.
 
 on:

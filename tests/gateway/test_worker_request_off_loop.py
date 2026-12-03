@@ -5,13 +5,14 @@ refuse the write. Covers all three call-site modules (session_worker, session_wo
 session_worker_delegation). Real live child process, real psutil checks."""
 import asyncio
 import contextlib
-import sqlite3
 import subprocess
 import sys
 import threading
 from types import SimpleNamespace
 
 import pytest
+
+from persistence.core.errors import AuthorityRefusal
 
 # The blocking read asks the loop to set an event and waits for it. A loop that is blocked by
 # the read itself never runs the callback, so the wait times out. No wall-clock threshold.
@@ -31,23 +32,23 @@ def _worker_process():
         child.wait(timeout=10)
 
 
-class _EmptyDB:
-    """worker_executions has no row, so _verify ends in not_found after its read."""
-    @contextlib.contextmanager
-    def _read_ctx(self):
-        conn = sqlite3.connect(':memory:')
-        conn.row_factory = sqlite3.Row
-        conn.execute('CREATE TABLE worker_executions (execution_id TEXT, session_id TEXT, '
-                     'generation INTEGER, adoption_digest TEXT)')
-        conn.execute('CREATE TABLE worker_receipts (execution_id TEXT, sequence INTEGER, result_json TEXT)')
-        try:
-            yield conn
-        finally:
-            conn.close()
+class _Workers:
+    """A worker lookup with no receipt or execution, at the current storage interface."""
+
+    def claim_origin(self, *, session_id, **kwargs):
+        return session_id
+
+    def publication_target(self, *, session_id, **kwargs):
+        return session_id
+
+    def verify_claim(self, **kwargs):
+        raise AuthorityRefusal('not_found')
 
 
 def _connection():
-    authority = SimpleNamespace(profile_id='p', db=_EmptyDB(), epoch=1, retired=False,
+    workers = _Workers()
+    store = SimpleNamespace(worker_executions=workers, aio=SimpleNamespace(worker_executions=workers))
+    authority = SimpleNamespace(profile_id='p', persistence=store, epoch=1, retired=False,
                                 authorize=lambda *args: None, _require_admission_open=lambda: None)
     return SimpleNamespace(authority=authority,
                            actor=SimpleNamespace(profile_id='p', capabilities=frozenset({'worker:adopt'}),
@@ -61,27 +62,26 @@ def _params(pid, birth, operation):
 
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize('operation', OPERATIONS)
-@pytest.mark.parametrize('slow', ['worker_claim_origin', 'worker_retry_target'])
+@pytest.mark.parametrize('slow', ['claim_origin', 'publication_target'])
 def test_worker_persist_reads_never_block_the_loop(monkeypatch, slow, operation):
-    import hermes_state_worker_compression as compression
     from gateway import session_worker
-    from hermes_state_runtime import RuntimeStoreError
 
     turns, loop_holder = [], []
 
     def blocking(real):
-        def read(db, params):
+        def read(**params):
             turned = threading.Event()
             loop_holder[0].call_soon_threadsafe(turned.set)  # runs only if the loop is free
             turns.append(turned.wait(LOOP_TURN_TIMEOUT_S))
-            return real(db, params)
+            return real(**params)
         return read
-    monkeypatch.setattr(compression, slow, blocking(lambda db, params: params['session_id']))
     connection = _connection()
+    workers = connection.authority.persistence.worker_executions
+    monkeypatch.setattr(workers, slow, blocking(getattr(workers, slow)))
 
     async def scenario(pid, birth):
         loop_holder.append(asyncio.get_running_loop())
-        with pytest.raises(RuntimeStoreError, match='not_found'):
+        with pytest.raises(AuthorityRefusal, match='not_found'):
             await session_worker.worker_request(connection, None, _params(pid, birth, operation),
                                                 operation='persist')
 
@@ -91,39 +91,36 @@ def test_worker_persist_reads_never_block_the_loop(monkeypatch, slow, operation)
     assert turns == [True], f'{slow} ({operation}) stalled the event loop'
 
 
-def _spy_writes(monkeypatch, writes):
+def _spy_writes(monkeypatch, workers, writes):
     """Every write entry point of the three call sites records instead of writing."""
-    from gateway import session_worker, session_worker_child, session_worker_delegation
+    from gateway import session_worker_child, session_worker_delegation
 
     def record(name):
         def write(*args, **kwargs):
             writes.append(name)
             return {}
         return write
-    for module, names in ((session_worker, ('mutate_worker_execution', 'adopt_worker_execution',
-                                            'register_worker_execution')),
-                          (session_worker_child, ('apply_worker_receipt',)),
-                          (session_worker_delegation, ('persist_worker_delegation',))):
-        for name in names:
-            monkeypatch.setattr(module, name, record(name))
+
+    for name in ('persist_operation', 'reserve_child', 'adopt', 'register'):
+        monkeypatch.setattr(workers, name, record(name), raising=False)
+    monkeypatch.setattr(session_worker_delegation, 'persist_worker_delegation', record('delegation'))
     monkeypatch.setattr(session_worker_child, 'delegation_limits', lambda *args: (0, 0))
 
 
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize('operation', ['tool.x', 'child.reserve', 'delegation.x', 'adopt', 'register'])
 def test_worker_persist_refuses_write_when_profile_retires_during_reads(monkeypatch, operation):
-    import hermes_state_worker_compression as compression
     from gateway import session_worker
-    from hermes_state_runtime import RuntimeStoreError
 
     connection = _connection()
     writes = []
-    _spy_writes(monkeypatch, writes)
+    workers = connection.authority.persistence.worker_executions
+    _spy_writes(monkeypatch, workers, writes)
 
-    def retiring_read(db, params):
+    def retiring_read(**params):
         connection.authority.retired = True  # retirement completes while the claim read waits
         return params['session_id']
-    monkeypatch.setattr(compression, 'worker_claim_origin', retiring_read)
+    monkeypatch.setattr(workers, 'claim_origin', retiring_read)
     monkeypatch.setattr(session_worker, '_verify', lambda *args: None)  # the verify read passes
 
     async def scenario(pid, birth):
@@ -135,7 +132,7 @@ def test_worker_persist_refuses_write_when_profile_retires_during_reads(monkeypa
                       if key not in ('epoch', 'sequence', 'operation', 'payload')}
         if operation == 'register':
             params['kind'] = 'compute'
-        with pytest.raises(RuntimeStoreError, match='runtime_retired'):
+        with pytest.raises(AuthorityRefusal, match='runtime_retired'):
             await session_worker.worker_request(connection, None, params, operation=verb)
 
     with _worker_process() as (pid, birth):

@@ -340,18 +340,20 @@ def test_preset_cancel_still_allows_first_attempt(tmp_path):
 
 def test_real_receipt_handler_commits_one_row_for_retried_lost_ack(tmp_path):
     from agent.runtime_session_store import RuntimeSessionStore
-    from hermes_state import SessionDB
-    from hermes_state_runtime import begin_runtime_epoch, mutate_worker_execution, register_worker_execution
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_read import session_row
+    from tests.fixtures.storage_seed import seed_session
 
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session("s", "cli")
-    epoch = begin_runtime_epoch(db, instance_id="owner")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "s", "cli")
+    epoch = db.runtime.begin_epoch(instance_id="owner")
     scope = {"epoch": epoch, "execution_id": "worker", "session_id": "s", "generation": 0}
-    register_worker_execution(db, **scope, kind="compute", adoption_secret="private")
+    db.worker_executions.register(**scope, kind="compute", adoption_secret="private")
     calls = [0]
 
     def rpc(method, **params):
-        result = mutate_worker_execution(db, **params)
+        result = db.worker_executions.persist_operation(**params)
         calls[0] += 1
         if calls[0] == 1:
             raise TimeoutError("lost_ack")
@@ -366,13 +368,13 @@ def test_real_receipt_handler_commits_one_row_for_retried_lost_ack(tmp_path):
             with pytest.raises(TimeoutError):
                 store._apply("usage.main", {"input_tokens": 1})
             store._outbox_owner.close()
-            reopened = RuntimeSessionStore(lambda method, **params: mutate_worker_execution(db, **params),
+            reopened = RuntimeSessionStore(lambda method, **params: db.worker_executions.persist_operation(**params),
                                            scope, tmp_path / "outbox")
         finally:
             module.OWNER_SILENCE_BUDGET_S = old
-        receipts = db._read_one("SELECT COUNT(*) FROM worker_receipts")
+        receipts = raw_holder(db)._read_one("SELECT COUNT(*) FROM worker_receipts")
         assert receipts is not None and receipts[0] == 1
-        session = db.get_session("s")
+        session = session_row(db, "s")
         assert session is not None and session["input_tokens"] == 1
         reopened.close()
     finally:
@@ -383,20 +385,22 @@ def test_real_receipt_handler_retries_with_nonzero_budget(tmp_path, monkeypatch)
     """The real worker.persist path retries a committed, lost reply (not just replay)."""
     import agent.runtime_session_store as module
     from agent.runtime_session_store import RuntimeSessionStore
-    from hermes_state import SessionDB
-    from hermes_state_runtime import begin_runtime_epoch, mutate_worker_execution, register_worker_execution
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_read import session_row
+    from tests.fixtures.storage_seed import seed_session
 
     monkeypatch.setattr(module, "OWNER_SILENCE_BUDGET_S", 2.0)
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session("s", "cli")
-    epoch = begin_runtime_epoch(db, instance_id="owner")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "s", "cli")
+    epoch = db.runtime.begin_epoch(instance_id="owner")
     scope = {"epoch": epoch, "execution_id": "worker", "session_id": "s", "generation": 0}
-    register_worker_execution(db, **scope, kind="compute", adoption_secret="private")
+    db.worker_executions.register(**scope, kind="compute", adoption_secret="private")
     calls = 0
 
     def rpc(method, **params):
         nonlocal calls
-        result = mutate_worker_execution(db, **params)
+        result = db.worker_executions.persist_operation(**params)
         calls += 1
         if calls == 1:
             raise TimeoutError("worker_receipt_timeout")
@@ -406,8 +410,8 @@ def test_real_receipt_handler_retries_with_nonzero_budget(tmp_path, monkeypatch)
         store = RuntimeSessionStore(rpc, scope, tmp_path / "outbox")
         assert store._apply("usage.main", {"input_tokens": 1})
         assert calls == 2
-        assert db._read_one("SELECT COUNT(*) FROM worker_receipts")[0] == 1
-        assert db.get_session("s")["input_tokens"] == 1
+        assert raw_holder(db)._read_one("SELECT COUNT(*) FROM worker_receipts")[0] == 1
+        assert session_row(db, "s")["input_tokens"] == 1
         assert store.journal["pending"] == []
         store.close()
     finally:
@@ -418,15 +422,17 @@ def test_real_receipt_handler_late_commit_race_is_one_effect(tmp_path, monkeypat
     """A late first commit racing the retry still resolves one durable receipt."""
     import agent.runtime_session_store as module
     from agent.runtime_session_store import RuntimeSessionStore
-    from hermes_state import SessionDB
-    from hermes_state_runtime import begin_runtime_epoch, mutate_worker_execution, register_worker_execution
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_read import session_row
+    from tests.fixtures.storage_seed import seed_session
 
     monkeypatch.setattr(module, "OWNER_SILENCE_BUDGET_S", 2.0)
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session("s", "cli")
-    epoch = begin_runtime_epoch(db, instance_id="owner")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "s", "cli")
+    epoch = db.runtime.begin_epoch(instance_id="owner")
     scope = {"epoch": epoch, "execution_id": "worker", "session_id": "s", "generation": 0}
-    register_worker_execution(db, **scope, kind="compute", adoption_secret="private")
+    db.worker_executions.register(**scope, kind="compute", adoption_secret="private")
     late = []
     late_threads = []
     calls = 0
@@ -436,12 +442,12 @@ def test_real_receipt_handler_late_commit_race_is_one_effect(tmp_path, monkeypat
         calls += 1
         if calls == 1:
             def commit_late():
-                late.append(mutate_worker_execution(db, **params))
+                late.append(db.worker_executions.persist_operation(**params))
             thread = threading.Thread(target=commit_late)
             thread.start()
             late_threads.append(thread)
             raise TimeoutError("worker_receipt_timeout")
-        result = mutate_worker_execution(db, **params)
+        result = db.worker_executions.persist_operation(**params)
         return result
 
     try:
@@ -451,8 +457,8 @@ def test_real_receipt_handler_late_commit_race_is_one_effect(tmp_path, monkeypat
             thread.join(timeout=2)
         assert result
         assert len(late) == 1
-        assert db._read_one("SELECT COUNT(*) FROM worker_receipts")[0] == 1
-        assert db.get_session("s")["input_tokens"] == 1
+        assert raw_holder(db)._read_one("SELECT COUNT(*) FROM worker_receipts")[0] == 1
+        assert session_row(db, "s")["input_tokens"] == 1
         store.close()
     finally:
         db.close()
@@ -462,20 +468,22 @@ def test_owner_transition_requires_adoption_before_replay(tmp_path, monkeypatch)
     """A replacement epoch fences the unchanged retry; verified adoption then replays it once."""
     import agent.runtime_session_store as module
     from agent.runtime_session_store import RuntimeSessionStore, WorkerPersistenceError
-    from hermes_state import SessionDB
-    from hermes_state_runtime import (adopt_worker_execution, begin_runtime_epoch,
-                                      mutate_worker_execution, register_worker_execution)
+    from dataclasses import asdict
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_read import session_row
+    from tests.fixtures.storage_seed import seed_session
 
     monkeypatch.setattr(module, "OWNER_SILENCE_BUDGET_S", 0.0)
-    path, outbox = tmp_path / "state.db", tmp_path / "outbox"
-    db = SessionDB(path)
-    db.create_session("s", "cli")
-    first = begin_runtime_epoch(db, instance_id="first")
+    outbox = tmp_path / "outbox"
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "s", "cli")
+    first = db.runtime.begin_epoch(instance_id="first")
     scope = {"epoch": first, "execution_id": "worker", "session_id": "s", "generation": 0}
-    register_worker_execution(db, **scope, kind="compute", adoption_secret="private")
+    db.worker_executions.register(**scope, kind="compute", adoption_secret="private")
 
     def lost(method, **params):
-        mutate_worker_execution(db, **params)
+        db.worker_executions.persist_operation(**params)
         raise TimeoutError("lost_ack")
 
     try:
@@ -483,22 +491,22 @@ def test_owner_transition_requires_adoption_before_replay(tmp_path, monkeypatch)
         with pytest.raises(TimeoutError, match="lost_ack"):
             store._apply("usage.main", {"input_tokens": 1})
         store._outbox_owner.close()  # retain the journal without flushing the failed store
-        second = begin_runtime_epoch(db, instance_id="second")
+        second = db.runtime.begin_epoch(instance_id="second")
         successor = dict(scope, epoch=second)
-        adopted = adopt_worker_execution(db, epoch=second, execution_id="worker", session_id="s",
-                                         generation=0, adoption_secret="private")
+        adopted = asdict(db.worker_executions.adopt(epoch=second, execution_id="worker", session_id="s",
+                                                 generation=0, adoption_secret="private"))
 
         def fenced(method, **params):
-            return mutate_worker_execution(db, **params)
+            return db.worker_executions.persist_operation(**params)
 
         with pytest.raises(WorkerPersistenceError, match="outbox_scope_mismatch"):
             RuntimeSessionStore(fenced, successor, outbox, adopted=None)
-        assert db._read_one("SELECT COUNT(*) FROM worker_receipts")[0] == 1
+        assert raw_holder(db)._read_one("SELECT COUNT(*) FROM worker_receipts")[0] == 1
         reopened = RuntimeSessionStore(fenced, successor, outbox, adopted=adopted)
         try:
             assert reopened.journal["pending"] == []
-            assert db._read_one("SELECT COUNT(*) FROM worker_receipts")[0] == 1
-            assert db.get_session("s")["input_tokens"] == 1
+            assert raw_holder(db)._read_one("SELECT COUNT(*) FROM worker_receipts")[0] == 1
+            assert session_row(db, "s")["input_tokens"] == 1
         finally:
             reopened.close()
     finally:
@@ -507,17 +515,18 @@ def test_owner_transition_requires_adoption_before_replay(tmp_path, monkeypatch)
 
 def test_cohort_of_five_stores_recover_same_owner(tmp_path):
     from agent.runtime_session_store import RuntimeSessionStore
-    from hermes_state import SessionDB
-    from hermes_state_runtime import begin_runtime_epoch, mutate_worker_execution, register_worker_execution
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
+    from tests.fixtures.storage_seed import seed_session
 
-    db = SessionDB(tmp_path / "state.db")
-    epoch = begin_runtime_epoch(db, instance_id="owner")
+    db = open_persistence(profile_scope(home=tmp_path))
+    epoch = db.runtime.begin_epoch(instance_id="owner")
     calls = {}
 
     def rpc(method, **params):
         key = params["execution_id"]
         calls[key] = calls.get(key, 0) + 1
-        result = mutate_worker_execution(db, **params)
+        result = db.worker_executions.persist_operation(**params)
         if calls[key] == 1:
             raise TimeoutError("worker_receipt_timeout")
         return result
@@ -526,14 +535,14 @@ def test_cohort_of_five_stores_recover_same_owner(tmp_path):
     try:
         for i in range(5):
             session_id = f"s{i}"
-            db.create_session(session_id, "cli")
+            seed_session(db, session_id, "cli")
             scope = {"execution_id": str(i), "session_id": session_id, "epoch": epoch, "generation": 0}
-            register_worker_execution(db, **scope, kind="compute", adoption_secret="private")
+            db.worker_executions.register(**scope, kind="compute", adoption_secret="private")
             stores.append(RuntimeSessionStore(rpc, scope, tmp_path / str(i)))
         for i, store in enumerate(stores):
             assert store._apply("usage.main", {"input_tokens": 1})
             assert store.journal["pending"] == []
-        assert db._read_one("SELECT COUNT(*) FROM worker_receipts")[0] == 5
+        assert raw_holder(db)._read_one("SELECT COUNT(*) FROM worker_receipts")[0] == 5
     finally:
         for store in stores:
             store.close()
@@ -605,8 +614,8 @@ def test_execute_wires_store_and_rpc_cancel_to_controls(monkeypatch, tmp_path):
         raise AssertionError("wired")
 
     monkeypatch.setattr(managed, "_construct_agent", stop_before_agent)
-    monkeypatch.setattr("tools.approval.register_gateway_notify", lambda *args: None)
-    monkeypatch.setattr("tools.approval.unregister_gateway_notify", lambda *args: None)
+    monkeypatch.setattr("approval.gate.register_gateway_notify", lambda *args: None)
+    monkeypatch.setattr("approval.gate.unregister_gateway_notify", lambda *args: None)
     monkeypatch.setattr("gateway.session_kanban.bind_worker_context", lambda frame: None)
     monkeypatch.setattr("gateway.session_policy.restore_policy", lambda frame: Policy())
     monkeypatch.setattr("gateway.session_policy.register_worker_hooks", lambda policy: None)
@@ -618,5 +627,5 @@ def test_execute_wires_store_and_rpc_cancel_to_controls(monkeypatch, tmp_path):
              "home": str(tmp_path), "policy": {}, "route": "r", "api_key": None,
              "user_id": "u", "chat_id": "c", "text": "x"}
     with pytest.raises(AssertionError) as exc:
-        managed.execute(frame, Channel())
+        managed.execute(frame, Channel(), __import__("io").BytesIO())
     assert str(exc.value) == "wired"

@@ -15,6 +15,13 @@ cache, not by replacing the function. ``test_gate_patch_guard`` enforces the rul
 from __future__ import annotations
 
 import ast
+import fnmatch
+import glob
+from typing import cast
+
+from gateway import systemd_scope
+from terminal_backends import local as local_env
+from terminal_backends import process_registry
 import json
 import os
 import re
@@ -31,8 +38,8 @@ import pytest
 
 from tests.waiting import wait_until
 from tools import foreground_scope as fs
-from tools import process_registry as pr
-from tools.environments.local import LocalEnvironment
+from terminal_backends import process_registry as pr
+from terminal_backends.local import LocalEnvironment
 
 pytestmark = pytest.mark.spawns_gateway_lookalike  # host shapes run real `gateway run` lookalike holders
 
@@ -140,8 +147,8 @@ def stub_factory(tmp_path, monkeypatch):
         made.append(stub)
         monkeypatch.setenv("PATH", f"{stub.bindir}{os.pathsep}{os.environ['PATH']}")
         # Host capability, not identity: seed the probe's own cache instead of replacing the probe.
-        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", True)
-        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_PROBED_AT", time.monotonic())
+        monkeypatch.setattr(systemd_scope, "_SYSTEMD_SCOPE_AVAILABLE", True)
+        monkeypatch.setattr(systemd_scope, "_SYSTEMD_SCOPE_PROBED_AT", time.monotonic())
         return stub
 
     return make
@@ -159,7 +166,7 @@ def real_systemd_stub(stub_factory, monkeypatch):
     if real is None:
         pytest.skip("systemd-run not installed")
     made = stub_factory("passthrough", real=real)
-    monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", None)  # probe for real, through the shim
+    monkeypatch.setattr(systemd_scope, "_SYSTEMD_SCOPE_AVAILABLE", None)  # probe for real, through the shim
     if not pr._systemd_run_user_scope_available():
         pytest.skip("no systemd user bus for transient scopes")
     shutil.rmtree(made.records)  # the probe's own call is not part of any test
@@ -188,9 +195,10 @@ from gateway import status
 if not status.acquire_gateway_runtime_lock():
     sys.exit("could not acquire gateway.lock")
 status.write_pid_file()
-from tools import process_registry as pr
-pr._SYSTEMD_SCOPE_AVAILABLE = True
-pr._SYSTEMD_SCOPE_PROBED_AT = time.monotonic()
+from terminal_backends import process_registry as pr
+from gateway import systemd_scope
+systemd_scope._SYSTEMD_SCOPE_AVAILABLE = True
+systemd_scope._SYSTEMD_SCOPE_PROBED_AT = time.monotonic()
 '''
 
 
@@ -346,7 +354,7 @@ class TestGatePatchGuard:
         assert _gate_patch_violations(snippet)
 
     @pytest.mark.parametrize("snippet", [
-        'monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", True)',
+        'monkeypatch.setattr(systemd_scope, "_SYSTEMD_SCOPE_AVAILABLE", True)',
         'monkeypatch.setattr("agent.runtime_session_store._worker_process", True)',
         'assert fs.foreground_scope_host() is True',
     ])
@@ -374,7 +382,7 @@ class TestScopedCommand:
     def test_gateway_command_is_scoped(self, fg_config, stub, tmp_path):
         fg_config()
         result = run_as_gateway(tmp_path, f"""
-            from tools.environments.local import LocalEnvironment
+            from terminal_backends.local import LocalEnvironment
             LocalEnvironment.init_session = lambda self, *a, **k: None
             env = LocalEnvironment(cwd={str(tmp_path)!r}, timeout=60)
             r = env.execute("echo hi", resource_scope=True)
@@ -451,7 +459,7 @@ class TestOnlyTheTerminalToolOptsIn:
             pr.process_registry.kill_process(session.id)
 
     def test_backend_without_scope_support_never_receives_the_keyword(self, tmp_path):
-        from tools.environments.base import BaseEnvironment
+        from terminal_backends.environment import BaseEnvironment
 
         class OldSignature(BaseEnvironment):
             seen: list[str] = []
@@ -534,8 +542,8 @@ class TestPropertySet:
 class TestScopeLifecycle:
     def _spy_stop(self, monkeypatch, result=True):
         stopped: list[str] = []
-        real = pr._stop_systemd_unit
-        monkeypatch.setattr(pr, "_stop_systemd_unit",
+        real = systemd_scope._stop_systemd_unit
+        monkeypatch.setattr(systemd_scope, "_stop_systemd_unit",
                             lambda unit: stopped.append(unit) or (real(unit) if result is None else result))
         return stopped
 
@@ -693,8 +701,8 @@ class TestFallbackIsByteIdentical:
     def test_probe_false_warns_once_per_process(self, worker_host, fg_config, stub, make_env, popen_spy,
                                                 monkeypatch, caplog):
         fg_config()
-        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", False)
-        monkeypatch.setattr(pr, "_scope_degraded_warned", False)
+        monkeypatch.setattr(systemd_scope, "_SYSTEMD_SCOPE_AVAILABLE", False)
+        monkeypatch.setattr(systemd_scope, "_scope_degraded_warned", False)
         with caplog.at_level("WARNING"):
             self._assert_unchanged(make_env, popen_spy, stub)
             make_env().execute("echo hi", resource_scope=True)
@@ -711,7 +719,7 @@ class TestFallbackIsByteIdentical:
     def test_macos_never_probes(self, fg_config, make_env, popen_spy, monkeypatch):
         fg_config()
         probes = []
-        monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", None)
+        monkeypatch.setattr(systemd_scope, "_SYSTEMD_SCOPE_AVAILABLE", None)
         real_run = subprocess.run
         monkeypatch.setattr(subprocess, "run", lambda argv, *a, **k: probes.append(argv) or real_run(argv, *a, **k))
         assert make_env().execute("echo hi", resource_scope=True)["returncode"] == 0
@@ -723,8 +731,8 @@ class TestFallbackIsByteIdentical:
         fg_config()
         stub = stub_factory("no_bus")
         lost = []
-        real = pr.scoped_spawn_lost_user_bus
-        monkeypatch.setattr(pr, "scoped_spawn_lost_user_bus", lambda env: lost.append(True) or real(env))
+        real = systemd_scope.scoped_spawn_lost_user_bus
+        monkeypatch.setattr(systemd_scope, "scoped_spawn_lost_user_bus", lambda env: lost.append(True) or real(env))
         counter = tmp_path / "counter"
         result = make_env().execute(f"echo ran >> {counter}; echo hi", resource_scope=True)
         assert result["returncode"] == 0 and "hi" in result["output"], result
@@ -769,3 +777,238 @@ class TestLimitNote:
         result = make_env().execute("echo 'java.lang.OutOfMemoryError: unable to create native thread' >&2; exit 1",
                                     resource_scope=True)
         assert "terminal.foreground_scope" not in result["output"]
+
+
+class _FakeProc:
+    """Minimal Popen stand-in: bookkeeping attributes only, no reader thread."""
+
+    _hermes_scope_unit: str | None = None
+
+    def __init__(self, pid: int = 4242):
+        self.pid = pid
+        self.stdout = self.stderr = self.stdin = None
+        self.returncode = None
+
+    def poll(self):
+        return None
+
+    def wait(self, timeout=None):
+        return 0
+
+    def kill(self):
+        return None
+
+
+@pytest.mark.parametrize("case", ["scoped", "private_bus", "not_the_gateway", "not_systemd", "no_scope", "no_wrapper",
+                                  "bus_gone"])
+def test_gateway_command_is_wrapped_recorded_and_given_the_bus_env(tmp_path, case):
+    result = run_as_gateway(tmp_path, f"""
+from tests.tools.test_local_foreground_scope import _assert_gateway_foreground_scope
+_assert_gateway_foreground_scope({case!r})
+print(json.dumps({{"ok": True}}))
+""")
+    assert result == {"ok": True}
+
+
+def _assert_gateway_foreground_scope(case):
+    import io
+    import logging
+
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setLevel(logging.WARNING)
+    local_env.logger.addHandler(handler)
+    try:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            _check_gateway_foreground_scope(monkeypatch, stream, case)
+    finally:
+        local_env.logger.removeHandler(handler)
+
+
+def _check_gateway_foreground_scope(monkeypatch, stream, case):
+    seen: dict = {}
+    monkeypatch.setattr(local_env.subprocess, "Popen",
+                        lambda args, **kw: (seen.update(argv=list(args), kwargs=kw), _FakeProc())[1])
+    monkeypatch.setattr(local_env, "_find_bash", lambda: "/bin/bash")
+    probed: list[int] = []
+    monkeypatch.setattr(systemd_scope, "_systemd_run_user_scope_available",
+                        lambda: probed.append(1) or case != "no_scope")
+    if case == "not_the_gateway":
+        monkeypatch.setenv("_HERMES_GATEWAY", "0")
+    # "not_systemd" = an s6/Docker supervised gateway: no systemd unit, nothing to scope into.
+    if case == "not_systemd":
+        monkeypatch.delenv("INVOCATION_ID", raising=False)
+    else:
+        monkeypatch.setenv("INVOCATION_ID", "x")
+    # "bus_gone" = the probe verdict is cached but the user bus vanished since; an address
+    # inherited from the manager must not pass for a live bus.
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1/bus")
+    bus = {} if case == "bus_gone" else {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1/bus"}
+    monkeypatch.setattr(systemd_scope, "systemd_user_bus_env", lambda base: {**base, **bus})
+    # Probe said yes; "no_wrapper" = systemd-run is gone from PATH by spawn time.
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: (
+        None if case == "no_wrapper" else "/usr/bin/systemd-run") if name == "systemd-run" else real_which(name, *a, **k))
+    monkeypatch.setattr(local_env, "_foreground_degraded_warned", False)
+    # "private_bus" = this profile's Bot Desktop published its own Xfce session bus (#125830).
+    from bots.desktop import runtime as bot_desktop_runtime
+    published = {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/xfce-bus"} if case == "private_bus" else {}
+    monkeypatch.setattr(bot_desktop_runtime, "published_env", lambda: published)
+    # No real snapshot bootstrap (it would wait out its timeouts against the fake Popen) and
+    # never a real `systemctl --user stop` from the kill path.
+    monkeypatch.setattr(local_env.LocalEnvironment, "init_session", lambda self: None)
+    monkeypatch.setattr(systemd_scope, "_stop_systemd_unit", lambda unit, **kw: True)
+    env = local_env.LocalEnvironment()
+    monkeypatch.setattr(local_env, "_foreground_scope_issued", False)
+
+    proc = env._run_bash("true")
+
+    argv, kwargs = seen["argv"], seen["kwargs"]
+    if case not in ("scoped", "private_bus"):
+        assert argv == ["/bin/bash", "-c", "true"]
+        assert getattr(proc, "_hermes_scope_unit", None) is None
+        assert kwargs["env"] == local_env._make_run_env(env.env)
+        assert local_env._foreground_scope_issued is False  # nothing for the host-exit sweep
+        # No systemd unit: the free INVOCATION_ID check decides before the gateway probe
+        # (which reads the gateway PID record) runs on every foreground command.
+        assert (not probed) is (case in ("not_systemd", "not_the_gateway"))
+        # Every fallback after the gateway check is a degraded failure domain, reported once.
+        assert ("share the gateway cgroup" in stream.getvalue()) is (case in ("no_scope", "no_wrapper", "bus_gone"))
+        return
+    assert argv[0].endswith("systemd-run")
+    # systemd-run reaches the user manager, but the command keeps the bus it was given.
+    own_bus = ["env", "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/xfce-bus"] if case == "private_bus" else []
+    assert argv[argv.index("--") + 1:] == [*own_bus, "/bin/bash", "-c", "true"]
+    properties = [argv[i + 1] for i, token in enumerate(argv) if token == "--property"]
+    assert "MemoryAccounting=yes" in properties
+    # Own cgroup, but no background-worker cap: a big foreground build must not be OOM-killed.
+    assert not any(p.startswith("MemoryMax=") for p in properties)
+    # `--unit` takes the bare name; the recorded unit is what a kill path stops.
+    assert proc._hermes_scope_unit == f"{argv[argv.index('--unit') + 1]}.scope"
+    # The availability probe derives the user-bus variables, so the spawn must carry them
+    # too or a system-level unit would fail where the probe succeeded.
+    assert kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/run/user/1/bus"
+    assert "share the gateway cgroup" not in stream.getvalue()
+    assert local_env._foreground_scope_issued is True  # arms the host-exit sweep
+    # A scope left over from an earlier gateway with the same PID must not collide.
+    assert env._run_bash("true")._hermes_scope_unit != proc._hermes_scope_unit
+
+
+def test_scope_is_stopped_even_when_the_group_kill_raises_and_survives_adoption(monkeypatch, tmp_path):
+    """The cgroup is the authoritative cleanup: an unexpected group-kill failure must not leak
+    the transient unit, and a command yielded to the background keeps the unit to stop later."""
+    stopped: list[str] = []
+
+    def boom(proc):
+        raise RuntimeError("group kill blew up")
+
+    monkeypatch.setattr(local_env, "_kill_process_group_posix", boom)
+    monkeypatch.setattr(systemd_scope, "_stop_systemd_unit",
+                        lambda unit, **kw: stopped.append(unit) or True)
+    monkeypatch.setattr(local_env.LocalEnvironment, "init_session", lambda self: None)
+    env = local_env.LocalEnvironment()
+    proc = _FakeProc(pid=4244)
+    proc._hermes_scope_unit = "hermes-fg-4244-1.scope"
+    proc.kill = lambda: stopped.append("parent")  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError):
+        env._kill_process(proc)
+    # The parent is signalled before the cgroup is torn down (tools/AGENTS.md order).
+    assert stopped == ["parent", "hermes-fg-4244-1.scope"]
+
+    # Hard exit (no wait allowed): the scope is SIGKILLed without blocking on systemctl.
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(local_env.os, "killpg", lambda *a: None)
+    monkeypatch.setattr(local_env.os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(local_env.shutil, "which", lambda name, *a, **k: f"/usr/bin/{name}")
+    monkeypatch.setattr(local_env.subprocess, "Popen", lambda args, **kw: spawned.append(list(args)))
+    env._force_kill_process(proc)
+    assert spawned == [["/usr/bin/systemctl", "--user", "--no-block", "kill", "--signal=SIGKILL",
+                        "hermes-fg-4244-1.scope"]]
+
+    monkeypatch.setattr(process_registry, "_checkpoint_path", lambda: tmp_path / "processes.json")
+    monkeypatch.setattr(process_registry.ProcessRegistry, "_track_started", lambda self, *a, **k: None)
+    monkeypatch.setattr(process_registry.ProcessRegistry, "_safe_host_start_time", lambda self, pid: 0.0)
+    session = process_registry.ProcessRegistry().adopt_local(
+        cast("subprocess.Popen", proc), command="build", cwd=str(tmp_path))
+    assert session.systemd_unit == "hermes-fg-4244-1.scope"
+
+    # A command that exited normally can leave a daemonized descendant holding its scope,
+    # outside the gateway cgroup: the host-exit funnel must stop this process's scopes.
+    from terminal_backends import lifecycle as terminal_tool_lifecycle
+    monkeypatch.setattr(local_env, "_foreground_scope_issued", True)
+    exit_stops: list = []
+    monkeypatch.setattr(systemd_scope, "_stop_systemd_unit",
+                        lambda unit, **kw: exit_stops.append((unit, kw)) or True)
+    terminal_tool_lifecycle.cleanup_all_environments()
+    assert len(exit_stops) == 1
+    glob, kw = exit_stops[0]
+    assert fnmatch.fnmatchcase(f"hermes-fg-{os.getpid()}-0123abcd.scope", glob)
+    assert not fnmatch.fnmatchcase("hermes-fg-1-0123abcd.scope", glob)  # another gateway's
+    assert kw == {"no_block": True}  # enqueued: shutdown never waits out the stop job
+
+
+@pytest.fixture
+def real_systemd_gateway(monkeypatch, tmp_path, request, worker_host, fg_config):
+    """Use the managed-worker host and real scope creation, execution and teardown.
+    Indirect param ``{"init_session": True}`` keeps the real session snapshot."""
+    monkeypatch.setattr(systemd_scope, "_SYSTEMD_SCOPE_AVAILABLE", None)
+    monkeypatch.setattr(systemd_scope, "_SYSTEMD_SCOPE_PROBED_AT", 0.0)
+    if not shutil.which("systemctl") or not systemd_scope._systemd_run_user_scope_available():
+        pytest.skip("no reachable user systemd scope manager on this host")
+    monkeypatch.setattr(local_env, "_foreground_scope_issued", False)
+    fg_config()
+    # Login snapshots are unrelated to cgroup isolation and may source arbitrary user rc files.
+    if not getattr(request, "param", {}).get("init_session"):
+        monkeypatch.setattr(local_env.LocalEnvironment, "init_session", lambda self: None)
+    env = local_env.LocalEnvironment(cwd=str(tmp_path))
+    env._prefer_nonlogin = True
+    spawned = []
+    run_bash = env._run_bash
+
+    def record_spawn(*args, **kwargs):
+        proc = run_bash(*args, **kwargs)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(env, "_run_bash", record_spawn)
+    try:
+        yield env, spawned
+    finally:
+        # Only after assertions: cleanup must not turn a production leak into a passing test.
+        for proc in spawned:
+            env._kill_process(proc)
+            proc.wait(timeout=15)
+            if proc.stdout:
+                proc.stdout.close()
+        env.cleanup()
+
+
+def test_real_systemd_foreground_command_has_its_own_cgroup(real_systemd_gateway, tmp_path):
+    env, spawned = real_systemd_gateway
+    result = env.execute('cat /proc/self/cgroup; printf "cwd=%s\\n" "$PWD"; exit 7', timeout=15, resource_scope=True)
+
+    assert result["returncode"] == 7, result
+    assert f"cwd={tmp_path}" in result["output"], result
+    unit = getattr(spawned[0], "_hermes_scope_unit", None)
+    assert unit and unit.startswith("hermes-worker-fg-"), result
+    cgroups = [line.split(":", 2)[2] for line in result["output"].splitlines()
+               if line.count(":") >= 2 and line.split(":", 1)[0].isdigit()]
+    assert any(path.endswith("/" + unit) for path in cgroups), result
+    assert unit not in Path("/proc/self/cgroup").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("real_systemd_gateway", [{"init_session": True}], indirect=True)
+def test_real_systemd_scope_keeps_the_secret_handoff(real_systemd_gateway):
+    """The secret hand-off pipes (#62336) pass through systemd-run into the scoped bash: an
+    exported credential reaches the next command, and never the snapshot file."""
+    env, spawned = real_systemd_gateway
+    env.execute("export CAROL_CLIENT_SECRET='SYNTH-a b' KEEP_ME=ordinary", timeout=15, resource_scope=True)
+    result = env.execute('echo "[$CAROL_CLIENT_SECRET][$KEEP_ME]"', timeout=15, resource_scope=True)
+
+    assert result["output"].strip() == "[SYNTH-a b][ordinary]", result
+    assert spawned and all(getattr(proc, "_hermes_scope_unit", None) for proc in spawned)
+    snapshot = "".join(Path(path).read_text(encoding="utf-8-sig")
+                       for path in glob.glob(env._snapshot_path[:-3] + "*.sh"))
+    assert 'KEEP_ME="ordinary"' in snapshot
+    assert "SYNTH" not in snapshot

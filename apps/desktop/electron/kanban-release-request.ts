@@ -1,3 +1,5 @@
+import { sendRegistryApiRequest } from './registry-api-redial'
+
 interface KanbanReleaseApiRequest {
   path: string
   method?: string
@@ -83,16 +85,18 @@ export async function pinKanbanReleasePath(
 }
 
 
-export async function dispatchRegistryApiTransport<Connection, Result>(
+export function dispatchRegistryApiTransport<Connection extends { gatewayEndpoint?: unknown }, Result>(
   request: KanbanReleaseApiRequest,
   resolve: () => Promise<Connection>,
   route: (connection: Connection) => string,
   readStatus: (connection: Connection) => Promise<unknown>,
-  dispatch: (connection: Connection, path: string) => Promise<Result>
-): Promise<{ connection: Connection; requestPath: string; response: Result }> {
-  const connection = await resolve()
-  const requestPath = await pinKanbanReleasePath(request, route(connection), () => readStatus(connection))
-  const response = await dispatch(connection, requestPath)
-
-  return { connection, requestPath, response }
+  dispatch: (connection: Connection, path: string) => Promise<Result>,
+  forget: () => Promise<void> | void
+) {
+  return sendRegistryApiRequest({
+    ensure: resolve,
+    fetch: dispatch,
+    forget,
+    pathFor: connection => pinKanbanReleasePath(request, route(connection), () => readStatus(connection))
+  })
 }

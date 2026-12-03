@@ -1,5 +1,7 @@
 """A rate-limited implementer run must stay a neutral, once-billed requeue — and must not strand the
-card's later review handoff (#119070).
+card's later review handoff (#119070 — the stale ``last_failure_error`` stamp
+used to park the review spawn as ``blocker_auth``; the guard now judges the
+latest run's own ``error``).
 
 Real processes end to end: every tick is a real ``hermes kanban dispatch`` process, every worker a
 real ``hermes chat -q`` process spawned by it, talking to the recording fake provider (the only
@@ -224,7 +226,7 @@ def test_rate_limited_then_review_handoff_reaches_the_reviewer(rate_limited_flow
     reviewers = f.model.by_role("review")
     guarded = [g for t in f.ticks for g in t["guarded"]]
     assert reviewers and b.task(tid)["status"] == "done", diag
-    # The whole contract must hold, not just "something spawned".
+    # Once fixed, the whole contract must hold, not just "something spawned".
     assert f.run_outcomes() == ["rate_limited", "review_requested", "completed"], diag
     # The reviewer starts on the tick right after the handoff (cooldown 0), billed one tool turn.
     assert [a.tick for a in reviewers] == [3] and one_terminal_turn(reviewers[0], "kanban_complete"), diag

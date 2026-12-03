@@ -15,8 +15,8 @@ const request = {
 
 it('refuses a replacement descriptor during resolution before dispatching the protected call', async () => {
   validateKanbanReleaseRequest(request)
-  const original = { install_id: server }
-  const replacement = { install_id: 'replaced' }
+  const original = { install_id: server, gatewayEndpoint: undefined }
+  const replacement = { install_id: 'replaced', gatewayEndpoint: undefined }
   let selected = original
   let finishResolution!: () => void
   const resolution = new Promise<void>(done => { finishResolution = done })
@@ -24,9 +24,16 @@ it('refuses a replacement descriptor during resolution before dispatching the pr
   const status = vi.fn(async descriptor => ({ install_id: descriptor.install_id }))
 
   const pending = dispatchRegistryApiTransport(
-    request, async () => { await resolution;
+    request,
+    async () => {
+      await resolution
 
- return selected }, () => request.path, status, protectedFetch
+      return selected
+    },
+    () => request.path,
+    status,
+    protectedFetch,
+    vi.fn()
   )
 
   selected = replacement
@@ -47,4 +54,33 @@ it('adds server and board pins at the verified transport and rejects caller-supp
   expect(() => validateKanbanReleaseRequest({ ...request, path })).toThrow('Invalid Dashboard Triage release request scope')
   expect(() => validateKanbanReleaseRequest({ ...request, connectionId: null })).toThrow()
   expect(() => validateKanbanReleaseRequest({ ...request, profile: null })).toThrow()
+})
+
+it.each([server, 'replacement'])('re-verifies install %s after a local descriptor is retired', async installId => {
+  const retired = { gatewayEndpoint: 'old', installId: server }
+  const refreshed = { gatewayEndpoint: 'new', installId }
+  let current = retired
+  const forget = vi.fn(() => { current = refreshed })
+  const status = vi.fn(async descriptor => ({ install_id: descriptor.installId }))
+  const protectedFetch = vi.fn(async descriptor => {
+    if (descriptor === retired) {
+      throw new Error('Gateway ticket bootstrap failed')
+    }
+
+    return 'sent'
+  })
+  const pending = dispatchRegistryApiTransport(request, async () => current, () => request.path,
+    status, protectedFetch, forget)
+
+  if (installId === server) {
+    await expect(pending).resolves.toMatchObject({ connection: refreshed, response: 'sent' })
+    expect(protectedFetch).toHaveBeenCalledTimes(2)
+    expect(protectedFetch).toHaveBeenLastCalledWith(refreshed, expect.stringContaining(`expected_board_instance=${boardInstance}`))
+  } else {
+    await expect(pending).rejects.toThrow('The original Dashboard server could not be verified')
+    expect(protectedFetch).toHaveBeenCalledTimes(1)
+  }
+
+  expect(forget).toHaveBeenCalledTimes(1)
+  expect(status).toHaveBeenLastCalledWith(refreshed)
 })
