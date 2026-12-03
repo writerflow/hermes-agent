@@ -119,8 +119,7 @@ def test_linux_smokes_are_diagnostic_and_require_a_staged_candidate():
     smoke_wf = hermes_yaml.safe_load((ROOT / ".github/workflows/desktop-bundle-smoke.yml").read_text(encoding="utf-8-sig"))
     linux_job = smoke_wf["jobs"]["linux"]
     assert linux_job["continue-on-error"] == "${{ inputs.diagnostic == true }}"
-    assert "blacksmith-4vcpu-ubuntu-2404-arm" in linux_job["runs-on"]
-    assert "blacksmith-4vcpu-ubuntu-2404" in linux_job["runs-on"]
+    assert linux_job["runs-on"] == "${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}"
 
     for target, smoke_name in smokes.items():
         build_name = builds[target]

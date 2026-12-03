@@ -14,6 +14,10 @@ import pytest
 
 import agent.turn_facade_lease as lease_module
 from agent.turn_facade_lease import DurableTurnLease, admit_durable_turn_lease
+from persistence import SessionId
+from persistence.conversation.sessions import NewSession
+from persistence_assembly import open_persistence, profile_scope
+from process_identity import holder_namespace_token
 
 
 class _Clock:
@@ -158,12 +162,11 @@ def test_lease_ttl_is_read_at_call_time(clock, monkeypatch):
     assert lease._authority_deadline == 133.0
 
 
-def test_worker_store_advertises_a_longer_lease_than_session_db():
+def test_worker_store_advertises_a_longer_lease_than_the_authority_default():
     from agent.runtime_session_store import RuntimeSessionStore
-    from hermes_state import SessionDB
 
-    assert getattr(RuntimeSessionStore, "turn_lease_ttl_seconds", lease_module.LEASE_TTL_SECONDS) == 600.0
-    assert getattr(SessionDB, "turn_lease_ttl_seconds", lease_module.LEASE_TTL_SECONDS) == 300.0
+    assert RuntimeSessionStore.turn_lease_ttl_seconds == 690.0
+    assert lease_module.LEASE_TTL_SECONDS == 300.0
 
 
 def test_default_worker_append_stays_on_transcript_append(tmp_path):
@@ -238,35 +241,33 @@ def _dead_pid():
     return child.pid
 
 
-def _session_db(tmp_path):
-    from hermes_state import SessionDB
-
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session("s", source="cli")
-    return db
-
-
-def test_dead_local_holder_is_reclaimed_at_once_despite_a_600s_row(tmp_path):
-    from hermes_state_pidns import holder_namespace_token
-
-    db = _session_db(tmp_path)
-    try:
-        dead = f"pid={_dead_pid()}{holder_namespace_token()}:turn=old"
-        assert db.try_acquire_session_turn_lease("s", dead, ttl_seconds=600.0)
-        assert db.try_acquire_session_turn_lease("s", f"pid={_live_pid()}:turn=new", ttl_seconds=600.0)
-    finally:
-        db.close()
+@pytest.fixture
+def lease_store(tmp_path):
+    session_id = SessionId("s")
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        store.sessions.create(NewSession(session_id, source="cli"))
+        yield store.coordination, session_id
 
 
-def test_holder_in_a_foreign_pid_namespace_waits_for_ttl(tmp_path):
+def test_dead_local_holder_is_reclaimed_at_once_despite_a_600s_row(lease_store):
+    coordination, session_id = lease_store
+    dead = f"pid={_dead_pid()}{holder_namespace_token()}:turn=old"
+    live = f"pid={_live_pid()}{holder_namespace_token()}:turn=new"
+    assert coordination.try_acquire_turn_lease(session_id=session_id, holder=dead, ttl_seconds=600.0)
+    assert coordination.try_acquire_turn_lease(session_id=session_id, holder=live, ttl_seconds=600.0)
+
+
+def test_holder_in_a_foreign_pid_namespace_waits_for_ttl(lease_store):
     """The documented residual: no kernel proof, so a 600 s row is held for its whole TTL."""
-    db = _session_db(tmp_path)
-    try:
-        foreign = f"pid={_dead_pid()}:pidns=1:turn=old"
-        assert db.try_acquire_session_turn_lease("s", foreign, ttl_seconds=600.0)
-        assert not db.try_acquire_session_turn_lease("s", f"pid={_live_pid()}:turn=new", ttl_seconds=600.0)
-    finally:
-        db.close()
+    local_namespace = holder_namespace_token()
+    if not local_namespace:
+        pytest.skip("this platform has no PID namespace identity")
+    foreign_namespace = int(local_namespace.split("=")[1]) + 1
+    coordination, session_id = lease_store
+    foreign = f"pid={_dead_pid()}:pidns={foreign_namespace}:turn=old"
+    live = f"pid={_live_pid()}{local_namespace}:turn=new"
+    assert coordination.try_acquire_turn_lease(session_id=session_id, holder=foreign, ttl_seconds=600.0)
+    assert not coordination.try_acquire_turn_lease(session_id=session_id, holder=live, ttl_seconds=600.0)
 
 
 def _live_pid():
