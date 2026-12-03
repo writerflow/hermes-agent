@@ -576,6 +576,57 @@ def test_merge_sync_blocks_an_independently_changed_target(tmp_path):
     assert "pkg/shared.py" not in inherited
 
 
+@pytest.mark.parametrize("case", ["declared", "undeclared", "ambiguous", "destination-repaired",
+                                 "origin-restored", "target-changed", "live-copy"])
+def test_merge_sync_requires_proof_for_an_upstream_rename(tmp_path, case):
+    repo = _engine_repo(tmp_path)
+    old = "pkg/original.py"
+    new = "pkg/renamed.py"
+    clean = "def original():\n    return 1\n" + "\n# Preserved source context for Git rename detection.\n" * 12
+    moved = clean + "\n" + _SWALLOW
+    originals = {old: clean}
+    moves = {"pkg.original": "pkg.renamed"}
+    if case == "undeclared":
+        moves.clear()
+    if case == "ambiguous":
+        originals["pkg/second.py"] = clean
+        moves = {"pkg.second": "pkg.renamed", **moves}
+    common = _commit(repo, originals)
+    fork = _commit(repo, {"pkg/fork.py": "pass\n"})
+    _git(repo, "checkout", "-q", "-b", "upstream", common)
+    upstream = _commit(repo, {
+        old: _SWALLOW if case == "live-copy" else None,
+        new: moved,
+        "hermes_agent/compat/moves.py": f"MOVES = {moves!r}\n",
+    })
+    _git(repo, "checkout", "-q", "-b", "sync", fork)
+    _git(repo, "merge", "--no-ff", "--no-edit", upstream)
+    merge = _git(repo, "rev-parse", "HEAD")
+    head = merge
+    target = fork
+    if case == "destination-repaired":
+        _commit(repo, {new: clean})
+        head = _commit(repo, {new: moved})
+    if case == "origin-restored":
+        _commit(repo, {old: clean})
+        head = _commit(repo, {old: None})
+    if case == "target-changed":
+        _git(repo, "checkout", "-q", "-b", "target", fork)
+        target = _commit(repo, {old: clean.replace("1", "2")})
+
+    invocation = _sync_invocation(repo, fork, upstream, merge, target, head)
+    assert _check(repo, *invocation[:6]).returncode == 1
+    result = _check(repo, *invocation)
+    blocking, inherited = result.stdout.split("Inherited from upstream", 1)
+    if case == "declared":
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert f"{new}:" in inherited
+    else:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"{new}:" in blocking
+        assert f"{new}:" not in inherited
+
+
 def test_merge_sync_context_distinguishes_empty_from_read_failure(tmp_path):
     repo, fork, _, _ = _merge_sync_repo(tmp_path)
     empty = _git(repo, "commit-tree", _git(repo, "mktree"), "-p", fork, "-m", "empty")

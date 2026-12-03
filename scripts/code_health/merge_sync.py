@@ -7,11 +7,13 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from hermes_agent.compat.paths import PathMoves
 from scripts.code_health import gitio
 from scripts.code_health.measure import Measurer
 from scripts.code_health.model import FileMeasure, Finding
 
 _OPTIONS = ("--sync-merge", "--sync-fork-parent", "--sync-upstream-parent", "--pr-head")
+_REGULAR_BLOBS = {("100644", "blob"), ("100755", "blob")}
 
 
 def add_sync_arguments(parser: argparse.ArgumentParser) -> None:
@@ -63,8 +65,7 @@ class MergeSync:
 
     def _unchanged_paths(self, repo: Path, paths: set[str]) -> set[str]:
         upstream = gitio.tree_entries(repo, self.upstream, paths)
-        eligible = {path for path, entry in upstream.items() if entry[:2] in
-                    {("100644", "blob"), ("100755", "blob")}}
+        eligible = {path for path, entry in upstream.items() if entry[:2] in _REGULAR_BLOBS}
         fork = gitio.tree_entries(repo, self.fork, eligible)
         target = gitio.tree_entries(repo, self.base, eligible)
         eligible = {path for path in eligible if fork.get(path) == target.get(path)}
@@ -73,11 +74,44 @@ class MergeSync:
             eligible = {path for path in eligible if entries.get(path) == upstream[path]}
         return eligible
 
+    def _verified_renames(self, repo: Path, renames: dict[str, str]) -> set[str]:
+        if not renames:
+            return set()
+        moves = PathMoves(gitio.tree_moves(repo, self.upstream, strict=True))
+        origins = {}
+        for source in gitio.tracked_files(repo, self.fork):
+            destination = moves.current(source)
+            if destination in renames:
+                origins.setdefault(destination, set()).add(source)
+
+        paths = set(renames) | set(renames.values())
+        fork = gitio.tree_entries(repo, self.fork, paths)
+        target = gitio.tree_entries(repo, self.base, paths)
+        sources = set(renames.values())
+        upstream = gitio.tree_entries(repo, self.upstream, sources)
+        generated = gitio.generated_files(repo, self.upstream, strict=True)
+        verified = {
+            destination: source for destination, source in renames.items()
+            if origins.get(destination) == {source}
+            and moves.original(destination) == source
+            and source in fork and fork[source][:2] in _REGULAR_BLOBS
+            and target.get(source) == fork[source]
+            and destination not in fork and destination not in target
+            and (source not in upstream or source in generated and upstream[source][:2] in _REGULAR_BLOBS)
+        }
+        for commit in (self.integration, *self.repairs, self.evaluated):
+            entries = gitio.tree_entries(repo, commit, set(verified.values()))
+            verified = {destination: source for destination, source in verified.items()
+                        if entries.get(source) == upstream.get(source)}
+        return set(verified)
+
     def inherited_findings(self, repo: Path, ruff: list[str], changes: list[gitio.Change],
                            head: dict[str, FileMeasure], findings: list[Finding]) -> list[Finding]:
         same_path = {change.new for change in changes if change.new and change.old in (None, change.new)}
         paths = {f.path for f in findings if f.blocking and f.allowed_reason is None and f.rule != "MEASURE"}
-        eligible = self._unchanged_paths(repo, paths & same_path)
+        renames = {change.new: change.old for change in changes
+                   if change.status == "R" and change.old and change.new and change.new in paths}
+        eligible = self._unchanged_paths(repo, (paths & same_path) | self._verified_renames(repo, renames))
         if not eligible:
             return []
         measurer = Measurer(repo, ruff, known_env=gitio.known_env_names(repo, self.upstream, strict=True),

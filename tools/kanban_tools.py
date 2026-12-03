@@ -15,6 +15,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from typing import Any, Callable, Optional
 
+import persistence_assembly
 from agent.delegation_context import owned_kanban_task
 from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
@@ -1133,9 +1134,7 @@ def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:
     with ExitStack() as handles:
         try:
             from hermes_constants import get_hermes_home
-            from persistence_assembly import open_persistence_reader
-
-            state = handles.enter_context(open_persistence_reader(get_hermes_home()))
+            state = handles.enter_context(persistence_assembly.open_persistence_reader(get_hermes_home()))
             state.ready()
         except Exception:  # state.db may not exist for a CLI/dashboard invocation
             logger.debug("Could not open state.db to verify Kanban provenance", exc_info=True)
@@ -1228,8 +1227,7 @@ def _live_tui_session_key(session_key: str, profile: Optional[str]) -> str:
         except Exception:
             home = None
     try:
-        from persistence_assembly import open_persistence, profile_scope
-        persistence = open_persistence(profile_scope(home=home))
+        persistence = persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=home))
         try:
             return persistence.lineage.resolve_resume_target(session_key) or session_key
         finally:

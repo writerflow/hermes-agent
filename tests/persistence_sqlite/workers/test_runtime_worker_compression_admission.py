@@ -9,7 +9,7 @@ from persistence.sqlite.workers._executions import register_worker_execution
 from persistence.sqlite.workers._receipt import mutate_worker_execution
 
 
-def test_rotation_preserves_admission_identity_and_lost_ack_fifo(backend, scope_a, tmp_path):
+def test_rotation_preserves_admission_identity_and_lost_ack_fifo(backend, scope_a, tmp_path, monkeypatch):
     holder = backend.open(scope_a).holder()
     create_session(holder, 'root', 'cli', system_prompt='PREFIX')
     epoch = begin_runtime_epoch(holder, instance_id='owner')
@@ -32,10 +32,12 @@ def test_rotation_preserves_admission_identity_and_lost_ack_fifo(backend, scope_
                 raise TimeoutError('lost publication reply')
 
             store.rpc = lost_ack
-            with pytest.raises(TimeoutError, match='lost publication reply'):
-                store.publish_compression_child(parent_session_id=parent, child_session_id=child,
-                    source='cli', messages=[{'role': 'assistant', 'content': 'SUMMARY'}],
-                    system_prompt='PREFIX', compression_lock_holder='holder')
+            with monkeypatch.context() as reply_loss:
+                reply_loss.setattr('agent.runtime_session_store.OWNER_SILENCE_BUDGET_S', 0.0)
+                with pytest.raises(TimeoutError, match='lost publication reply'):
+                    store.publish_compression_child(parent_session_id=parent, child_session_id=child,
+                        source='cli', messages=[{'role': 'assistant', 'content': 'SUMMARY'}],
+                        system_prompt='PREFIX', compression_lock_holder='holder')
             assert store.scope['session_id'] == parent
             assert admit_session_input(holder, **request)[0]['admission_id'] == accepted['admission_id']
             assert claim_session_input(holder, epoch=epoch, session_id='root') is None

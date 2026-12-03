@@ -11,8 +11,10 @@ import re
 import time
 from hermes_dir_acl import make_user_dir
 
+import persistence_assembly
 from hermes_constants import get_hermes_home
 from persistence import STORE_FAILURES
+from terminal_backends import hosted_scope as hosted
 from utils import atomic_json_write
 from utils.text import strip_ansi
 
@@ -84,11 +86,9 @@ def _owns_result(owner: str, parent: str | None) -> bool:
         return False
     if owner == parent:
         return True
-    from persistence_assembly import open_persistence_reader, profile_scope
-
     # Pure lineage read on the hot path of every retained-result load; a writable open here
     # was one more writer handle per call inside the gateway (#100896).
-    with open_persistence_reader(profile_scope().profile_dir) as persistence:
+    with persistence_assembly.open_persistence_reader(persistence_assembly.profile_scope().profile_dir) as persistence:
         return persistence.lineage.tip(parent) == owner
 
 
@@ -97,11 +97,9 @@ def load_completed_results(prefix: str = "") -> dict:
     from terminal_backends.process_registry import ProcessSession
 
     from gateway.session_context import get_session_env
-    from terminal_backends.hosted_scope import hosted_scope
-
     owner = get_session_env("HERMES_SESSION_ID", "")
     # A hosted agent's processes leave no receipt here and it sees no local one: never read or prune them.
-    if not owner or hosted_scope() is not None:
+    if not owner or hosted.hosted_scope() is not None:
         return {}
     results = {}
     try:

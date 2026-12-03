@@ -18,6 +18,8 @@ import uuid
 from collections.abc import Mapping
 from pathlib import Path
 
+import hermes_constants
+from agent import secret_scope
 from hermes_constants import get_process_hermes_home
 from terminal_backends.environment import BaseEnvironment, _SHELL_ENV_NAME_RE
 from terminal_backends.environment_output import _pipe_stdin
@@ -507,25 +509,23 @@ def _profile_child_env(
     base: Mapping[str, str] | None, target_home: str | Path | None, inherit_credentials: bool,
     own_profile: bool | None = None, template_env: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    from agent.secret_scope import (
-        UnscopedSecretError, build_profile_secret_scope, current_secret_scope, is_multiplex_active)
-    from hermes_constants import apply_scratch_tmp_env, get_hermes_home_override
     env = dict(base) if base is not None else hermes_subprocess_env(inherit_credentials=inherit_credentials)
-    target = str(target_home or get_hermes_home_override() or "")
+    target = str(target_home or hermes_constants.get_hermes_home_override() or "")
     routed = bool(target) and (_is_routed_home(target) if own_profile is None else not own_profile)
     if target:
         env["HERMES_HOME"] = target
-        apply_scratch_tmp_env(env)  # TMPDIR follows the served home, like HOME does
+        hermes_constants.apply_scratch_tmp_env(env)  # TMPDIR follows the served home, like HOME does
         if routed:
             strip_launch_profile_env(env, target, routed=True)
             _scrub_credentials(env, inherit_credentials=False)
     if inherit_credentials:
         if target:
-            secrets = build_profile_secret_scope(Path(target), process_home=own_profile, template_env=template_env)
+            secrets = secret_scope.build_profile_secret_scope(Path(target), process_home=own_profile,
+                                                              template_env=template_env)
         else:
-            secrets = current_secret_scope()
-            if secrets is None and is_multiplex_active():
-                raise UnscopedSecretError(
+            secrets = secret_scope.current_secret_scope()
+            if secrets is None and secret_scope.is_multiplex_active():
+                raise secret_scope.UnscopedSecretError(
                     "", "served_profile_child_env(inherit_credentials=True) called with no target home and "
                     "no profile secret scope bound while multiplexing is on; the child would inherit the "
                     "launch profile's credentials. Bind the profile scope (or pass target_home) at the spawn site.")
@@ -598,9 +598,9 @@ def _is_routed_home(target_home: str | Path) -> bool:
     launch residue would never be stripped from that profile's child env. Compares through
     ``hermes_home_key`` like ``secret_scope._is_process_home`` (one identity seam, one cache, no
     per-call ``Path.resolve()``; #145022)."""
-    from hermes_constants import get_routing_process_hermes_home, hermes_home_key
     try:
-        return hermes_home_key(target_home) != hermes_home_key(get_routing_process_hermes_home())
+        launch_home = hermes_constants.get_routing_process_hermes_home()
+        return hermes_constants.hermes_home_key(target_home) != hermes_constants.hermes_home_key(launch_home)
     except OSError:
         return True
 
