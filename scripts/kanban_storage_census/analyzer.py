@@ -829,9 +829,9 @@ def _scan_scope(scope: ast.Module | ast.FunctionDef, tree: ast.Module, root: Pat
             if values.reason == "unsupported call secrets.token_hex" \
                     and _random_savepoint_boundary(sql_node, assignments, scope, tree, root, parents):
                 continue
-            if values.reason != "variant-overflow" and _scoped_hosted_execute(call, scope, parents, hosted_guard_names):
-                continue
-            if kanban_relevant:
+            if kanban_relevant and not (
+                values.reason != "variant-overflow" and _scoped_hosted_execute(call, scope, parents, hosted_guard_names)
+            ):
                 kind = "variant-overflow" if values.reason == "variant-overflow" else "unresolved-sql"
                 problems.append(Problem(relative, call.lineno, kind, values.reason or "unresolved SQL"))
             continue
