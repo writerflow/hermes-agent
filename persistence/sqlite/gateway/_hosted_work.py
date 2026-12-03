@@ -39,8 +39,9 @@ def row_size_sql(table, prefix=""):
 
 
 def usage_sql(tables):
+    # A named non-null column keeps the schema in SQLite's read authorization.
     return (" + ".join(f"(SELECT COALESCE(SUM({row_size_sql(t)}),0) FROM {t})" for t in tables),
-            " + ".join(f"(SELECT COUNT(*) FROM main.{t})" for t in tables))
+            " + ".join(f"(SELECT COUNT(room_id) FROM main.{t})" for t in tables))
 
 
 # The schema step under its own savepoint; the caller's transaction is always open here.

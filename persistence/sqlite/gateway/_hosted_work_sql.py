@@ -20,6 +20,8 @@ _READ_TABLES = _TRIGGER_TABLES | _SCHEMA_TABLES | {
 _FUNCTIONS = {"coalesce", "count", "length", "sum"}
 _DATA_ACTIONS = {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE}
 _SAVEPOINTS = {"work_record_initialize", "work_record_invalidate", "work_transition_capture"}
+# SQLite's Halt and HaltIfNull use the OE_Rollback conflict mode from sqliteInt.h.
+_ROLLBACK_CONFLICT_MODE = 1
 
 
 def _evidence_authorizer(action, arg1, arg2, database, _source):
@@ -54,10 +56,12 @@ def _evidence_authorizer(action, arg1, arg2, database, _source):
 def _check_connection(conn: sqlite3.Connection) -> None:
     if not conn.in_transaction:
         raise sqlite3.DatabaseError("Hosted evidence authorization denied without a caller transaction")
-    if conn.execute("PRAGMA writable_schema").fetchone()[0]:
-        raise sqlite3.DatabaseError("Hosted evidence authorization denied with writable_schema enabled")
-    if any(row[1] not in {"main", "temp"} for row in conn.execute("PRAGMA database_list")):
-        raise sqlite3.DatabaseError("Hosted evidence authorization denied with an attached database")
+    writable_schema = conn.execute("PRAGMA writable_schema").fetchone()
+    if writable_schema is None or writable_schema[0] != 0:
+        raise sqlite3.DatabaseError("Hosted evidence authorization denied: writable_schema is not verified off")
+    databases = {row[1] for row in conn.execute("PRAGMA database_list")}
+    if "main" not in databases or databases - {"main", "temp"}:
+        raise sqlite3.DatabaseError("Hosted evidence authorization denied: unexpected database list")
 
 
 @contextmanager
@@ -124,9 +128,12 @@ def _verify_trigger_body(conn: sqlite3.Connection, table: str, name: str,
 
         try:
             with scoped_authorizer(conn, authorize):
-                conn.execute(probe).fetchall()
+                program = conn.execute(probe).fetchall()
         except sqlite3.DatabaseError:
             continue
+        if any(opcode in {"Halt", "HaltIfNull"} and p1 != sqlite3.SQLITE_OK and p2 == _ROLLBACK_CONFLICT_MODE
+               for _, opcode, p1, p2, *_ in program):
+            raise sqlite3.DatabaseError("Hosted trigger authorization denied: trigger may roll back the caller transaction")
         # SQLite prepares the applicable trigger program while explaining the
         # statement. CREATE alone authorizes only the trigger declaration.
         observed |= name in seen
@@ -140,6 +147,11 @@ def install_work_trigger(conn: sqlite3.Connection, table: str, name: str, statem
     if table not in _TRIGGER_TABLES:
         raise sqlite3.DatabaseError("Hosted trigger authorization denied: unexpected target table")
     _check_connection(conn)
+    # SQLite reports a trigger source name without its schema. A prior callback
+    # can mask the type column, which makes those catalog rows unclassified.
+    temp_triggers = conn.execute("SELECT COUNT(*) FROM temp.sqlite_schema WHERE type='trigger' OR type IS NULL").fetchone()
+    if temp_triggers is None or temp_triggers[0] != 0:
+        raise sqlite3.DatabaseError("Hosted trigger authorization denied: temporary trigger catalog is not clear")
     conn.execute("SAVEPOINT work_trigger_install")
     try:
         row = _trigger_catalog_row(conn, name)

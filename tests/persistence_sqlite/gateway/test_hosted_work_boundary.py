@@ -11,6 +11,7 @@ import pytest
 from hermes_cli.sqlite_safe_read import connect_tracked
 from persistence.gateway.hosted_rooms import HostedTaskIdentity
 from persistence.sqlite.gateway import _hosted_work as work
+from persistence.sqlite.gateway._hosted_work_sql import install_work_trigger
 from persistence_assembly import open_persistence, profile_scope
 from session_rules.hosted_rooms import INVALID_TABLE, PENDING_TABLE, SOURCE_TABLE
 
@@ -105,6 +106,24 @@ def test_unproved_legacy_trigger_preserves_old_schema_and_rows(conn, header, bod
     conn.rollback()
 
 
+@pytest.mark.parametrize("body", [
+    "SELECT RAISE(ROLLBACK, 'legacy rollback')",
+    f"INSERT OR ROLLBACK INTO {PENDING_TABLE}(room_id) VALUES (NULL)",
+])
+def test_legacy_trigger_cannot_roll_back_caller_work(conn, body):
+    original = _seed_legacy(
+        conn, f"CREATE TRIGGER legacy_cleanup AFTER INSERT ON {SOURCE_TABLE} BEGIN {body}; END",
+    )
+    conn.execute("INSERT INTO tasks VALUES (2)")
+    with pytest.raises(sqlite3.DatabaseError, match="trigger may roll back the caller transaction"):
+        work.initialize(conn)
+    assert conn.in_transaction
+    assert conn.execute("SELECT id FROM tasks ORDER BY id").fetchall()[-1][0] == 2
+    assert conn.execute("SELECT sql FROM sqlite_master WHERE name='legacy_cleanup'").fetchone()[0] == original
+    assert conn.execute(f"SELECT record_json FROM {SOURCE_TABLE}").fetchone()[0] == "opaque old bytes"
+    conn.rollback()
+
+
 def test_safe_legacy_trigger_keeps_bytes_and_executes_after_migration(conn):
     original = _seed_legacy(
         conn, f"CREATE TRIGGER legacy_cleanup AFTER INSERT ON {SOURCE_TABLE} BEGIN "
@@ -126,6 +145,28 @@ def test_safe_legacy_trigger_keeps_bytes_and_executes_after_migration(conn):
                      "VALUES ('source','orphan',1,'digest','{}','invalid')")
     conn.rollback()
     assert conn.execute(f"SELECT * FROM {SOURCE_TABLE}").fetchone()[:] == ("room", 1, "old", "opaque old bytes")
+
+
+@pytest.mark.parametrize("mask_temp_type", [False, True])
+def test_temp_trigger_cannot_witness_an_inert_main_trigger(conn, mask_temp_type):
+    conn.execute("CREATE TEMP TRIGGER shadow AFTER UPDATE ON main.hosted_rooms BEGIN SELECT 1; END")
+    if mask_temp_type:
+        def prior(action, _table, column, database, _source):
+            if action == sqlite3.SQLITE_READ and database == "temp" and column == "type":
+                return sqlite3.SQLITE_IGNORE
+            return sqlite3.SQLITE_OK
+
+        conn.set_authorizer(prior)
+    conn.execute("BEGIN")
+    with pytest.raises(sqlite3.DatabaseError, match="authorization denied"):
+        install_work_trigger(conn, "hosted_rooms", "shadow", """
+            CREATE TRIGGER shadow AFTER UPDATE OF missing ON hosted_rooms BEGIN SELECT 1; END
+        """)
+    assert conn.in_transaction
+    conn.set_authorizer(None)
+    assert conn.execute("SELECT name FROM main.sqlite_schema WHERE type='trigger'").fetchall() == []
+    assert conn.execute("SELECT name FROM temp.sqlite_schema WHERE type='trigger'").fetchone()[0] == "shadow"
+    conn.rollback()
 
 
 @pytest.mark.parametrize("placement,filename", [("profile", "state.db"), ("shared", "shared-state.db")])
