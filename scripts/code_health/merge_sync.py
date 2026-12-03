@@ -81,7 +81,7 @@ class MergeSync:
         if not eligible:
             return []
         measurer = Measurer(repo, ruff, known_env=gitio.known_env_names(repo, self.upstream, strict=True),
-                            first_party=gitio.first_party_names(repo, self.upstream))
+                            first_party=gitio.first_party_names(repo, self.upstream), strict=True)
         upstream = measurer.measure(self.upstream, sorted(eligible))
         proven = {path for path, fm in upstream.items() if fm.error is None and fm == head.get(path)}
         return [f for f in findings if f.path in proven and f.blocking and f.allowed_reason is None]

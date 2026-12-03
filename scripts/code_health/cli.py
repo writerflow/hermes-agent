@@ -57,9 +57,9 @@ def parse_switch(text: str) -> str:
     return found if found in _MODES else "blocking"
 
 
-def enforcement(repo: Path, rev: str) -> str:
+def enforcement(repo: Path, rev: str, *, strict: bool = False) -> str:
     """The master switch as committed on ``rev``; a revision without one is blocking."""
-    return parse_switch(gitio.read_file(repo, rev, _SWITCH_FILE) or "")
+    return parse_switch(gitio.read_tree_metadata(repo, rev, _SWITCH_FILE, strict=strict) or "")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -94,12 +94,13 @@ def run(repo: Path, base: str, head: str | None, as_json: bool = False,
     """Judge ``head`` against ``base``; the ENFORCEMENT switch is read from ``switch_rev``
     (default: the base), never from the head under test."""
     started = time.monotonic()
+    strict = sync is not None
     switch_rev = switch_rev or base
-    mode = enforcement(repo, switch_rev)
+    mode = enforcement(repo, switch_rev, strict=strict)
     if mode == "off":
         _skipped(f"code health: off (ENFORCEMENT in {_SWITCH_FILE} on {switch_rev[:12]})", as_json)
         return 0
-    changes = gitio.changed_files(repo, base, head)
+    changes = gitio.changed_files(repo, base, head, strict=strict)
     head_paths = sorted({c.new for c in changes if c.new and in_scope(c.new)})
     base_paths = sorted({c.old for c in changes if c.old and in_scope(c.old)})
     if not head_paths:
@@ -108,11 +109,12 @@ def run(repo: Path, base: str, head: str | None, as_json: bool = False,
     # Base files are measured too: a deleted .py still needs ruff on the base side.
     needs_ruff = any(p.endswith(".py") for p in (*head_paths, *base_paths))
     ruff = resolve_ruff(repo) if needs_ruff else []
-    measurer = Measurer(repo, ruff, known_env=gitio.known_env_names(repo, base),
-                        first_party=gitio.first_party_names(repo, base) | gitio.first_party_names(repo, head))
+    measurer = Measurer(repo, ruff, known_env=gitio.known_env_names(repo, base, strict=strict),
+                        first_party=gitio.first_party_names(repo, base) | gitio.first_party_names(repo, head),
+                        strict=strict)
     base_m = measurer.measure_base(base, base_paths)
     head_m = measurer.measure(head, head_paths)
-    findings = compare(base_m, head_m, changes, gitio.module_moves(repo, head, changes))
+    findings = compare(base_m, head_m, changes, gitio.module_moves(repo, head, changes, strict=strict))
     apply_allows(findings, head_m)
     inherited = []
     if sync is not None:

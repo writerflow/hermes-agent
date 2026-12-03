@@ -109,11 +109,12 @@ def _executable_lines(text: str, tree: ast.Module) -> list[str]:
 
 class Measurer:
     def __init__(self, repo: Path, ruff: list[str], known_env: set[str],
-                 first_party: frozenset[str]) -> None:
+                 first_party: frozenset[str], *, strict: bool = False) -> None:
         self.repo = repo
         self.ruff = ruff
         self.ctx = py_rules.Ctx(known_env=known_env, first_party=first_party)
         self.regex_rules = _regex_rules(repo)
+        self.strict = strict
 
     def measure(self, tree: str | None, paths: list[str]) -> dict[str, FileMeasure]:
         return self._measure(tree, paths, rule_applies)
@@ -127,7 +128,7 @@ class Measurer:
         contents = {}
         for path in paths:
             if in_scope(path):
-                text = read_file(self.repo, tree, path)
+                text = read_file(self.repo, tree, path, strict=self.strict)
                 if text is not None:
                     contents[path] = text
         if tree is None:

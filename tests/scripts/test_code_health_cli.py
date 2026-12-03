@@ -585,6 +585,41 @@ def test_merge_sync_context_distinguishes_empty_from_read_failure(tmp_path):
 
 
 @pytest.mark.platforms("posix")
+@pytest.mark.parametrize("failed_read", ["source blob", "target context", "target metadata"])
+def test_merge_sync_git_failure_exits_two_after_selecting_the_committed_checker(tmp_path, failed_read):
+    repo, fork, upstream, merge = _merge_sync_repo(tmp_path)
+    head = _commit(repo, {"pkg/new.py": _SWALLOW})
+    invocation = _sync_invocation(repo, fork, upstream, merge, fork, head)
+    real_git = shutil.which("git")
+    assert real_git is not None
+    env = _env()
+    env["PATH"] = f"{tmp_path}{os.pathsep}{env['PATH']}"
+    env["REAL_GIT"] = real_git
+    env["FAIL_COMMAND"] = "grep" if failed_read == "target context" else "show"
+    env["FAIL_ARGUMENT"] = {
+        "source blob": f"{invocation[3]}:pkg/new.py",
+        "target context": fork,
+        "target metadata": f"{fork}:.gitattributes",
+    }[failed_read]
+    git = tmp_path / "git"
+    git.write_text(
+        '#!/usr/bin/env bash\n'
+        'if [[ "$1" == "$FAIL_COMMAND" ]]; then\n'
+        '  for arg in "$@"; do\n'
+        '    if [[ "$arg" == "$FAIL_ARGUMENT" ]]; then\n'
+        '      printf "%s\\n" "injected Git read failure" >&2\n'
+        '      exit 128\n'
+        '    fi\n'
+        '  done\n'
+        'fi\n'
+        'exec "$REAL_GIT" "$@"\n', encoding="utf-8")
+    git.chmod(0o700)
+    result = _sh(repo, sys.executable, str(repo / "scripts/check"), *invocation, env=env)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "injected Git read failure" in result.stdout
+
+
+@pytest.mark.platforms("posix")
 @pytest.mark.parametrize(("overrides", "selected"), [
     ({}, True),
     ({"GITHUB_REPOSITORY": "other/hermes-agent"}, False),
