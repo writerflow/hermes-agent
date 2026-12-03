@@ -1359,6 +1359,8 @@ def _migrate_add_optional_columns(
 
     # Same ordering rule as the ``tasks`` indexes above: index after column.
     conn.execute("CREATE INDEX IF NOT EXISTS idx_events_run ON task_events(run_id, id)")
+    from hermes_cli.kanban_db_wakes import ensure_schema as _ensure_wake_schema
+    _ensure_wake_schema(conn)
 
     if _table_exists(conn, "kanban_notify_subs"):
         notify_cols = _column_names(conn, "kanban_notify_subs")

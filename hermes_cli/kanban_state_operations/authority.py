@@ -19,8 +19,9 @@ def protected_authorizer(operation: str):
         "dashboard_triage_admin": {"dashboard_triage_holds", "dashboard_triage_admin_decisions"},
         "block": {
             "tasks", "task_runs", "task_events", "task_transition_receipts",
-            "kanban_claim_admissions", "kanban_writer_faults",
+            "kanban_claim_admissions", "kanban_writer_faults", "task_wakes",
         },
+        "wake": {"tasks", "task_events", "task_transition_receipts", "task_wakes", "kanban_writer_faults"},
         "classify_block": {
             "tasks", "task_events", "task_transition_receipts",
             "kanban_claim_admissions", "kanban_writer_faults",
