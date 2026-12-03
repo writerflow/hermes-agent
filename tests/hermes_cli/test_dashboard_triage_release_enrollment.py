@@ -264,7 +264,7 @@ def test_dashboard_hold_config_refuses_a_symlink(tmp_path, monkeypatch):
 
     def trusted_test_owner(fd):
         actual = original_fstat(fd)
-        return SimpleNamespace(st_uid=0, st_mode=actual.st_mode & ~0o022)
+        return SimpleNamespace(st_uid=0, st_mode=actual.st_mode & ~0o022, st_size=actual.st_size)
 
     monkeypatch.setattr(release, "os", SimpleNamespace(**(vars(os) | {"fstat": trusted_test_owner})))
     assert release._trusted_config_bytes("planning") == b"{}"
