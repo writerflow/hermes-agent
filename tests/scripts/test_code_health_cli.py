@@ -577,7 +577,7 @@ def test_merge_sync_blocks_an_independently_changed_target(tmp_path):
 
 
 @pytest.mark.parametrize("case", ["declared", "undeclared", "ambiguous", "destination-repaired",
-                                 "origin-restored", "target-changed", "live-copy"])
+                                 "origin-restored", "target-changed", "live-copy", "hidden-move"])
 def test_merge_sync_requires_proof_for_an_upstream_rename(tmp_path, case):
     repo = _engine_repo(tmp_path)
     old = "pkg/original.py"
@@ -610,6 +610,11 @@ def test_merge_sync_requires_proof_for_an_upstream_rename(tmp_path, case):
     if case == "origin-restored":
         _commit(repo, {old: clean})
         head = _commit(repo, {old: None})
+    if case == "hidden-move":
+        head = _commit(repo, {
+            old: clean,
+            "hermes_agent/compat/moves.py": "MOVES = {}\n",
+        })
     if case == "target-changed":
         _git(repo, "checkout", "-q", "-b", "target", fork)
         target = _commit(repo, {old: clean.replace("1", "2")})

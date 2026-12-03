@@ -74,16 +74,19 @@ class MergeSync:
             eligible = {path for path in eligible if entries.get(path) == upstream[path]}
         return eligible
 
-    def _verified_renames(self, repo: Path, renames: dict[str, str]) -> set[str]:
-        if not renames:
-            return set()
+    def _declared_origins(self, repo: Path, paths: set[str]) -> tuple[PathMoves, dict[str, set[str]]]:
         moves = PathMoves(gitio.tree_moves(repo, self.upstream, strict=True))
-        origins = {}
+        origins: dict[str, set[str]] = {}
         for source in gitio.tracked_files(repo, self.fork):
             destination = moves.current(source)
-            if destination in renames:
+            if destination != source and destination in paths:
                 origins.setdefault(destination, set()).add(source)
+        return moves, origins
 
+    def _verified_renames(self, repo: Path, renames: dict[str, str], moves: PathMoves,
+                          origins: dict[str, set[str]]) -> set[str]:
+        if not renames:
+            return set()
         paths = set(renames) | set(renames.values())
         fork = gitio.tree_entries(repo, self.fork, paths)
         target = gitio.tree_entries(repo, self.base, paths)
@@ -107,11 +110,16 @@ class MergeSync:
 
     def inherited_findings(self, repo: Path, ruff: list[str], changes: list[gitio.Change],
                            head: dict[str, FileMeasure], findings: list[Finding]) -> list[Finding]:
-        same_path = {change.new for change in changes if change.new and change.old in (None, change.new)}
         paths = {f.path for f in findings if f.blocking and f.allowed_reason is None and f.rule != "MEASURE"}
+        if not paths:
+            return []
+        moves, origins = self._declared_origins(repo, paths)
+        same_path = {change.new for change in changes
+                     if change.new and change.old in (None, change.new) and change.new not in origins}
         renames = {change.new: change.old for change in changes
                    if change.status == "R" and change.old and change.new and change.new in paths}
-        eligible = self._unchanged_paths(repo, (paths & same_path) | self._verified_renames(repo, renames))
+        verified = self._verified_renames(repo, renames, moves, origins)
+        eligible = self._unchanged_paths(repo, (paths & same_path) | verified)
         if not eligible:
             return []
         measurer = Measurer(repo, ruff, known_env=gitio.known_env_names(repo, self.upstream, strict=True),
