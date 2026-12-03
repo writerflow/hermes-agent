@@ -52,6 +52,13 @@ CREATE TABLE IF NOT EXISTS dashboard_triage_admin_decisions (
     document_digest TEXT NOT NULL,
     hold_id TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS dashboard_triage_pending_reclaims (
+    task_id TEXT PRIMARY KEY,
+    run_id INTEGER,
+    worker_pid INTEGER,
+    previous_claim TEXT,
+    worker_started_at INTEGER
+);
 CREATE TABLE IF NOT EXISTS dashboard_triage_release_permits (
     task_id TEXT PRIMARY KEY,
     board_instance TEXT NOT NULL,
@@ -117,6 +124,24 @@ CREATE TRIGGER IF NOT EXISTS dashboard_triage_hold_task_delete
 BEFORE DELETE ON tasks
 WHEN EXISTS (SELECT 1 FROM dashboard_triage_holds WHERE task_id = OLD.id AND ended_by IS NULL)
 BEGIN SELECT RAISE(ABORT, 'dashboard_triage_hold_active'); END;
+CREATE TRIGGER IF NOT EXISTS dashboard_triage_unacknowledged_task_delete
+BEFORE DELETE ON tasks
+WHEN EXISTS (
+    SELECT 1 FROM dashboard_triage_release_receipts AS receipt
+    WHERE receipt.task_id = OLD.id
+      AND NOT EXISTS (SELECT 1 FROM dashboard_triage_release_ack AS ack
+                      WHERE ack.operation_id = receipt.operation_id)
+)
+BEGIN SELECT RAISE(ABORT, 'dashboard_triage_decision_unacknowledged'); END;
+CREATE TRIGGER IF NOT EXISTS dashboard_triage_reclaim_claim_fence
+BEFORE UPDATE OF status, claim_lock ON tasks
+WHEN (NEW.status = 'running' OR NEW.claim_lock IS NOT NULL)
+  AND EXISTS (SELECT 1 FROM dashboard_triage_pending_reclaims WHERE task_id = OLD.id)
+BEGIN SELECT RAISE(IGNORE); END;
+CREATE TRIGGER IF NOT EXISTS dashboard_triage_reclaim_task_delete
+BEFORE DELETE ON tasks
+WHEN EXISTS (SELECT 1 FROM dashboard_triage_pending_reclaims WHERE task_id = OLD.id)
+BEGIN SELECT RAISE(ABORT, 'dashboard_triage_reclaim_pending'); END;
 """
 
 
@@ -315,27 +340,44 @@ def _signed_decision(raw: bytes, signature: bytes, action: str, config: AdminCon
     )
 
 
-def _board_location(board: str) -> tuple[Path, Path]:
+def _board_location(board: str, trusted_database: Path | None) -> tuple[Path, Path]:
     from hermes_cli import kanban_db as kb
 
-    root = kb.boards_root().resolve()
-    expected = (kb.kanban_home().resolve() / "kanban.db" if board == kb.DEFAULT_BOARD
-                else root / board / "kanban.db")
-    if expected.resolve() != expected or kb.kanban_db_path(board).resolve() != expected:
+    if trusted_database is None:
+        root = kb.boards_root().resolve()
+        expected = (kb.kanban_home().resolve() / "kanban.db" if board == kb.DEFAULT_BOARD
+                    else root / board / "kanban.db")
+        if kb.kanban_db_path(board).resolve() != expected:
+            raise ReleaseConflict("ambiguous physical Dashboard board")
+    else:
+        expected = trusted_database
+        root = _configured_board_root(board, expected)
+    if expected.resolve() != expected:
         raise ReleaseConflict("ambiguous physical Dashboard board")
     if expected.exists() and expected.stat().st_nlink != 1:
         raise ReleaseConflict("ambiguous physical Dashboard database link")
     return root, expected
 
 
+def _configured_board_root(board: str, database: Path) -> Path:
+    if database.name != "kanban.db":
+        raise ReleaseConflict("invalid physical Dashboard database")
+    if board == "default":
+        return database.parent / "kanban" / "boards"
+    root = database.parent.parent
+    if database.parent.name != board or root.name != "boards" or root.parent.name != "kanban":
+        raise ReleaseConflict("invalid physical Dashboard board location")
+    return root
+
+
 @contextmanager
-def board_lock(board: str):
+def board_lock(board: str, *, trusted_database: Path | None = None):
     """Serialize protected operations and board removal on the physical root and slug."""
     if os.name != "posix":
         raise PermissionError("Dashboard hold operations require POSIX")
     import fcntl
 
-    root, database = _board_location(board)
+    root, database = _board_location(board, trusted_database)
     root.mkdir(parents=True, exist_ok=True)
     flags = os.O_NOFOLLOW | os.O_DIRECTORY | os.O_RDONLY
     directory = os.open(root, flags)
@@ -360,7 +402,7 @@ def board_lock(board: str):
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid not in trusted_owners:
                     raise ReleaseConflict("unsafe Dashboard board lock file")
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                if _board_location(board) != (root, database):
+                if _board_location(board, trusted_database) != (root, database):
                     raise ReleaseConflict("Dashboard board location changed")
                 yield database
             finally:
@@ -467,6 +509,9 @@ def assert_board_removable(database: Path, board: str) -> None:
     try:
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as reader:
             tables = {row[0] for row in reader.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if "kanban_board_identity" in tables:
+                expected = config.board_instance if config is not None and config.database == database else None
+                _read_board_instance(reader, board, expected)
             if "dashboard_triage_holds" in tables and reader.execute(
                 "SELECT 1 FROM dashboard_triage_holds WHERE ended_by IS NULL LIMIT 1",
             ).fetchone():
@@ -502,7 +547,7 @@ def administer_hold(args) -> int:
     decision = _signed_decision(raw, signature, args.hold_action, config)
     if (decision.board, decision.board_instance) != (board, config.board_instance):
         raise PermissionError("signed Dashboard decision targets a different board installation")
-    with board_lock(board) as database:
+    with board_lock(board, trusted_database=config.database) as database:
         current = load_admin_config(board)
         if (uid != current.admin_uid or uid in current.agent_uids or database != current.database
                 or current.board_instance != config.board_instance or not database.is_file()):
@@ -527,15 +572,24 @@ class ReleaseRequest:
 
 
 def _open_locked_board(database: Path, board: str, expected_instance: str | None) -> str:
-    from hermes_cli import kanban_db as kb
-
-    if not database.is_file() or kb.read_board_metadata(board).get("archived"):
+    if not database.is_file():
         raise ReleaseConflict("Dashboard board is unavailable")
+    if board != "default":
+        metadata = database.with_name("board.json")
+        if metadata.exists() and parse_object(metadata.read_bytes()).get("archived"):
+            raise ReleaseConflict("Dashboard board is unavailable")
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as reader:
-        row = reader.execute("SELECT board, board_scope_id FROM kanban_board_identity WHERE singleton = 1").fetchone()
-        if row is None or row[0] != board or (expected_instance is not None and row[1] != expected_instance):
-            raise ReleaseConflict("Dashboard board identity changed")
+        return _read_board_instance(reader, board, expected_instance)
+
+
+def _read_board_instance(conn: sqlite3.Connection, board: str, expected: str | None) -> str:
+    row = conn.execute("SELECT board, board_scope_id FROM kanban_board_identity WHERE singleton = 1").fetchone()
+    if row is None or row[0] != board or (expected is not None and row[1] != expected):
+        raise ReleaseConflict("Dashboard board identity changed")
+    try:
         return canonical_uuid(row[1])
+    except ValueError as exc:
+        raise ReleaseConflict("Dashboard board identity is invalid") from exc
 
 
 _HOLD_RESOLVER = ("resolver_provider", "resolver_issuer", "resolver_org_id", "resolver_user_id")

@@ -15726,7 +15726,7 @@ async function dispatchRegistryApiRequest(
     })
   )
 
-  desktopProfilePreferences.afterProfileRequest(registryConnectionId, request, response, connection.mode)
+  desktopProfilePreferences.afterProfileRequest(registryConnectionId, request, response, (connection as ResolvedConnectionDescriptor).mode)
 
   return (request?.method || 'GET').toUpperCase() === 'GET'
     ? tagRegistrySessionResponse(requestPath, response, registryConnectionId)

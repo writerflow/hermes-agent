@@ -113,6 +113,10 @@ def _board_conn(board: Optional[str]) -> Iterator[tuple[Optional[str], sqlite3.C
         except sqlite3.IntegrityError as exc:
             if str(exc) == "dashboard_triage_hold_active":
                 raise protected_hold_conflict() from exc
+            if str(exc) == "dashboard_triage_decision_unacknowledged":
+                raise HTTPException(409, "Acknowledge the Dashboard release decision before deleting this task.") from exc
+            if str(exc) == "dashboard_triage_reclaim_pending":
+                raise HTTPException(409, "Complete the pending worker reclaim before deleting this task.") from exc
             raise
 
 

@@ -65,6 +65,7 @@ def invoke(tmp_path, action, decision, key):
     return kanban.kanban_command(args)
 
 
+@pytest.mark.platforms("posix")
 def test_signed_enrollment_persists_once(planning_hold, tmp_path, monkeypatch):
     path, decision = planning_hold
     key = Ed25519PrivateKey.generate()
@@ -89,6 +90,7 @@ def test_signed_enrollment_persists_once(planning_hold, tmp_path, monkeypatch):
 
 
 
+@pytest.mark.platforms("posix")
 def test_signed_cancellation_and_invalid_enrollment(planning_hold, tmp_path, monkeypatch):
     path, decision = planning_hold
     key = Ed25519PrivateKey.generate()
@@ -208,3 +210,66 @@ def test_physical_board_lock_across_profiles(planning_hold, monkeypatch, tmp_pat
             assert reader.execute(
                 "SELECT count(*) FROM dashboard_triage_holds WHERE ended_by IS NULL",
             ).fetchone() == (1,)
+
+
+@pytest.mark.platforms("posix")
+def test_admin_uses_trusted_board_from_other_home(planning_hold, tmp_path, monkeypatch):
+    from hermes_cli.kanban_state_operations import dashboard_triage_release as release
+
+    path, decision = planning_hold
+    key = Ed25519PrivateKey.generate()
+    config = release.AdminConfig(path, decision["board_instance"], 1001, (1002,), key.public_key())
+    monkeypatch.setattr(release, "load_admin_config", lambda board: config)
+    monkeypatch.setattr(release, "effective_uid", lambda: 1001)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "administrator"))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "administrator"))
+    assert invoke(tmp_path, "enroll", decision, key) == 0
+    assert not (tmp_path / "administrator" / "kanban.db").exists()
+    with closing(sqlite3.connect(path)) as reader:
+        assert reader.execute("SELECT count(*) FROM dashboard_triage_holds").fetchone() == (1,)
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("archive", [False, True])
+def test_removal_refuses_mismatched_board_identity(planning_hold, archive):
+    from hermes_cli.kanban_state_operations import dashboard_triage_release as release
+
+    path, _ = planning_hold
+    kanban_db.create_board("other")
+    other = kanban_db.kanban_db_path("other")
+    with closing(sqlite3.connect(other)) as source, closing(sqlite3.connect(path)) as target:
+        source.backup(target)
+    kanban_db.set_current_board("planning")
+    with pytest.raises(release.ReleaseConflict, match="identity changed"):
+        kanban_db.remove_board("planning", archive=archive)
+    assert kanban_db.get_current_board() == "planning"
+    assert path.is_file()
+    with closing(sqlite3.connect(path)) as target:
+        assert target.execute("SELECT board FROM kanban_board_identity").fetchone() == ("other",)
+
+
+@pytest.mark.platforms("posix")
+def test_dashboard_hold_config_refuses_a_symlink(tmp_path, monkeypatch):
+    from errno import ELOOP
+    from types import SimpleNamespace
+
+    from hermes_cli.kanban_state_operations import dashboard_triage_release as release
+
+    target = tmp_path / "source.json"
+    target.write_bytes(b"{}")
+    config = tmp_path / "planning.json"
+    config.write_bytes(b"{}")
+    monkeypatch.setattr(release, "_CONFIG_DIR", tmp_path)
+    original_fstat = os.fstat
+
+    def trusted_test_owner(fd):
+        actual = original_fstat(fd)
+        return SimpleNamespace(st_uid=0, st_mode=actual.st_mode & ~0o022)
+
+    monkeypatch.setattr(release, "os", SimpleNamespace(**(vars(os) | {"fstat": trusted_test_owner})))
+    assert release._trusted_config_bytes("planning") == b"{}"
+    config.unlink()
+    config.symlink_to(target)
+    with pytest.raises(OSError) as refusal:
+        release._trusted_config_bytes("planning")
+    assert refusal.value.errno == ELOOP

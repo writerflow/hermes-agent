@@ -464,6 +464,7 @@ it('shows the dedicated release and recovers its decision in the held card drawe
       status: 'triage',
       dashboard_triage_hold: true,
       dashboard_release_board: 'planning',
+      dashboard_release_profile: 'alpha',
       dashboard_release_server: serverInstallId
     }
   }

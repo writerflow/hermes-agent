@@ -10,6 +10,7 @@ export interface KanbanTask {
   status: string
   dashboard_triage_hold?: boolean
   dashboard_release_board?: string
+  dashboard_release_profile?: string
   dashboard_release_server?: null | string
   assignee?: null | string
   priority?: number

@@ -872,8 +872,11 @@ board UUID), `admin_uid`, `agent_uids`, `policy_key` (the hexadecimal public
 Ed25519 key), and `enrollment_enabled`. Use a distinct administrator OS
 identity and include each agent OS identity in that installation's inventory.
 Only activate on a board whose writers and board-management binaries support
-the hold. Coordinate changes to enrollment and release under the permanent
-per-board lock.
+the hold. Provision the permanent per-board lock under the canonical boards directory
+with filesystem access for the administrator and Dashboard service. Coordinate
+changes to enrollment and release under that lock. Retry a Dashboard
+reassignment with reclaim if its worker termination was interrupted. The
+claim remains fenced until the reclaim callback records its result.
 
 The signature file holds the raw Ed25519 signature over the exact UTF-8 JSON
 bytes. A version-1 document carries `version`, `action`, `board`,

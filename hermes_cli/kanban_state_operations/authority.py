@@ -11,7 +11,9 @@ def protected_authorizer(operation: str):
         },
         "dashboard_triage_edit": {
             "tasks", "task_events", "task_runs", "task_comments", "task_attachments", "task_transition_receipts",
+            "dashboard_triage_pending_reclaims",
         },
+        "dashboard_triage_reclaim": {"tasks", "task_events", "dashboard_triage_pending_reclaims"},
         "dashboard_triage_readiness": {"dashboard_triage_release_readiness"},
         "dashboard_triage_ack": {"dashboard_triage_release_ack", "dashboard_triage_release_readiness"},
         "dashboard_triage_admin": {"dashboard_triage_holds", "dashboard_triage_admin_decisions"},

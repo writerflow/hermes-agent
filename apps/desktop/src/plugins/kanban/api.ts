@@ -579,6 +579,7 @@ export interface KanbanReleaseHold extends KanbanReleaseTarget {
 
 export interface PendingKanbanRelease extends KanbanReleaseHold {
   operationId: string
+  createdAt: number
   terminal?: StoredKanbanReleaseResult
   acknowledged?: boolean
 }
@@ -602,11 +603,11 @@ export function displayedKanbanReleaseResult(result: KanbanReleaseResult): Store
 }
 
 export function currentKanbanReleaseTarget(
-  board: string, taskId: string, displayedServerId?: string | null
+  board: string, taskId: string, displayedServerId?: string | null, displayedProfile?: string
 ): KanbanReleaseTarget | null {
   const owner = releaseTransport?.currentOwner()
 
-  return owner && board && taskId
+  return owner && board && taskId && displayedProfile === owner.profile
     ? { ...owner, board, taskId, displayedServerId: displayedServerId ?? undefined }
     : null
 }
@@ -642,17 +643,31 @@ function requireReleaseTransport(): NonNullable<PluginContext['kanbanRelease']> 
 }
 
 function releaseStorageKey(target: KanbanReleaseTarget): string {
-  return `hermes.kanban.triageRelease:${JSON.stringify([target.connectionId, target.profile, target.board, target.taskId])}`
+  return `hermes.kanban.triageRelease:${JSON.stringify([target.connectionId, target.profile, target.board, target.taskId])}:`
 }
 
 export function loadKanbanRelease(target: KanbanReleaseTarget): PendingKanbanRelease | null {
-  const raw = localStorage.getItem(releaseStorageKey(target))
+  const prefix = releaseStorageKey(target)
 
-  return raw ? JSON.parse(raw) as PendingKanbanRelease : null
+  const storage = window.localStorage
+  const saved: PendingKanbanRelease[] = []
+
+  for (let index = 0; index < storage.length; index += 1) {
+    const key = storage.key(index)
+    const value = key?.startsWith(prefix) && storage.getItem(key)
+
+    if (value) {
+      saved.push(JSON.parse(value) as PendingKanbanRelease)
+    }
+  }
+
+  saved.sort((left, right) => left.createdAt - right.createdAt)
+
+  return saved.find(operation => !operation.acknowledged) ?? saved.at(-1) ?? null
 }
 
 export function saveKanbanRelease(pending: PendingKanbanRelease) {
-  localStorage.setItem(releaseStorageKey(pending), JSON.stringify(pending))
+  window.localStorage.setItem(releaseStorageKey(pending) + pending.operationId, JSON.stringify(pending))
 }
 
 export function postKanbanRelease(pending: PendingKanbanRelease): Promise<KanbanReleaseResult> {

@@ -1528,6 +1528,7 @@ def authenticated_triage_board(tmp_path, monkeypatch):
     return app, path, decision, target, pins, payload
 
 
+@pytest.mark.platforms("posix")
 def test_dashboard_triage_release_authorized_and_wrong_resolver(authenticated_triage_board):
     app, path, decision, target, pins, payload = authenticated_triage_board
     task_id = decision["task"]
@@ -1559,6 +1560,7 @@ def test_dashboard_triage_release_authorized_and_wrong_resolver(authenticated_tr
         ).fetchone() == (1,)
 
 
+@pytest.mark.platforms("posix")
 def test_dashboard_triage_release_reconciles_after_lost_response(authenticated_triage_board, monkeypatch):
     from dataclasses import replace
     from hermes_cli.kanban_state_operations import dashboard_triage_release as release
@@ -1603,6 +1605,9 @@ def test_dashboard_triage_release_reconciles_after_lost_response(authenticated_t
             assert value["readiness_reason"] == "recompute_failed"
             looked_up = await client.get(receipt, headers=headers, params=pins)
             assert looked_up.json() == value
+            delete_task = await client.delete(target.removesuffix("/triage-release"), headers=headers,
+                                              params={"board": "planning"})
+            assert delete_task.status_code == 409, delete_task.text
             wrong_actor = await client.get(receipt, headers={"Authorization": "Bearer outsider"}, params=pins)
             assert wrong_actor.status_code == 403
             replay_collision = await client.post(
@@ -1639,6 +1644,7 @@ def test_dashboard_triage_release_reconciles_after_lost_response(authenticated_t
     asyncio.run(exercise())
 
 
+@pytest.mark.platforms("posix")
 def test_dashboard_triage_release_writer_fence(authenticated_triage_board):
     app, path, decision, target, _, _ = authenticated_triage_board
     task_id = decision["task"]
@@ -1671,6 +1677,10 @@ def test_dashboard_triage_release_writer_fence(authenticated_triage_board):
             kb.specify_triage_task(conn, task_id, author="legacy")
         with pytest.raises(sqlite3.IntegrityError, match="dashboard_triage_hold_active"):
             kb.assign_task(conn, task_id, "another")
+        spare = kb.create_task(conn, title="Unrelated")
+        with pytest.raises(sqlite3.IntegrityError, match="dashboard_triage_hold_active"):
+            kb.link_tasks(conn, task_id, spare)
+        assert kb.child_ids(conn, task_id) == []
         with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
             conn.execute(
                 "INSERT INTO dashboard_triage_release_permits VALUES (?, ?, ?, ?, ?)",
@@ -1685,6 +1695,7 @@ def test_dashboard_triage_release_writer_fence(authenticated_triage_board):
         ).fetchone() == (1,)
 
 
+@pytest.mark.platforms("posix")
 def test_dashboard_triage_release_confused_server_or_board_has_no_effect(authenticated_triage_board):
     app, path, decision, target, pins, payload = authenticated_triage_board
     headers = {"Authorization": "Bearer resolver"}
@@ -1707,6 +1718,7 @@ def test_dashboard_triage_release_confused_server_or_board_has_no_effect(authent
         assert reader.execute("SELECT count(*) FROM dashboard_triage_release_receipts").fetchone() == (0,)
 
 
+@pytest.mark.platforms("posix")
 def test_dashboard_triage_release_enabled_mixed_patch_rolls_back(authenticated_triage_board):
     app, path, _, _, _, _ = authenticated_triage_board
     with kbc.connect_closing(board="planning") as conn:
@@ -1730,6 +1742,7 @@ def test_dashboard_triage_release_enabled_mixed_patch_rolls_back(authenticated_t
         ).fetchone() == (*tuple(before), 0)
 
 
+@pytest.mark.platforms("posix")
 def test_dashboard_triage_release_process_loss_before_readiness(authenticated_triage_board):
     app, db_path, decision, target, pins, payload = authenticated_triage_board
     child = """
@@ -1766,6 +1779,7 @@ release.release_hold(
 
 
 @pytest.mark.parametrize("review_resume", [False, True])
+@pytest.mark.platforms("posix")
 def test_dashboard_triage_release_ready_and_review_resume(authenticated_triage_board, review_resume):
     from hermes_cli.kanban_ready_monitor import ready_generation
 
@@ -1806,6 +1820,7 @@ def test_dashboard_triage_release_ready_and_review_resume(authenticated_triage_b
             assert reader.execute("SELECT kind FROM task_events WHERE id = ?", (generation[0],)).fetchone()[0] == "status"
 
 
+@pytest.mark.platforms("posix")
 def test_dashboard_triage_release_admits_verified_cookie_and_refresh_only(authenticated_triage_board):
     app, path, _, target, pins, payload = authenticated_triage_board
 
@@ -1833,3 +1848,47 @@ def test_dashboard_triage_release_admits_verified_cookie_and_refresh_only(authen
             assert committed.json()["decision"] == "committed"
             assert "test-rotated" in committed.headers["set-cookie"]
     asyncio.run(exercise())
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_dashboard_triage_release_reassign_fences_replacement(authenticated_triage_board, monkeypatch, interrupt):
+    app, _, _, _, _, _ = authenticated_triage_board
+    with kbc.connect_closing(board="planning") as conn:
+        task_id = kb.create_task(conn, title="Running task", assignee="before")
+        assert kb.claim_task(conn, task_id, expect_assignee="before")
+
+    during_termination = []
+
+    def terminate(*args, **kwargs):
+        with kbc.connect_closing(board="planning") as conn:
+            during_termination.append(kb.claim_task(conn, task_id, expect_assignee="after"))
+        if interrupt and len(during_termination) == 1:
+            raise RuntimeError("interrupted after durable reassignment")
+        return {"worker_termination": "synthetic"}
+
+    monkeypatch.setattr(kb, "_terminate_reclaimed_worker", terminate)
+
+    async def exercise():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+        ) as client:
+            result = await client.post(
+                "/api/plugins/kanban/tasks/bulk", params={"board": "planning"},
+                headers={"Authorization": "Bearer resolver"},
+                json={"ids": [task_id], "assignee": "after", "reclaim_first": True},
+            )
+            assert result.json()["results"] == [{"id": task_id, "ok": True}]
+            if interrupt:
+                with kbc.connect_closing(board="planning") as conn:
+                    assert kb.claim_task(conn, task_id, expect_assignee="after") is None
+                retried = await client.post(
+                    "/api/plugins/kanban/tasks/bulk", params={"board": "planning"},
+                    headers={"Authorization": "Bearer resolver"},
+                    json={"ids": [task_id], "assignee": "after", "reclaim_first": True},
+                )
+                assert retried.json()["results"] == [{"id": task_id, "ok": True}]
+    asyncio.run(exercise())
+    assert during_termination == ([None, None] if interrupt else [None])
+    with kbc.connect_closing(board="planning") as conn:
+        assert kb.claim_task(conn, task_id, expect_assignee="after")

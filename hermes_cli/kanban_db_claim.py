@@ -169,6 +169,12 @@ def reclaim_task(
     phase, reset the failure counter. False when not running."""
     from hermes_cli import kanban_db as kb
 
+    from hermes_cli.kanban_state_operations.dashboard_edit import (
+        current_edit, finish_pending_reclaim, record_pending_reclaim, resume_pending_reclaim,
+    )
+
+    if resume_pending_reclaim(conn, task_id, signal_fn):
+        return True
     row = conn.execute(
         "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
@@ -177,8 +183,6 @@ def reclaim_task(
     if row["status"] != "running" and row["claim_lock"] is None:
         # Nothing to reclaim — already ready / blocked / done.
         return False
-    from hermes_cli.kanban_state_operations.dashboard_edit import current_edit
-
     prev_lock = row["claim_lock"]
     edit = current_edit(conn)
     worker_pid, started_at = row["worker_pid"], row["worker_started_at"]
@@ -201,17 +205,12 @@ def reclaim_task(
             error=f"manual_reclaim: {reason}" if reason else f"manual_reclaim lock={prev_lock}",
             payload={"manual": True, "reason": reason, "prev_lock": prev_lock, "retry_status": retry_status},
         )
-    # Operator intervention = fresh retry budget (own txn, runs after commit).
+        if edit is not None:
+            record_pending_reclaim(conn, task_id, run_id, worker_pid, prev_lock, started_at)
+            edit.on_commit.append(lambda committed: finish_pending_reclaim(committed, task_id, signal_fn))
+    # Ordinary reclaim already signaled before changing the claim.
     if edit is None:
         kb._clear_failure_counter(conn, task_id)
-    else:
-        def finish_reclaim(committed):
-            report = kb._terminate_reclaimed_worker(worker_pid, prev_lock, signal_fn=signal_fn, started_at=started_at)
-            with kb.write_txn(committed):
-                kb._append_event(committed, task_id, "reclaim_worker_termination", report, run_id=run_id)
-            kb._clear_failure_counter(committed, task_id)
-
-        edit.on_commit.append(finish_reclaim)
     return True
 
 

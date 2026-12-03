@@ -4033,19 +4033,34 @@
   }
 
   function DashboardTriageRelease({ scope, covered, displayedServerId, refresh }) {
-    const storageKey = "hermes.kanban.triageRelease:" + JSON.stringify(scope);
+    const storageKey = "hermes.kanban.triageRelease:" + JSON.stringify(scope) + ":";
     const [pending, setPending] = useState(null);
     const [hold, setHold] = useState(null);
     const [message, setMessage] = useState("");
     const [busy, setBusy] = useState(false);
     const running = useRef(false);
 
+    const acknowledged = pending?.acknowledged;
+
+    function loadSavedRelease() {
+      const storage = window.localStorage;
+      const saved = [];
+      for (let index = 0; index < storage.length; index += 1) {
+        const key = storage.key(index);
+        const value = key?.startsWith(storageKey) && storage.getItem(key);
+        if (value) saved.push(JSON.parse(value));
+      }
+      saved.sort((left, right) => left.createdAt - right.createdAt);
+      return saved.find(operation => !operation.acknowledged) || saved.at(-1) || null;
+    }
+
     useEffect(function () {
       let current = true;
       async function load() {
-        const saved = JSON.parse(window.localStorage.getItem(storageKey) || "null");
+        const saved = loadSavedRelease();
         setPending(saved);
-        if (!covered || (saved && !(saved.acknowledged && saved.terminal?.decision === "refused"))) return;
+        setHold(null);
+        if (!covered || (saved && !saved.acknowledged)) return;
 
         setMessage("Checking release availability…");
         const statusQuery = new URLSearchParams({ profile: scope.profile });
@@ -4071,7 +4086,7 @@
         if (current) setMessage(parseApiErrorMessage(error));
       });
       return function () { current = false; };
-    }, [storageKey, covered, displayedServerId]);
+    }, [acknowledged, storageKey, covered, displayedServerId]);
 
     function displayedDecision(result) {
       if (result.decision === "committed") {
@@ -4082,7 +4097,7 @@
     }
 
     function persist(state) {
-      window.localStorage.setItem(storageKey, JSON.stringify(state));
+      window.localStorage.setItem(storageKey + state.operationId, JSON.stringify(state));
       setPending(state);
     }
 
@@ -4093,7 +4108,7 @@
       setMessage("");
       try {
         const operation = action === "submit" && hold
-          ? Object.assign({}, hold, { operationId: releaseOperationId() })
+          ? Object.assign({}, hold, { operationId: releaseOperationId(), createdAt: Date.now() })
           : pending;
         if (!operation) return;
         const receipt = "/" + encodeURIComponent(operation.operationId);
@@ -4113,6 +4128,7 @@
           }
           await post(receipt + "/acknowledge", { decision_token: readback.decision_token });
           persist(Object.assign({}, operation, { acknowledged: true }));
+          setPending(loadSavedRelease());
           return;
         }
         persist(operation);
@@ -4141,7 +4157,7 @@
     const terminal = pending?.terminal;
     const button = (label, action) => h(Button, { size: "sm", disabled: busy, onClick: () => run(action) }, label);
     return h("div", { className: "hermes-kanban-actions" },
-      hold && (!pending || pending.acknowledged && terminal?.decision === "refused")
+      hold && (!pending || pending.acknowledged)
         ? button("Release planning hold", "submit") : null,
       pending && !terminal ? button("Check release", "check") : null,
       pending && !terminal ? button("Retry release", "retry") : null,

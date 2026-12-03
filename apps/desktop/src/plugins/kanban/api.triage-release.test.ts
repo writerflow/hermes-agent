@@ -42,11 +42,12 @@ it('retains the initiating connection and profile through release and recovery a
   )
   setApiRequestConnection('gateway')
   setApiRequestProfile('alpha')
-  const target = currentKanbanReleaseTarget('planning', 't_12345678', server)!
+  const target = currentKanbanReleaseTarget('planning', 't_12345678', server, 'alpha')!
   const view = fetchKanbanReleaseHold(target)
   setApiRequestProfile('beta')
+  expect(currentKanbanReleaseTarget('planning', 't_12345678', server, 'alpha')).toBeNull()
   const hold = (await view)!
-  const operation = { ...hold, operationId: 'b81e4798-77c1-4a00-9d30-6d562766c411' }
+  const operation = { ...hold, operationId: 'b81e4798-77c1-4a00-9d30-6d562766c411', createdAt: 1 }
   saveKanbanRelease(operation)
   await expect(postKanbanRelease(operation)).rejects.toThrow('lost response')
   setApiRequestConnection('another')
@@ -58,4 +59,18 @@ it('retains the initiating connection and profile through release and recovery a
 
   expect(bridge.mock.calls[2][0].kanbanReleaseScope).toEqual({ serverInstallId: server, boardInstance })
   expect(bridge.mock.calls[3][0].path).toContain(`/${operation.operationId}?board=planning`)
+})
+
+
+it('keeps separate recovery entries for overlapping attempts on the same card', () => {
+  const target = { connectionId: 'gateway', profile: 'alpha', board: 'planning', taskId: 'task' }
+  const scope = { ...target, serverInstallId: 'server', boardInstance: 'board', holdId: 'hold', generation: 0 }
+  const first = { ...scope, operationId: 'first', createdAt: 1 }
+  const second = { ...scope, operationId: 'second', createdAt: 2 }
+
+  saveKanbanRelease(first)
+  saveKanbanRelease(second)
+  expect(loadKanbanRelease(target)).toEqual(first)
+  saveKanbanRelease({ ...first, acknowledged: true })
+  expect(loadKanbanRelease(target)).toEqual(second)
 })

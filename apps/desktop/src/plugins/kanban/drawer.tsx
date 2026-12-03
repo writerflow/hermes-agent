@@ -838,7 +838,9 @@ function TaskDrawerRelease({ task, invalidate }: { task?: KanbanTaskDetail['task
     return null
   }
 
-  const target = currentKanbanReleaseTarget(task.dashboard_release_board ?? '', task.id, task.dashboard_release_server)
+  const target = currentKanbanReleaseTarget(
+    task.dashboard_release_board ?? '', task.id, task.dashboard_release_server, task.dashboard_release_profile
+  )
 
   if (!target) {
     return task.dashboard_triage_hold ? <span>Release is unavailable on this connection.</span> : null

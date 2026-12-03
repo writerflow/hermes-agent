@@ -30,6 +30,7 @@ export function TriageRelease({
   const running = useRef(false)
   const notified = useRef(false)
   const { board, connectionId, displayedServerId, profile, taskId } = target
+  const acknowledged = pending?.acknowledged
 
   useEffect(() => {
     let current = true
@@ -38,8 +39,9 @@ export function TriageRelease({
     try {
       const saved = loadKanbanRelease(scope)
       setPending(saved)
+      setHold(null)
 
-      if (covered && (!saved || saved.acknowledged && saved.terminal?.decision === 'refused')) {
+      if (covered && (!saved || saved.acknowledged)) {
         setMessage('Checking release availability…')
         void fetchKanbanReleaseHold(scope).then(view => {
           if (current) {
@@ -57,7 +59,7 @@ export function TriageRelease({
     }
 
     return () => { current = false }
-  }, [board, connectionId, covered, displayedServerId, profile, taskId])
+  }, [acknowledged, board, connectionId, covered, displayedServerId, profile, taskId])
 
   const persist = (next: PendingKanbanRelease) => {
     saveKanbanRelease(next)
@@ -74,7 +76,7 @@ export function TriageRelease({
     setMessage('')
 
     try {
-      const original = action === 'submit' && hold ? { ...hold, operationId: randomUuid() } : pending
+      const original = action === 'submit' && hold ? { ...hold, operationId: randomUuid(), createdAt: Date.now() } : pending
 
       if (!original) {
         return
@@ -91,7 +93,8 @@ export function TriageRelease({
         }
 
         await acknowledgeKanbanRelease(original, receipt)
-        persist({ ...original, acknowledged: true })
+        saveKanbanRelease({ ...original, acknowledged: true })
+        setPending(loadKanbanRelease(target))
 
         return
       }
@@ -128,7 +131,7 @@ export function TriageRelease({
 
   return (
     <div className="flex flex-wrap items-center gap-2">
-      {hold && (!pending || pending.acknowledged && terminal?.decision === 'refused') && (
+      {hold && (!pending || pending.acknowledged) && (
         <Button disabled={busy} onClick={() => void run('submit')} size="sm">Release planning hold</Button>
       )}
       {pending && !terminal && (
