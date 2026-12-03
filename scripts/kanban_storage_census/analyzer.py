@@ -619,6 +619,74 @@ def _sink_argument(call: ast.Call, aliases: dict[str, tuple[bool, bool]],
     return None
 
 
+def _two_part_fstring(node: ast.AST) -> tuple[str, ast.AST] | None:
+    if not isinstance(node, ast.JoinedStr) or len(node.values) != 2:
+        return None
+    prefix, interpolation = node.values
+    if not (isinstance(prefix, ast.Constant) and isinstance(prefix.value, str)
+            and isinstance(interpolation, ast.FormattedValue)
+            and interpolation.conversion == -1 and interpolation.format_spec is None):
+        return None
+    return prefix.value, interpolation.value
+
+
+def _bound_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+        return node.id
+    if isinstance(node, ast.arg):
+        return node.arg
+    if isinstance(node, ast.alias):
+        return node.asname or node.name.split(".")[0]
+    if isinstance(node, ast.MatchMapping):
+        return node.rest
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+                         ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+        return node.name
+    return None
+
+
+def _random_savepoint_boundary(sql: ast.AST, assignments: dict[str, list[ast.AST]],
+                               scope: ast.AST, tree: ast.Module, root: Path,
+                               parents: dict[ast.AST, ast.AST]) -> bool:
+    parts = _two_part_fstring(sql)
+    if parts is None:
+        return False
+    operation, name = parts
+    if operation not in {"SAVEPOINT ", "ROLLBACK TO ", "RELEASE "} or not isinstance(name, ast.Name):
+        return False
+    definitions = assignments.get(name.id, [])
+    if len(definitions) != 1 or sum(_bound_name(node) == name.id for node in ast.walk(scope)) != 1:
+        return False
+    identifier = _two_part_fstring(definitions[0])
+    if identifier is None:
+        return False
+    prefix, token = identifier
+    if not (re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", prefix) and isinstance(token, ast.Call)
+            and ast.unparse(token.func) == "secrets.token_hex" and len(token.args) == 1
+            and not token.keywords and isinstance(token.args[0], ast.Constant)
+            and type(token.args[0].value) is int and token.args[0].value > 0):
+        return False
+    imports = [alias for stmt in tree.body if isinstance(stmt, ast.Import)
+               for alias in stmt.names if (alias.asname or alias.name.split(".")[0]) == "secrets"]
+    if len(imports) != 1 or imports[0].name != "secrets" or _module_path(root, "secrets") is not None:
+        return False
+    # The imported module must be used only to call the hex generator.
+    # Refuse shadowed bindings, reassignment and letting the module escape.
+    for node in ast.walk(tree):
+        if node is not imports[0] and _bound_name(node) in {"secrets", "*"}:
+            return False
+        if not isinstance(node, ast.Name) or node.id != "secrets":
+            continue
+        attribute = parents.get(node)
+        if not (isinstance(attribute, ast.Attribute) and attribute.attr == "token_hex"
+                and isinstance(attribute.ctx, ast.Load)):
+            return False
+        call = parents.get(attribute)
+        if not isinstance(call, ast.Call) or call.func is not attribute:
+            return False
+    return True
+
+
 def _scan_scope(scope: ast.Module | ast.FunctionDef, tree: ast.Module, root: Path,
                 parents: dict[ast.AST, ast.AST], functions: dict[str, ast.FunctionDef],
                 module_assignments: dict[str, list[ast.AST]], relative: str,
@@ -688,6 +756,9 @@ def _scan_scope(scope: ast.Module | ast.FunctionDef, tree: ast.Module, root: Pat
             continue
         values = _evaluate_in_loops(sql_node, call, parents, evaluator, environment)
         if not values.resolved:
+            if values.reason == "unsupported call secrets.token_hex" \
+                    and _random_savepoint_boundary(sql_node, assignments, scope, tree, root, parents):
+                continue
             if kanban_relevant:
                 kind = "variant-overflow" if values.reason == "variant-overflow" else "unresolved-sql"
                 problems.append(Problem(relative, call.lineno, kind, values.reason or "unresolved SQL"))

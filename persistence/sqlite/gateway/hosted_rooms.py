@@ -20,6 +20,7 @@ from persistence.gateway.hosted_rooms import (
     HostedPlacement, HostedRoomError, HostedRoomRefusal, RoomConflictError, RoomHeldGrantsPendingError,
     RoomHistoryExpiredError, RoomNotFoundError, RoomProbeUnavailableError,
 )
+from persistence.sqlite.gateway._hosted_rooms_schema import ROOMS_STEP, _RETIRE_FROM_ROOMS
 from session_rules.hosted_rooms import (
     CONTEXT_EVENT_KIND, CONTROL_EVENT_BYTE_RESERVE, CONTROL_EVENT_COUNT_RESERVE, DISBANDED_ROOM_RETENTION_SECONDS,
     IDENTIFIER_RE, MAX_ACTIVE_ROOMS, MAX_DISBANDED_ROOM_TOMBSTONES, MAX_EVENTS_PER_ROOM, MAX_GATEWAY_EVENT_BYTES,
@@ -33,7 +34,6 @@ from session_rules.legacy_local import same_owner
 from .._backend import SQLiteStore, register_repository, translated
 from ._hosted_rooms_common import _epoch, fenced_update as _fenced_update, table_exists
 from ._hosted_rooms_legacy_import import _copy_rows
-from ._hosted_rooms_schema import ROOMS_STEP, _RETIRE_FROM_ROOMS
 from ._hosted_store import HostedFiles
 from .hosted_room_replicas import _append_control_event
 

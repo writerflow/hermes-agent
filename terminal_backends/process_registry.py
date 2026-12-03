@@ -19,6 +19,7 @@ import uuid
 from pathlib import Path
 
 _IS_WINDOWS = platform.system() == "Windows"
+from terminal_backends.environment import BaseEnvironment
 from terminal_backends.hosted_scope import hosted_scope, producer_fields
 from terminal_backends.local import _append_dropped_path_entries, _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env, _terminal_env, routed_terminal_base
 from hermes_cli._subprocess_compat import windows_hide_flags
@@ -43,8 +44,13 @@ from terminal_backends.process_registry_results import load_completed_results, o
 from terminal_backends.process_registry_env_log import fallback_exit_code, log_delta_command, parse_log_delta_reply
 from terminal_backends.process_registry_wsl import _is_wsl_launcher_command
 from terminal_backends.process_registry_wait import max_wait_timeout
+from tools.foreground_scope import scope_unit_of
 
 logger = logging.getLogger(__name__)
+
+def _kill_sandbox_pid(env: BaseEnvironment, pid: int) -> None:
+    env.execute(f"kill {pid} 2>/dev/null", cwd="/", timeout=5)
+
 
 def _checkpoint_path() -> Path:
     """Active profile's crash-recovery checkpoint file, resolved per call: the multiplexed gateway
@@ -135,7 +141,7 @@ class ProcessSession:
     session_key: str = ""                       # Gateway session key (reset protection)
     pid: Optional[int] = None
     process: Optional[subprocess.Popen] = None  # Popen handle (local only)
-    env_ref: Any = None                         # Environment object (sandbox spawns)
+    env_ref: BaseEnvironment | None = None                         # Environment object (sandbox spawns)
     cwd: Optional[str] = None
     started_at: float = 0.0                     # time.time() of spawn
     host_start_time: Optional[int] = None       # kernel start ticks (/proc/<pid>/stat f22) — PID-reuse guard
@@ -848,7 +854,6 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         session.pid = proc.pid
         session.host_start_time = self._safe_host_start_time(session.pid)
         session.notify_on_complete = notify_on_complete
-        from tools.foreground_scope import scope_unit_of
         session.systemd_unit = scope_unit_of(proc)
         handed_pgid = getattr(proc, "_hermes_owned_pgid", None)
         self._take_handoff_group(session, proc)
@@ -863,7 +868,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         return session
 
     def spawn_via_env(
-        self, env: Any, command: str, cwd: str | None = None, task_id: str = "", session_key: str = "",
+        self, env: BaseEnvironment, command: str, cwd: str | None = None, task_id: str = "", session_key: str = "",
         timeout: int = 10, owner_task_id: str = "", persist_on_release: bool = False, allow_cwd_fallback: bool = False,
     ) -> ProcessSession:
         """Spawn a background process inside a non-local backend's sandbox: wrapped to capture its in-sandbox PID
@@ -1008,7 +1013,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         self._finish_exited(session, exit_code())
 
 
-    def _env_poller_loop(self, session: ProcessSession, env: Any, log_path: str, pid_path: str, exit_path: str):
+    def _env_poller_loop(self, session: ProcessSession, env: BaseEnvironment, log_path: str, pid_path: str, exit_path: str):
         """Background thread: poll a sandbox log file for non-local backends.
 
         One ``execute()`` per tick: the read command also reports the process
@@ -1831,7 +1836,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             # leaves Git Bash descendants behind.
             self._terminate_host_pid(session.process.pid, session.host_start_time)
         elif session.env_ref and session.pid:
-            session.env_ref.execute(f"kill {session.pid} 2>/dev/null", cwd="/", timeout=5)
+            _kill_sandbox_pid(session.env_ref, session.pid)
         elif session.detached and session.pid_scope == "host" and session.pid:
             # Same fate as poll/list: a gone or reused PID means our process is
             # gone — never tree-kill the stranger — but a live PID with an

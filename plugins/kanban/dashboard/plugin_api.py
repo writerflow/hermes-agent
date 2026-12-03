@@ -239,8 +239,6 @@ def _compute_task_diagnostics(conn: sqlite3.Connection, task_ids: Optional[list[
         return {}
     row_ids = [r["id"] for r in rows]
 
-    task_filter = f"task_id IN ({_placeholders(row_ids)})"
-
     def _rows_by_task(query: str) -> dict[str, list]:
         by_task: dict[str, list] = {tid: [] for tid in row_ids}
         for row in conn.execute(query, row_ids):
@@ -250,8 +248,10 @@ def _compute_task_diagnostics(conn: sqlite3.Connection, task_ids: Optional[list[
     # Liveness rules use tasks.last_heartbeat_at. The partial index skips the
     # heartbeat log while preserving arrival order within each card's history.
     events_by_task = _rows_by_task(
-        f"SELECT * FROM task_events WHERE {task_filter} AND kind != 'heartbeat' ORDER BY task_id, id")
-    runs_by_task = _rows_by_task(f"SELECT * FROM task_runs WHERE {task_filter} ORDER BY id")
+        f"SELECT * FROM task_events WHERE task_id IN ({_placeholders(row_ids)}) "
+        "AND kind != 'heartbeat' ORDER BY task_id, id")
+    runs_by_task = _rows_by_task(
+        f"SELECT * FROM task_runs WHERE task_id IN ({_placeholders(row_ids)}) ORDER BY id")
     graph_by_task = kanban_db.task_graph_contexts(conn, row_ids)
     out: dict[str, list[dict]] = {}
     for r in rows:

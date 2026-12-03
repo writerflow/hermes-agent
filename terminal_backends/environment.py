@@ -24,6 +24,7 @@ from typing import Callable, Iterable
 
 from hermes_constants import get_hermes_home
 from terminal_backends.teardown_scope import finalizer_must_hand_off, owner_scope, start_finalizer_worker
+from tools import foreground_scope
 from tools.context import consume_yield, is_interrupted, is_thread_interrupted
 from terminal_backends.environment_output import (
     ProcessHandle, RawTextWatch, _finalize_wait_result, _new_output_collector, _start_drain_thread,
@@ -854,7 +855,6 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
             result = _spawn_and_wait_once(resource_scope)
             if not resource_scope or not proc_holder:
                 return result
-            from tools import foreground_scope
             proc = proc_holder[0]
             if not foreground_scope.scope_unit_of(proc):
                 return result
@@ -901,7 +901,6 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         # Housekeeping from "/" (the background poller) or a one-off workdir must not move the session.
         self._update_cwd(result, move_session=moves_session)
         if resource_scope and proc_holder:
-            from tools import foreground_scope
             if foreground_scope.scope_unit_of(proc_holder[0]) and (
                 note := foreground_scope.limit_note(result.get("returncode"), result.get("output", ""))
             ):

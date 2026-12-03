@@ -284,9 +284,10 @@ def _load_task(conn: sqlite3.Connection, identity: HostedTaskIdentity, *, requir
 
 # The room's tasks, optionally of one status, in event order.
 def _tasks_in_order(conn: sqlite3.Connection, room_id: str, status: str | None = None) -> list[Row]:
-    where, params = ("", (room_id,)) if status is None else (" AND status=?", (room_id, status))
-    sql = f"SELECT * FROM hosted_room_driver_tasks WHERE room_id=?{where} {_TASK_ORDER}"
-    return conn.execute(sql, params).fetchall()
+    sql = "SELECT * FROM hosted_room_driver_tasks WHERE room_id=?"
+    if status is None:
+        return conn.execute(f"{sql} {_TASK_ORDER}", (room_id,)).fetchall()
+    return conn.execute(f"{sql} AND status=? {_TASK_ORDER}", (room_id, status)).fetchall()
 
 
 # The room row; refuses a missing or disbanded room, a missing room table included.

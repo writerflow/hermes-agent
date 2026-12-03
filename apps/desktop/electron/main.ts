@@ -15452,7 +15452,7 @@ async function dispatchRegistryApiRequest(
   // SSH tunnel / remote dashboard. A passive read never dials, so it stays
   // OUT of the claim: an interactive open coalescing onto an in-flight
   // passive read would otherwise inherit its "no warm backend" rejection.
-  const resolveConnection = () => request?.passive
+  const resolveConnection = (): Promise<RegistryBackendRequestScope & { gatewayEndpoint?: GatewayEndpoint }> => request?.passive
     ? ensureRegistryBackend(registryConnectionId, routeProfile, '', { passive: true })
     : backendDialClaims.run(backendScopeKey(registryConnectionId, routeProfile), () =>
         ensureRegistryBackend(registryConnectionId, routeProfile)
@@ -15472,7 +15472,7 @@ async function dispatchRegistryApiRequest(
     () => forgetRegistryLocalGatewayDescriptor(registryConnectionId, routeProfile)
   )
 
-  desktopProfilePreferences.afterProfileRequest(registryConnectionId, request, response, (connection as ResolvedConnectionDescriptor).mode)
+  desktopProfilePreferences.afterProfileRequest(registryConnectionId, request, response, connection.mode)
 
   return (request?.method || 'GET').toUpperCase() === 'GET'
     ? tagRegistrySessionResponse(requestPath, response, registryConnectionId)

@@ -21,15 +21,10 @@ import uuid
 from dataclasses import dataclass
 from typing import Mapping
 
+from gateway import systemd_scope
 from hermes_cli.config import cfg_get, read_raw_config_readonly
 
 logger = logging.getLogger(__name__)
-
-
-def _registry():
-    """Use the common scope probe and teardown helpers."""
-    from gateway import systemd_scope
-    return systemd_scope
 
 _GRADLE_PER_COMMAND = "per_command"
 _GRADLE_MODES = (_GRADLE_PER_COMMAND, "shared")
@@ -67,14 +62,14 @@ def foreground_scope_host() -> bool:
     live supervised gateway. The supervisor markers are inherited by every descendant (a ``hermes`` CLI started
     inside a build has them), so they alone cannot decide; the worker flag is process-scoped and not inherited.
     Both gates only choose a resource cap, never a permission."""
-    if not _registry()._IS_LINUX:
+    if not systemd_scope._IS_LINUX:
         return False
     from gateway.restart import is_supervised_gateway_launch
     if not is_supervised_gateway_launch():
         return False
     # Imported here: the worker store pulls in websockets, which the tool layer must not load at import.
     from agent.runtime_session_store import is_worker_process
-    return is_worker_process() or _registry()._is_supervised_gateway_process()
+    return is_worker_process() or systemd_scope._is_supervised_gateway_process()
 
 
 def _settings() -> _Settings:
@@ -115,19 +110,19 @@ def scope_command(args: list[str], run_env: Mapping[str, str]) -> ScopedSpawn | 
     settings = _settings()
     if not settings.enabled or not foreground_scope_host():
         return None
-    binary = shutil.which("systemd-run") if _registry()._systemd_run_user_scope_available() else None
+    binary = shutil.which("systemd-run") if systemd_scope._systemd_run_user_scope_available() else None
     if binary is None:
-        _registry()._warn_scope_degraded_once(
+        systemd_scope._warn_scope_degraded_once(
             "foreground terminal scope enabled but systemd-run --user --scope is unavailable",
             consequence="foreground commands run unscoped in the worker's own cgroup, without per-command limits.")
         return None
     unit = _unit_name()
-    no_expand = ["--expand-environment=no"] if _registry()._SYSTEMD_RUN_NO_EXPAND else []
+    no_expand = ["--expand-environment=no"] if systemd_scope._SYSTEMD_RUN_NO_EXPAND else []
     argv = [binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit, "--collect",
             "--property", "MemoryAccounting=yes", "--", *args]
     probe_env = dict(run_env)
     own_bus = probe_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
-    bus_env = _registry().systemd_user_bus_env(probe_env)
+    bus_env = systemd_scope.systemd_user_bus_env(probe_env)
     if own_bus and own_bus != bus_env.get("DBUS_SESSION_BUS_ADDRESS"):
         argv = [*argv[:argv.index("--") + 1], "env", f"DBUS_SESSION_BUS_ADDRESS={own_bus}", *args]
     return ScopedSpawn(argv, _gradle_env(bus_env, settings.gradle_mode), f"{unit}.scope")
@@ -153,12 +148,12 @@ def limit_note(returncode: int | None, output: str) -> str:
 
 def stop_scope(unit: str) -> bool:
     """Reap the whole scope (setsid escapees included)."""
-    return _registry()._stop_systemd_unit(unit)
+    return systemd_scope._stop_systemd_unit(unit)
 
 
 def warn_bus_lost(spawn_env: Mapping[str, str]) -> None:
     """The wrapper died before starting the command: let the shared probe verdict follow the bus."""
-    _registry().scoped_spawn_lost_user_bus(dict(spawn_env))
-    _registry()._warn_scope_degraded_once(
+    systemd_scope.scoped_spawn_lost_user_bus(dict(spawn_env))
+    systemd_scope._warn_scope_degraded_once(
         "foreground terminal scope could not be created for a command",
         consequence="that command ran once unscoped; the next command re-checks.")

@@ -40,6 +40,7 @@ from terminal_backends.environment_session_env import (
     _secret_fd_token, _secret_gen_token, _secret_restore_token, _secret_src_token)
 from terminal_backends.local_secret_handoff import SecretHandoff, profile_secret_names
 from hermes_cli._startup_fast import project_root_str
+from tools.foreground_scope import scope_command
 
 
 _IS_WINDOWS = platform.system() == "Windows"
@@ -1471,7 +1472,6 @@ class LocalEnvironment(BaseEnvironment):
             if resource_scope is None:
                 scoped_args, scope_unit, run_env = _foreground_scope_argv(args, run_env)
             elif resource_scope:
-                from tools.foreground_scope import scope_command
                 if (scope := scope_command(args, run_env)) is not None:
                     scoped_args, scope_unit, run_env = scope.argv, scope.unit, scope.env
             proc = subprocess.Popen(

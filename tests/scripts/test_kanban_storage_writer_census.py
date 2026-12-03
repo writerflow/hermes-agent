@@ -158,6 +158,59 @@ def write(conn, task_ids):
     assert not [problem for problem in report["problems"] if problem["kind"] == "unresolved-sql"]
 
 
+def test_random_savepoint_names_do_not_hide_unresolved_or_protected_sql(tmp_path):
+    repo = _repo(tmp_path, {
+        "app/kanban_txn.py": '''
+import secrets
+
+def write(conn, external):
+    name = f"hermes_nested_{secrets.token_hex(8)}"
+    conn.execute(f"SAVEPOINT {name}")
+    conn.execute(f"ROLLBACK TO {name}")
+    conn.execute(f"RELEASE {name}")
+    conn.execute(f"SAVEPOINT {external}")
+    conn.executescript(f"SAVEPOINT {name}; DELETE FROM tasks")
+    conn.execute("DELETE FROM tasks")
+
+def write_augmented(conn, external):
+    name = f"hermes_nested_{secrets.token_hex(8)}"
+    name += external
+    conn.execute(f"SAVEPOINT {name}")
+''',
+    })
+    result, report = _run(repo)
+
+    assert result.returncode == 1
+    assert sorted(problem["kind"] for problem in report["problems"]) == [
+        "unallowlisted-writer", "unresolved-sql", "unresolved-sql", "unresolved-sql",
+    ]
+    assert [item["effects"] for item in report["inventory"]] == [["tasks.delete"]]
+
+
+@pytest.mark.parametrize("binding", [
+    "import other as secrets",
+    "from other import opaque as secrets",
+    "def secrets(): pass",
+    "class secrets: pass",
+])
+def test_shadowed_secrets_binding_cannot_prove_a_savepoint(tmp_path, binding):
+    repo = _repo(tmp_path, {
+        "app/kanban_txn.py": f'''
+import secrets
+
+def write(conn):
+    {binding}
+    name = f"hermes_nested_{{secrets.token_hex(8)}}"
+    conn.execute(f"SAVEPOINT {{name}}")
+''',
+    })
+    result, report = _run(repo)
+
+    assert result.returncode == 1
+    assert report["inventory"] == []
+    assert [problem["kind"] for problem in report["problems"]] == ["unresolved-sql"]
+
+
 def test_finite_list_appends_resolve_all_protected_sql_variants(tmp_path):
     repo = _repo(tmp_path, {
         "app/writers.py": '''
