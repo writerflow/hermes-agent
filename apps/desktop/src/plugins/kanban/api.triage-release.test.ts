@@ -26,7 +26,9 @@ it('retains the initiating connection and profile through release and recovery a
   const server = '12345678901234567890123456789012'
   const boardInstance = 'f6cb974a-8f92-4a33-9002-71b147e2d908'
 
-  const bridge = vi.fn().mockResolvedValueOnce({ install_id: server })
+  const bridge = vi
+    .fn()
+    .mockResolvedValueOnce({ install_id: server })
     .mockResolvedValueOnce({ board_instance: boardInstance, hold_id: 'hold', action_generation: 8 })
     .mockRejectedValueOnce(new Error('lost response'))
     .mockResolvedValueOnce({ decision: 'committed' })
@@ -60,7 +62,6 @@ it('retains the initiating connection and profile through release and recovery a
   expect(bridge.mock.calls[2][0].kanbanReleaseScope).toEqual({ serverInstallId: server, boardInstance })
   expect(bridge.mock.calls[3][0].path).toContain(`/${operation.operationId}?board=planning`)
 })
-
 
 it('keeps separate recovery entries for overlapping attempts on the same card', () => {
   const target = { connectionId: 'gateway', profile: 'alpha', board: 'planning', taskId: 'task' }

@@ -22,15 +22,22 @@ function validBoardQuery(query: string): boolean {
   const params = new URLSearchParams(query)
   const boards = params.getAll('board')
 
-  return boards.length === 1
-    && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(boards[0])
-    && [...params.keys()].every(key => key === 'board')
+  return (
+    boards.length === 1 &&
+    /^[a-z0-9][a-z0-9_-]{0,63}$/.test(boards[0]) &&
+    [...params.keys()].every(key => key === 'board')
+  )
 }
 
-function validReleasePins(scope: NonNullable<KanbanReleaseApiRequest['kanbanReleaseScope']>, initialView: boolean): boolean {
-  return installId.test(scope.serverInstallId)
-    && Object.keys(scope).every(key => key === 'serverInstallId' || key === 'boardInstance')
-    && (scope.boardInstance == null ? initialView : uuid.test(scope.boardInstance))
+function validReleasePins(
+  scope: NonNullable<KanbanReleaseApiRequest['kanbanReleaseScope']>,
+  initialView: boolean
+): boolean {
+  return (
+    installId.test(scope.serverInstallId) &&
+    Object.keys(scope).every(key => key === 'serverInstallId' || key === 'boardInstance') &&
+    (scope.boardInstance == null ? initialView : uuid.test(scope.boardInstance))
+  )
 }
 
 export function validateKanbanReleaseRequest(request: KanbanReleaseApiRequest) {
@@ -47,8 +54,14 @@ export function validateKanbanReleaseRequest(request: KanbanReleaseApiRequest) {
   const validMethod = match?.[1] ? (match[2] ? method === 'POST' : method === 'GET') : ['GET', 'POST'].includes(method)
 
   if (
-    !match || !scope || !validMethod || request.path.includes('#') || request.upload ||
-    !validOwner(request) || !validReleasePins(scope, initialView) || !validBoardQuery(query)
+    !match ||
+    !scope ||
+    !validMethod ||
+    request.path.includes('#') ||
+    request.upload ||
+    !validOwner(request) ||
+    !validReleasePins(scope, initialView) ||
+    !validBoardQuery(query)
   ) {
     throw new Error('Invalid Dashboard Triage release request scope')
   }
@@ -65,7 +78,7 @@ export async function pinKanbanReleasePath(
     return routedPath
   }
 
-  const status = await readStatus() as { install_id?: unknown } | null
+  const status = (await readStatus()) as { install_id?: unknown } | null
 
   if (!status || status.install_id !== scope.serverInstallId) {
     throw new Error('The original Dashboard server could not be verified')
@@ -81,7 +94,6 @@ export async function pinKanbanReleasePath(
 
   return `${path}?${params}`
 }
-
 
 export async function dispatchRegistryApiTransport<Connection, Result>(
   request: KanbanReleaseApiRequest,

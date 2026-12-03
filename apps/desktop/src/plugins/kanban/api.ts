@@ -561,7 +561,6 @@ export const autoDescribeProfile = (name: string) =>
     { method: 'POST', body: { overwrite: true } }
   )
 
-
 export interface KanbanReleaseTarget {
   connectionId: string
   profile: string
@@ -588,9 +587,7 @@ export type StoredKanbanReleaseResult =
   | { decision: 'refused'; reason: string }
   | { decision: 'committed'; landing_status: 'todo' | 'ready'; readiness: 'confirmed' | 'warning' | 'unverified' }
 
-export type KanbanReleaseResult =
-  | { decision: 'unknown' }
-  | (StoredKanbanReleaseResult & { decision_token: string })
+export type KanbanReleaseResult = { decision: 'unknown' } | (StoredKanbanReleaseResult & { decision_token: string })
 
 export function displayedKanbanReleaseResult(result: KanbanReleaseResult): StoredKanbanReleaseResult | undefined {
   if (result.decision === 'unknown') {
@@ -603,7 +600,10 @@ export function displayedKanbanReleaseResult(result: KanbanReleaseResult): Store
 }
 
 export function currentKanbanReleaseTarget(
-  board: string, taskId: string, displayedServerId?: string | null, displayedProfile?: string
+  board: string,
+  taskId: string,
+  displayedServerId?: string | null,
+  displayedProfile?: string
 ): KanbanReleaseTarget | null {
   const owner = releaseTransport?.currentOwner()
 
@@ -626,11 +626,19 @@ export async function fetchKanbanReleaseHold(target: KanbanReleaseTarget): Promi
   }
 
   const view = await transport.request<{ board_instance: string; hold_id?: string; action_generation?: number }>(
-    releasePath(target), target, { serverInstallId }
+    releasePath(target),
+    target,
+    { serverInstallId }
   )
 
   return view.hold_id && typeof view.action_generation === 'number'
-    ? { ...target, serverInstallId, boardInstance: view.board_instance, holdId: view.hold_id, generation: view.action_generation }
+    ? {
+        ...target,
+        serverInstallId,
+        boardInstance: view.board_instance,
+        holdId: view.hold_id,
+        generation: view.action_generation
+      }
     : null
 }
 
@@ -678,7 +686,11 @@ export function postKanbanRelease(pending: PendingKanbanRelease): Promise<Kanban
 }
 
 export function recoverKanbanRelease(pending: PendingKanbanRelease): Promise<KanbanReleaseResult> {
-  return requireReleaseTransport().request(releasePath(pending, `/${encodeURIComponent(pending.operationId)}`), pending, pending)
+  return requireReleaseTransport().request(
+    releasePath(pending, `/${encodeURIComponent(pending.operationId)}`),
+    pending,
+    pending
+  )
 }
 
 export async function acknowledgeKanbanRelease(pending: PendingKanbanRelease, result: KanbanReleaseResult) {
@@ -687,7 +699,9 @@ export async function acknowledgeKanbanRelease(pending: PendingKanbanRelease, re
   }
 
   await requireReleaseTransport().request(
-    releasePath(pending, `/${encodeURIComponent(pending.operationId)}/acknowledge`), pending, pending,
+    releasePath(pending, `/${encodeURIComponent(pending.operationId)}/acknowledge`),
+    pending,
+    pending,
     { method: 'POST', body: { decision_token: result.decision_token } }
   )
 }

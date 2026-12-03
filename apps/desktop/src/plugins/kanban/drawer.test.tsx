@@ -439,10 +439,16 @@ it('shows the dedicated release and recovers its decision in the held card drawe
   const serverInstallId = '39825dd3dd6a4c458472081739244f91'
   const boardInstance = '06a98cc9-78f1-4070-895d-ab543e928e15'
 
-  const release = vi.fn()
+  const release = vi
+    .fn()
     .mockResolvedValueOnce({ board_instance: boardInstance, hold_id: 'hold', action_generation: 8 })
     .mockRejectedValueOnce(new Error('Response lost'))
-    .mockResolvedValueOnce({ decision: 'committed', landing_status: 'todo', readiness: 'warning', decision_token: 'decision' })
+    .mockResolvedValueOnce({
+      decision: 'committed',
+      landing_status: 'todo',
+      readiness: 'warning',
+      decision_token: 'decision'
+    })
 
   disposeApi()
   disposeApi = bindApi(

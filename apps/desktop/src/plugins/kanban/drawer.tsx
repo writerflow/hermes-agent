@@ -839,7 +839,10 @@ function TaskDrawerRelease({ task, invalidate }: { task?: KanbanTaskDetail['task
   }
 
   const target = currentKanbanReleaseTarget(
-    task.dashboard_release_board ?? '', task.id, task.dashboard_release_server, task.dashboard_release_profile
+    task.dashboard_release_board ?? '',
+    task.id,
+    task.dashboard_release_server,
+    task.dashboard_release_profile
   )
 
   if (!target) {
@@ -857,7 +860,10 @@ function TaskDrawerRelease({ task, invalidate }: { task?: KanbanTaskDetail['task
 }
 
 function DrawerStatus({
-  columns, move, task, id
+  columns,
+  move,
+  task,
+  id
 }: {
   columns: string[]
   move: (status: string) => void
@@ -868,7 +874,9 @@ function DrawerStatus({
     return <span className="font-mono text-sm text-(--ui-text-tertiary)">{shortId(id)}</span>
   }
 
-  return task.dashboard_triage_hold ? <span>Triage</span> : (
+  return task.dashboard_triage_hold ? (
+    <span>Triage</span>
+  ) : (
     <StatusMenu columns={columns} onMove={move} status={task.status} />
   )
 }
