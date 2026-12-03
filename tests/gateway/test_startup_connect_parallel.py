@@ -26,12 +26,32 @@ wall-clock comparison. Event ordering cannot be defeated by a coarse clock.
 """
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.run import GatewayRunner
+
+
+def test_gateway_runner_builds_primary_api_adapter_before_publication():
+    config = PlatformConfig(enabled=True)
+    adapter = object()
+    build_print = object()
+    wired = []
+
+    async def create(platform, platform_config):
+        assert platform is Platform.API_SERVER
+        assert platform_config is config
+        return adapter
+
+    runner = SimpleNamespace(_create_adapter_off_loop_deps=create, _wire_adapter_handlers=wired.append)
+    result = asyncio.run(GatewayRunner._prepare_primary_adapter(runner, Platform.API_SERVER, config, build_print))
+
+    assert result is adapter
+    assert wired == [adapter]
+    assert runner._primary_build_prints == {Platform.API_SERVER: build_print}
 
 
 class _OrderRecorder:

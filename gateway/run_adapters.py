@@ -920,7 +920,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         logger.warning("Reconnect %s: %s, removing from retry queue", platform.value, reason)
         del self._failed_platforms[platform]
 
-    async def _prepare_primary_adapter(self, platform, adapter, dispose):
+    async def _prepare_primary_adapter_publication(self, platform, adapter, dispose):
         """The only await of publication: read each profile's scope for API-turn recovery in a worker
         (``None`` for other platforms). Nothing is installed yet, so on cancellation the connected
         but unowned adapter is released through ``dispose`` and the cancel propagates."""
@@ -936,7 +936,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
     def _publish_primary_adapter(self, platform, adapter, prepared=None) -> None:
         """Register a connected primary adapter and wire voice mode/input (transcription without /voice join).
         Never awaits: install, API recovery and voice wiring happen in one loop step, so no coroutine
-        observes a half-published adapter. ``prepared`` comes from ``_prepare_primary_adapter``."""
+        observes a half-published adapter. ``prepared`` comes from ``_prepare_primary_adapter_publication``."""
         self.adapters[platform] = adapter
         if platform == Platform.API_SERVER:
             from gateway.session_api_turn import recover_api_turns
@@ -951,7 +951,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             await _dispose_unused_adapter(adapter)
             hand_over_held_inbound(adapter, self._failed_platforms[platform].get("predecessor"))
 
-        prepared = await self._prepare_primary_adapter(platform, adapter, dispose)
+        prepared = await self._prepare_primary_adapter_publication(platform, adapter, dispose)
         self._publish_primary_adapter(platform, adapter, prepared)
         self.delivery_router.adapters = self.adapters
         hand_over_held_inbound(self._failed_platforms.pop(platform).get("predecessor"), adapter)

@@ -1342,7 +1342,7 @@ class GatewayStartupMixin:
                 )
                 continue
             if outcome == "ok":
-                prepared = await self._prepare_primary_adapter(
+                prepared = await self._prepare_primary_adapter_publication(
                     platform, adapter, lambda: self._safe_adapter_disconnect(adapter, platform))
                 self._publish_primary_adapter(platform, adapter, prepared)
                 connected_count += 1

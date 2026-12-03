@@ -192,7 +192,7 @@ class _PublishRunner:
         self.status_updates = []
         self.safe_disconnects = []
         cls = type(self)
-        for name in ("_publish_primary_adapter", "_install_reconnected_adapter", "_prepare_primary_adapter"):
+        for name in ("_publish_primary_adapter", "_install_reconnected_adapter", "_prepare_primary_adapter_publication"):
             if hasattr(GatewayAdapterLifecycleMixin, name):
                 setattr(cls, name, getattr(GatewayAdapterLifecycleMixin, name))
         for name in ("_start_aggregate_connect_results", "_startup_queue_transient_failure", "_startup_retry_entry"):
