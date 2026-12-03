@@ -19,6 +19,7 @@ import {
   atom,
   captureGatewayFileDownload,
   host,
+  type PluginContext,
   type PluginOs,
   type PluginRestOptions,
   type PluginStorage,
@@ -49,6 +50,7 @@ type Socket = (path: string, onMessage: (data: unknown) => void) => () => void
 
 let rest: null | Rest = null
 let os: null | PluginOs = null
+let releaseTransport: PluginContext['kanbanRelease']
 
 /** Selected board slug ('' = the server's current board). Persisted. */
 export const $boardSlug = atom<string>('')
@@ -233,10 +235,11 @@ export function bindApi(
   r: Rest,
   storage: PluginStorage,
   socket: Socket,
-  notifyDoors?: { os?: PluginOs; t?: PluginTranslate }
+  notifyDoors?: { os?: PluginOs; t?: PluginTranslate; release?: PluginContext['kanbanRelease'] }
 ): () => void {
   rest = r
   os = notifyDoors?.os ?? null
+  releaseTransport = notifyDoors?.release
   bindCompletionNotify(r, notifyDoors?.t, notifyDoors?.os)
   const unsubs: Array<() => void> = []
 
@@ -384,6 +387,7 @@ export function bindApi(
     close?.()
     rest = null
     os = null
+    releaseTransport = undefined
   }
 }
 
@@ -556,3 +560,119 @@ export const autoDescribeProfile = (name: string) =>
     `/profiles/${encodeURIComponent(name)}/describe-auto`,
     { method: 'POST', body: { overwrite: true } }
   )
+
+
+export interface KanbanReleaseTarget {
+  connectionId: string
+  profile: string
+  board: string
+  taskId: string
+  displayedServerId?: string
+}
+
+export interface KanbanReleaseHold extends KanbanReleaseTarget {
+  serverInstallId: string
+  boardInstance: string
+  holdId: string
+  generation: number
+}
+
+export interface PendingKanbanRelease extends KanbanReleaseHold {
+  operationId: string
+  terminal?: StoredKanbanReleaseResult
+  acknowledged?: boolean
+}
+
+export type StoredKanbanReleaseResult =
+  | { decision: 'refused'; reason: string }
+  | { decision: 'committed'; landing_status: 'todo' | 'ready'; readiness: 'confirmed' | 'warning' | 'unverified' }
+
+export type KanbanReleaseResult =
+  | { decision: 'unknown' }
+  | (StoredKanbanReleaseResult & { decision_token: string })
+
+export function displayedKanbanReleaseResult(result: KanbanReleaseResult): StoredKanbanReleaseResult | undefined {
+  if (result.decision === 'unknown') {
+    return
+  }
+
+  return result.decision === 'refused'
+    ? { decision: result.decision, reason: result.reason }
+    : { decision: result.decision, landing_status: result.landing_status, readiness: result.readiness }
+}
+
+export function currentKanbanReleaseTarget(
+  board: string, taskId: string, displayedServerId?: string | null
+): KanbanReleaseTarget | null {
+  const owner = releaseTransport?.currentOwner()
+
+  return owner && board && taskId
+    ? { ...owner, board, taskId, displayedServerId: displayedServerId ?? undefined }
+    : null
+}
+
+function releasePath(target: KanbanReleaseTarget, tail = ''): string {
+  return `/tasks/${encodeURIComponent(target.taskId)}/triage-release${tail}?board=${encodeURIComponent(target.board)}`
+}
+
+export async function fetchKanbanReleaseHold(target: KanbanReleaseTarget): Promise<KanbanReleaseHold | null> {
+  const transport = requireReleaseTransport()
+  const status = await transport.status(target)
+  const serverInstallId = status.install_id
+
+  if (!serverInstallId || serverInstallId !== target.displayedServerId) {
+    return null
+  }
+
+  const view = await transport.request<{ board_instance: string; hold_id?: string; action_generation?: number }>(
+    releasePath(target), target, { serverInstallId }
+  )
+
+  return view.hold_id && typeof view.action_generation === 'number'
+    ? { ...target, serverInstallId, boardInstance: view.board_instance, holdId: view.hold_id, generation: view.action_generation }
+    : null
+}
+
+function requireReleaseTransport(): NonNullable<PluginContext['kanbanRelease']> {
+  if (!releaseTransport) {
+    throw new Error('The dedicated Dashboard release transport is unavailable')
+  }
+
+  return releaseTransport
+}
+
+function releaseStorageKey(target: KanbanReleaseTarget): string {
+  return `hermes.kanban.triageRelease:${JSON.stringify([target.connectionId, target.profile, target.board, target.taskId])}`
+}
+
+export function loadKanbanRelease(target: KanbanReleaseTarget): PendingKanbanRelease | null {
+  const raw = localStorage.getItem(releaseStorageKey(target))
+
+  return raw ? JSON.parse(raw) as PendingKanbanRelease : null
+}
+
+export function saveKanbanRelease(pending: PendingKanbanRelease) {
+  localStorage.setItem(releaseStorageKey(pending), JSON.stringify(pending))
+}
+
+export function postKanbanRelease(pending: PendingKanbanRelease): Promise<KanbanReleaseResult> {
+  return requireReleaseTransport().request(releasePath(pending), pending, pending, {
+    method: 'POST',
+    body: { operation_id: pending.operationId, hold_id: pending.holdId, expected_action_generation: pending.generation }
+  })
+}
+
+export function recoverKanbanRelease(pending: PendingKanbanRelease): Promise<KanbanReleaseResult> {
+  return requireReleaseTransport().request(releasePath(pending, `/${encodeURIComponent(pending.operationId)}`), pending, pending)
+}
+
+export async function acknowledgeKanbanRelease(pending: PendingKanbanRelease, result: KanbanReleaseResult) {
+  if (result.decision === 'unknown') {
+    return
+  }
+
+  await requireReleaseTransport().request(
+    releasePath(pending, `/${encodeURIComponent(pending.operationId)}/acknowledge`), pending, pending,
+    { method: 'POST', body: { decision_token: result.decision_token } }
+  )
+}

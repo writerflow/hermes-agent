@@ -324,16 +324,21 @@ def complete_task_transition(
     kernel = state._run_operation(conn, request)
     outcome = _lifecycle_outcome(conn, kernel, operation_id)
     if kernel.applied:
-        handoff = summary if summary is not None else result
-        kb._flag_phantom_prose_refs(conn, task_id, kernel.hook_run_id, summary, result, verified)
-        kb._clear_failure_counter(conn, task_id)
-        state.recompute_ready(conn)
-        kb._cleanup_workspace(conn, task_id)
-        if fire_lifecycle_hook:
-            kb._fire_task_hook(
-                "kanban_task_completed", kb.get_task(conn, task_id), task_id,
-                kernel.hook_run_id, summary=handoff,
-            )
+        from hermes_cli.kanban_state_operations.dashboard_edit import after_commit
+
+        def finish_completion(committed):
+            handoff = summary if summary is not None else result
+            kb._flag_phantom_prose_refs(committed, task_id, kernel.hook_run_id, summary, result, verified)
+            kb._clear_failure_counter(committed, task_id)
+            state.recompute_ready(committed)
+            kb._cleanup_workspace(committed, task_id)
+            if fire_lifecycle_hook:
+                kb._fire_task_hook(
+                    "kanban_task_completed", kb.get_task(committed, task_id), task_id,
+                    kernel.hook_run_id, summary=handoff,
+                )
+
+        after_commit(conn, finish_completion)
     return outcome
 
 

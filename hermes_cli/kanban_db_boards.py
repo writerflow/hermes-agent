@@ -150,6 +150,18 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
     normed = _kb._require_slug(slug)
     if normed == _kb.DEFAULT_BOARD:
         raise ValueError("the 'default' board cannot be removed")
+    from contextlib import nullcontext
+    import os
+
+    from hermes_cli.kanban_state_operations.dashboard_triage_release import assert_board_removable, board_lock
+
+    lock = board_lock(normed) if os.name == "posix" else nullcontext(_kb.kanban_db_path(normed).resolve())
+    with lock as database:
+        assert_board_removable(database, normed)
+        return _remove_locked_board(normed, archive=archive)
+
+
+def _remove_locked_board(normed: str, *, archive: bool) -> dict:
     d = _kb.board_dir(normed)
     if not d.exists():
         raise ValueError(f"board {normed!r} does not exist")

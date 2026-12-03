@@ -1679,7 +1679,13 @@ export type DesktopBootstrapEvent =
       docsUrl: string
     }
 
+export interface KanbanReleaseScope {
+  serverInstallId: string
+  boardInstance?: string
+}
+
 export interface HermesApiRequest {
+  kanbanReleaseScope?: KanbanReleaseScope
   path: string
   method?: string
   body?: unknown

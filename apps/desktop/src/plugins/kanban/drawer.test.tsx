@@ -434,3 +434,45 @@ describe('blocked task detail', () => {
     )
   })
 })
+
+it('shows the dedicated release and recovers its decision in the held card drawer', async () => {
+  const serverInstallId = '39825dd3dd6a4c458472081739244f91'
+  const boardInstance = '06a98cc9-78f1-4070-895d-ab543e928e15'
+
+  const release = vi.fn()
+    .mockResolvedValueOnce({ board_instance: boardInstance, hold_id: 'hold', action_generation: 8 })
+    .mockRejectedValueOnce(new Error('Response lost'))
+    .mockResolvedValueOnce({ decision: 'committed', landing_status: 'todo', readiness: 'warning', decision_token: 'decision' })
+
+  disposeApi()
+  disposeApi = bindApi(
+    async <T,>(path: string, options?: PluginRestOptions) => (await rest(path, options)) as T,
+    { get: (_key, fallback) => fallback, set: vi.fn(), remove: vi.fn() },
+    () => vi.fn(),
+    {
+      release: {
+        currentOwner: () => ({ connectionId: 'test-gateway', profile: 'alpha' }),
+        status: async () => ({ install_id: serverInstallId }),
+        request: release
+      }
+    }
+  )
+  detail = {
+    ...legacyDetail,
+    task: {
+      ...legacyDetail.task,
+      status: 'triage',
+      dashboard_triage_hold: true,
+      dashboard_release_board: 'planning',
+      dashboard_release_server: serverInstallId
+    }
+  }
+  openDrawer()
+  fireEvent.click(await screen.findByRole('button', { name: 'Release planning hold' }))
+  expect(await screen.findByText('Response lost')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Check release' }))
+  const outcome = await screen.findByText(/Released to Todo/)
+  expect(outcome.textContent).toContain('Readiness recomputation failed.')
+  expect(rest.mock.calls.some(([_path, options]) => options?.method === 'PATCH')).toBe(false)
+  localStorage.clear()
+})

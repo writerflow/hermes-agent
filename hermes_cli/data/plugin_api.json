@@ -69,6 +69,24 @@
       ]
     },
     {
+      "source": "Kanban dashboard plugin Triage release contract",
+      "entries": [
+        "hermes_cli.dashboard_auth.middleware:VerifiedDashboardSession",
+        "hermes_cli.install_identity:get_install_id",
+        "hermes_cli.kanban_state_operations.dashboard_edit:generic_task_edit",
+        "hermes_cli.kanban_state_operations.dashboard_triage_release:ActiveHoldConflict",
+        "hermes_cli.kanban_state_operations.dashboard_triage_release:ReleaseConflict",
+        "hermes_cli.kanban_state_operations.dashboard_triage_release:ReleaseRequest",
+        "hermes_cli.kanban_state_operations.dashboard_triage_release:Resolver",
+        "hermes_cli.kanban_state_operations.dashboard_triage_release:canonical_board",
+        "hermes_cli.kanban_state_operations.dashboard_triage_release:canonical_uuid",
+        "hermes_cli.kanban_state_operations.dashboard_triage_release:hold_view",
+        "hermes_cli.kanban_state_operations.dashboard_triage_release:parse_object",
+        "hermes_cli.kanban_state_operations.dashboard_triage_release:recover_release",
+        "hermes_cli.kanban_state_operations.dashboard_triage_release:release_hold"
+      ]
+    },
+    {
       "source": "PluginContext (hermes_cli/plugins_context.py)",
       "entries": [
         "agent.context_references",

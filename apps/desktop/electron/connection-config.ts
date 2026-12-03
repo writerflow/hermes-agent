@@ -1091,6 +1091,16 @@ function apiRequestRegistryConnectionId(request): null | string {
   return id
 }
 
+function registryConnectionKind<T extends { id: string; kind: string }>(connections: readonly T[], id: string): T['kind'] {
+  const source = connections.find(connection => connection.id === id)
+
+  if (!source) {
+    throw new Error(`No connection with id "${id}".`)
+  }
+
+  return source.kind
+}
+
 export interface ProfileApiRequestRoute {
   /** Profile passed to ensureBackend; null selects the primary backend. */
   backendProfile: null | string
@@ -1222,6 +1232,7 @@ export {
   profileHasRemoteConnection,
   profileRemoteOverride,
   profileSshOverride,
+  registryConnectionKind,
   remoteRequestMatchesBaseUrl,
   resolveAuthMode,
   resolveProfileApiRequest,

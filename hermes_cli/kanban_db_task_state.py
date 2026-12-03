@@ -1541,7 +1541,12 @@ def _run_operation(
     from hermes_cli import kanban_db_connect as kbc
 
     inline_authority = kbc._protected_connection_operation(conn)
-    if conn.in_transaction and inline_authority == request.authority_kind:
+    dashboard_edit = inline_authority == "dashboard_triage_edit" and isinstance(request, (
+        _ArchiveRequest, _BlockRequest, _ClassifyBlockRequest, _CompleteRequest, _ReopenReviewRequest,
+        _RequestReviewRequest, _ScheduleRequest, _UnblockRequest,
+        _direct_status.DirectStatusRequest, _edit_fields.EditFieldsRequest,
+    ))
+    if conn.in_transaction and (inline_authority == request.authority_kind or dashboard_edit):
         if not isinstance(request.actor_scope, str) or not request.actor_scope.strip():
             raise ValueError("actor_scope is required")
         if not isinstance(request.operation_id, str) or not request.operation_id.strip():
@@ -1556,6 +1561,10 @@ def _run_operation(
         assert applied is not None
         if not applied.outcome.committed:
             return _KernelResult(applied.outcome, False)
+        if applied.staged_copies and dashboard_edit:
+            from hermes_cli.kanban_state_operations.dashboard_edit import discard_artifacts_on_edit_rollback
+
+            discard_artifacts_on_edit_rollback(conn, applied.staged_copies)
         outcome = _insert_receipt(
             conn, request, request_hash, applied.outcome
         )
@@ -1770,34 +1779,6 @@ def schedule_task(
     ).committed
 
 
-def _record_archive_worker_termination(
-    conn: sqlite3.Connection,
-    task_id: str,
-    termination: dict[str, Any],
-    run_id: Optional[int],
-) -> None:
-    from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
-
-    db_path = kbc._main_db_file(conn)
-    if not db_path:
-        raise ValueError("archive audit requires a file-backed Kanban database")
-    with kbc._protected_connection(db_path, operation="archive") as private:
-        try:
-            kbc._execute_boundary_with_retry(private, "BEGIN IMMEDIATE")
-            kb._append_event(
-                private,
-                task_id,
-                "archive_worker_termination",
-                termination,
-                run_id=run_id,
-            )
-            kbc._execute_boundary_with_retry(private, "COMMIT")
-        except BaseException:
-            _rollback(private)
-            raise
-
-
 def archive_task_transition(
     conn: sqlite3.Connection,
     task_id: str,
@@ -1814,18 +1795,23 @@ def archive_task_transition(
     )
     if not result.applied:
         return result.outcome
-    if result.was_running:
-        termination = kb._terminate_reclaimed_worker(
-            result.worker_pid,
-            result.claim_lock,
-            signal_fn=signal_fn,
-            started_at=result.worker_started_at,
-        )
-        _record_archive_worker_termination(
-            conn, task_id, termination, result.hook_run_id
-        )
-    kb.recompute_ready(conn)
-    kb._cleanup_workspace(conn, task_id)
+    from hermes_cli.kanban_state_operations.dashboard_edit import after_commit
+
+    def finish_archive(committed):
+        if result.was_running:
+            termination = kb._terminate_reclaimed_worker(
+                result.worker_pid,
+                result.claim_lock,
+                signal_fn=signal_fn,
+                started_at=result.worker_started_at,
+            )
+            _state_operations.record_archive_worker_termination(
+                committed, task_id, termination, result.hook_run_id
+            )
+        kb.recompute_ready(committed)
+        kb._cleanup_workspace(committed, task_id)
+
+    after_commit(conn, finish_archive)
     return result.outcome
 
 

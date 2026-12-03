@@ -10,6 +10,7 @@ import argparse
 import contextlib
 import json
 import os
+import sqlite3
 import shlex
 import sys
 import time
@@ -159,6 +160,14 @@ def kanban_command(args: argparse.Namespace) -> int:
     # the `--board` routing override (else `--board beta boards show` reports beta).
     if action == "boards":
         return _dispatch_boards(args)
+
+    if action == "triage-release-hold":
+        from hermes_cli.kanban_state_operations.dashboard_triage_release import administer_hold
+
+        try:
+            return administer_hold(args)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            return _err(f"kanban: {exc}")
 
     # `--board <slug>` pins HERMES_KANBAN_BOARD for the duration of this call so it inherits the
     # exact resolution the dispatcher uses for workers.
@@ -1470,6 +1479,9 @@ def run_slash(rest: str) -> str:
         return f"⚠ /kanban usage error\n{body}" if body else "⚠ /kanban usage error"
     except argparse.ArgumentError as exc:
         return f"⚠ /kanban usage error\n{_usage_for_error()}\n{exc}"
+
+    if args.kanban_action == "triage-release-hold":
+        return "Dashboard hold administration is available through the local operator CLI."
 
     with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
         try:

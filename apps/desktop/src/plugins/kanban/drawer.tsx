@@ -42,6 +42,7 @@ import {
   $boardSlug,
   addComment,
   boardKeyPrefix,
+  currentKanbanReleaseTarget,
   deleteTask,
   estimateTask,
   fetchLog,
@@ -58,6 +59,7 @@ import {
   useKanbanScope
 } from './api'
 import { ModelOverrideField, overridePatch } from './model-override'
+import { TriageRelease } from './triage-release'
 import {
   type Diagnostic,
   type DiagnosticAction,
@@ -831,6 +833,44 @@ function FeedTabs({
   )
 }
 
+function TaskDrawerRelease({ task, invalidate }: { task?: KanbanTaskDetail['task']; invalidate: () => void }) {
+  if (!task) {
+    return null
+  }
+
+  const target = currentKanbanReleaseTarget(task.dashboard_release_board ?? '', task.id, task.dashboard_release_server)
+
+  if (!target) {
+    return task.dashboard_triage_hold ? <span>Release is unavailable on this connection.</span> : null
+  }
+
+  return (
+    <TriageRelease
+      covered={!!task.dashboard_triage_hold}
+      key={JSON.stringify([target.connectionId, target.profile, target.board, target.taskId])}
+      onRefresh={invalidate}
+      target={target}
+    />
+  )
+}
+
+function DrawerStatus({
+  columns, move, task, id
+}: {
+  columns: string[]
+  move: (status: string) => void
+  task?: KanbanTaskDetail['task']
+  id: string
+}) {
+  if (!task) {
+    return <span className="font-mono text-sm text-(--ui-text-tertiary)">{shortId(id)}</span>
+  }
+
+  return task.dashboard_triage_hold ? <span>Triage</span> : (
+    <StatusMenu columns={columns} onMove={move} status={task.status} />
+  )
+}
+
 export function TaskDrawer({
   columns,
   id,
@@ -975,12 +1015,9 @@ export function TaskDrawer({
         showCloseButton={false}
       >
         <header className="flex flex-col gap-2 px-5 pt-4 pb-3">
+          <TaskDrawerRelease invalidate={invalidate} task={task} />
           <div className="flex items-center gap-2">
-            {task ? (
-              <StatusMenu columns={columns} onMove={move} status={task.status} />
-            ) : (
-              <span className="font-mono text-sm text-(--ui-text-tertiary)">{shortId(id)}</span>
-            )}
+            <DrawerStatus columns={columns} id={id} move={move} task={task} />
             {task && (
               <span className="font-mono text-[0.625rem] text-(--ui-text-quaternary)" data-selectable-text="true">
                 {shortId(task.id)}

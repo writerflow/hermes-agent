@@ -438,6 +438,13 @@ _SPECS = [
          help="List known profiles + per-profile task counts (union of ~/.hermes/profiles/ and current assignees on the board)"),
     _cmd("context", [_TASK_ID],
          help="Print the full context a worker sees for a task (title + body + parent results + comments)."),
+    _cmd("triage-release-hold", children=("hold_action", [
+        _cmd(action, [
+            _arg("--decision", required=True, help="Path to the signed decision document"),
+            _arg("--signature", required=True, help="Path to its detached Ed25519 signature"),
+        ], help=f"{action.capitalize()} a Dashboard release hold")
+        for action in ("enroll", "cancel")
+    ]), help="Apply a signed local Dashboard hold decision"),
     _cmd("specify", _triage_sweep_args("specify", "Specify", "specifier"),
          help="Flesh out a triage-column task into a concrete spec (title + "
               "body) and promote it to todo. Uses the auxiliary LLM "

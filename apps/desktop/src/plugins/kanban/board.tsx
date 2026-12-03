@@ -1260,6 +1260,12 @@ export function KanbanBoardPage() {
       return
     }
 
+    if (task.dashboard_triage_hold) {
+      setOpenId(id)
+
+      return
+    }
+
     if (isLockedTarget(status)) {
       host.notify({ kind: 'info', message: lockedReason(k, status) })
 
