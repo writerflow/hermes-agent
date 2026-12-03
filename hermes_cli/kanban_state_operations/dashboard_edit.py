@@ -136,6 +136,9 @@ def finish_pending_reclaim(conn: sqlite3.Connection, task_id: str, signal_fn=Non
     report = kb._terminate_reclaimed_worker(
         row["worker_pid"], row["previous_claim"], signal_fn=signal_fn, started_at=row["worker_started_at"],
     )
+    if row["worker_pid"] is not None and not report.get("terminated"):
+        logger.warning("Dashboard reclaim remains pending for %s until its previous worker exits", task_id)
+        return
     with kbc._protected_connection(database, operation="dashboard_triage_reclaim") as writer:
         writer.execute("BEGIN IMMEDIATE")
         deleted = writer.execute(

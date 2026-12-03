@@ -1851,21 +1851,29 @@ def test_dashboard_triage_release_admits_verified_cookie_and_refresh_only(authen
 
 
 @pytest.mark.platforms("posix")
-@pytest.mark.parametrize("interrupt", [False, True])
-def test_dashboard_triage_release_reassign_fences_replacement(authenticated_triage_board, monkeypatch, interrupt):
+@pytest.mark.parametrize("scenario", ["success", "interrupted", "wrong_host"])
+def test_dashboard_triage_release_reassign_fences_replacement(authenticated_triage_board, monkeypatch, scenario):
     app, _, _, _, _, _ = authenticated_triage_board
     with kbc.connect_closing(board="planning") as conn:
         task_id = kb.create_task(conn, title="Running task", assignee="before")
         assert kb.claim_task(conn, task_id, expect_assignee="before")
+        if scenario == "wrong_host":
+            conn.execute("UPDATE tasks SET worker_pid = 987654 WHERE id = ?", (task_id,))
 
+    native_termination = kb._terminate_reclaimed_worker
     during_termination = []
 
     def terminate(*args, **kwargs):
         with kbc.connect_closing(board="planning") as conn:
             during_termination.append(kb.claim_task(conn, task_id, expect_assignee="after"))
-        if interrupt and len(during_termination) == 1:
-            raise RuntimeError("interrupted after durable reassignment")
-        return {"worker_termination": "synthetic"}
+        if len(during_termination) == 1:
+            if scenario == "interrupted":
+                raise RuntimeError("interrupted after durable reassignment")
+            if scenario == "wrong_host":
+                with monkeypatch.context() as remote:
+                    remote.setattr(kb, "_host_prefix", lambda: "different-test-host:")
+                    return native_termination(*args, **kwargs)
+        return {"terminated": True}
 
     monkeypatch.setattr(kb, "_terminate_reclaimed_worker", terminate)
 
@@ -1879,7 +1887,7 @@ def test_dashboard_triage_release_reassign_fences_replacement(authenticated_tria
                 json={"ids": [task_id], "assignee": "after", "reclaim_first": True},
             )
             assert result.json()["results"] == [{"id": task_id, "ok": True}]
-            if interrupt:
+            if scenario != "success":
                 with kbc.connect_closing(board="planning") as conn:
                     assert kb.claim_task(conn, task_id, expect_assignee="after") is None
                 retried = await client.post(
@@ -1889,6 +1897,38 @@ def test_dashboard_triage_release_reassign_fences_replacement(authenticated_tria
                 )
                 assert retried.json()["results"] == [{"id": task_id, "ok": True}]
     asyncio.run(exercise())
-    assert during_termination == ([None, None] if interrupt else [None])
+    assert during_termination == ([None] if scenario == "success" else [None, None])
     with kbc.connect_closing(board="planning") as conn:
         assert kb.claim_task(conn, task_id, expect_assignee="after")
+
+
+@pytest.mark.platforms("posix")
+def test_dashboard_triage_release_deleted_task_cannot_admit_new_receipt(authenticated_triage_board):
+    app, path, _, target, pins, payload = authenticated_triage_board
+    headers = {"Authorization": "Bearer resolver"}
+    receipt = f"{target}/{payload['operation_id']}"
+
+    async def exercise():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+        ) as client:
+            committed = await client.post(target, headers=headers, params=pins, json=payload)
+            assert committed.json()["decision"] == "committed"
+            ack = await client.post(
+                f"{receipt}/acknowledge", headers=headers, params=pins,
+                json={"decision_token": committed.json()["decision_token"]},
+            )
+            assert ack.json()["decision"] == "committed"
+            deleted = await client.delete(
+                target.removesuffix("/triage-release"), headers=headers, params={"board": "planning"},
+            )
+            assert deleted.json()["deleted"] is True
+            replay = await client.post(target, headers=headers, params=pins, json=payload)
+            assert replay.json() == committed.json()
+            stale = await client.post(
+                target, headers=headers, params=pins, json={**payload, "operation_id": str(uuid4())},
+            )
+            assert stale.status_code == 409, stale.text
+    asyncio.run(exercise())
+    with contextlib.closing(sqlite3.connect(path)) as reader:
+        assert reader.execute("SELECT count(*) FROM dashboard_triage_release_receipts").fetchone() == (1,)

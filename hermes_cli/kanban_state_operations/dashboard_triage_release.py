@@ -662,6 +662,8 @@ def _record_release(conn, board, instance, request, resolver, *, enabled):
     ).fetchone()
     if hold is None or not _same_resolver(hold, resolver):
         raise PermissionError("Dashboard release is unavailable to this resolver")
+    if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (request.task_id,)).fetchone() is None:
+        raise ReleaseConflict("Dashboard release task no longer exists")
     eligible = enabled and hold["ended_by"] is None and _eligible(
         conn, request.task_id, hold["planning_wait"], request.expected_generation,
     )
