@@ -177,8 +177,15 @@ def main():
                         assert receipt['client_exit'] == ('rate_limited', kb.KANBAN_RATE_LIMIT_EXIT_CODE), receipt
                         assert receipt['cooldown'] == 'rate_limit_cooldown', receipt
                     elif peer.mode == 'crash':
-                        # Killing the spawned worker ends the attempt: one crash, re-queued, as before the owner.
-                        assert task.status == 'ready' and task.consecutive_failures == 1 and run['outcome'] == 'crashed', receipt
+                        # The bound worker lost its launcher, so the crash retries without charging the task.
+                        assert task.status == 'ready' and task.consecutive_failures == 0 and run['outcome'] == 'crashed', receipt
+                        assert receipt['client_exit'][0] in {'signaled', 'nonzero_exit'}, receipt
+                        assert receipt['managed_dead'] and receipt['cooldown'] == 'infrastructure_cooldown', receipt
+                        metadata = receipt['run_metadata']
+                        assert metadata['infrastructure'] is True and metadata['retry_status'] == 'ready', receipt
+                        lost = metadata['worker_lost']
+                        assert lost['bound'] is True and lost['pid'] == receipt['managed_pid'], receipt
+                        assert lost['run_id'] == params['run_id'] and lost['claim_lock'] == params['claim_lock'], receipt
                     elif peer.mode == 'timeout':
                         assert task.status == 'ready' and task.consecutive_failures == 1 and run['outcome'] == 'timed_out', receipt
             finally:
