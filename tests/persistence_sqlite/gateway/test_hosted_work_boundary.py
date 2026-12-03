@@ -78,6 +78,40 @@ def test_evidence_scope_preserves_prior_ignore_and_restores_exact_callback(conn)
     assert conn.execute("SELECT id FROM tasks").fetchone()[0] == 1
 
 
+@pytest.mark.parametrize("sql,parameters", [
+    (f"INSERT OR ROLLBACK INTO {SOURCE_TABLE}(value) VALUES (?)", [None]),
+    (f"UPDATE OR ROLLBACK {SOURCE_TABLE} SET value=:value", {"value": None}),
+    (f"WITH input(value) AS (VALUES (:value)) INSERT OR ROLLBACK INTO {SOURCE_TABLE} "
+     "SELECT value FROM input", {"value": None}),
+])
+def test_evidence_statement_rejects_rollback_and_retains_caller_work(conn, sql, parameters):
+    conn.execute(f"CREATE TABLE {SOURCE_TABLE}(value TEXT NOT NULL)")
+    conn.execute(f"INSERT INTO {SOURCE_TABLE} VALUES ('source value')")
+    conn.commit()
+    conn.execute("BEGIN")
+    conn.execute("INSERT INTO tasks VALUES (2)")
+    with _scope(conn), pytest.raises(sqlite3.DatabaseError, match="may roll back the caller transaction"):
+        conn.execute(sql, parameters)
+    assert conn.in_transaction
+    assert conn.execute("SELECT id FROM tasks ORDER BY id").fetchall()[-1][0] == 2
+    assert conn.execute(f"SELECT value FROM {SOURCE_TABLE}").fetchone()[0] == "source value"
+    conn.rollback()
+
+
+def test_evidence_statement_preserves_abort_and_named_parameters(conn):
+    conn.execute(f"CREATE TABLE {SOURCE_TABLE}(value TEXT NOT NULL)")
+    conn.execute("BEGIN")
+    conn.execute("INSERT INTO tasks VALUES (2)")
+    with _scope(conn):
+        conn.execute(f"INSERT INTO {SOURCE_TABLE} VALUES (:value)", {"value": "kept"})
+        with pytest.raises(sqlite3.IntegrityError, match="NOT NULL constraint failed"):
+            conn.execute(f"INSERT OR ABORT INTO {SOURCE_TABLE} VALUES (?)", (None,))
+    assert conn.in_transaction
+    assert conn.execute("SELECT id FROM tasks ORDER BY id").fetchall()[-1][0] == 2
+    assert conn.execute(f"SELECT value FROM {SOURCE_TABLE}").fetchone()[0] == "kept"
+    conn.rollback()
+
+
 def _seed_legacy(conn, body):
     conn.execute(f"CREATE TABLE {SOURCE_TABLE} (room_id TEXT PRIMARY KEY, revision INTEGER, "
                  "digest TEXT, record_json TEXT)")
@@ -121,6 +155,26 @@ def test_legacy_trigger_cannot_roll_back_caller_work(conn, body):
     assert conn.execute("SELECT id FROM tasks ORDER BY id").fetchall()[-1][0] == 2
     assert conn.execute("SELECT sql FROM sqlite_master WHERE name='legacy_cleanup'").fetchone()[0] == original
     assert conn.execute(f"SELECT record_json FROM {SOURCE_TABLE}").fetchone()[0] == "opaque old bytes"
+    conn.rollback()
+
+
+def test_prior_ignore_cannot_mask_a_trigger_rollback_opcode(conn):
+    original = _seed_legacy(conn, f"CREATE TRIGGER legacy_cleanup AFTER INSERT ON {SOURCE_TABLE} BEGIN "
+                            f"SELECT 1; INSERT OR ROLLBACK INTO {PENDING_TABLE}(room_id) VALUES (NULL); END")
+
+    def prior(action, table, _column, _database, source):
+        if (action, table, source) == (sqlite3.SQLITE_INSERT, PENDING_TABLE, "legacy_cleanup"):
+            return sqlite3.SQLITE_IGNORE
+        return sqlite3.SQLITE_OK
+
+    conn.set_authorizer(prior)
+    conn.execute("INSERT INTO tasks VALUES (2)")
+    with pytest.raises(sqlite3.DatabaseError, match="trigger authorization denied"):
+        work.initialize(conn)
+    assert conn.in_transaction
+    assert conn._hermes_authorizer_callback is prior
+    assert conn.execute("SELECT id FROM tasks ORDER BY id").fetchall()[-1][0] == 2
+    assert conn.execute("SELECT sql FROM sqlite_master WHERE name='legacy_cleanup'").fetchone()[0] == original
     conn.rollback()
 
 

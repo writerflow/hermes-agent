@@ -148,6 +148,21 @@ class _TrackingMixin:
     _hermes_tracked_path: str | None = None
     _hermes_authorizer_callback: Any = None
     _hermes_authorizer_locked = False
+    _hermes_statement_verifier: Any = None
+
+    def execute(self, sql, /, *args, **kwargs):  # type: ignore[misc]
+        verify = self._hermes_statement_verifier
+        if verify is None:
+            return super().execute(sql, *args, **kwargs)
+        return self._execute_verified(verify, sql, *args, **kwargs)
+
+    def _execute_verified(self, verify, sql, parameters=(), /):  # type: ignore[misc]
+        if isinstance(parameters, list):
+            parameters = tuple(parameters)
+        if isinstance(parameters, dict):
+            parameters = dict(parameters)
+        verify(self, sql, parameters)
+        return super().execute(sql, parameters)
 
     def set_authorizer(self, authorizer_callback) -> None:  # type: ignore[misc]
         """Install and remember the callback so scoped policies can restore it."""
@@ -169,26 +184,38 @@ class TrackedConnection(_TrackingMixin, sqlite3.Connection):
 
 
 @contextlib.contextmanager
-def scoped_authorizer(conn: sqlite3.Connection, policy):
+def scoped_authorizer(conn: sqlite3.Connection, policy, *, require_unmasked: bool = False, verify_statement=None):
     """Apply a stricter SQLite policy for the caller's exclusive connection scope."""
     if not isinstance(conn, _TrackingMixin) or conn._hermes_tracked_path is None:
         raise sqlite3.DatabaseError("SQLite authorization denied: connection is not tracked")
     if conn._hermes_authorizer_locked:
         raise sqlite3.DatabaseError("SQLite authorization denied: scoped policy is active")
     previous = conn._hermes_authorizer_callback
+    strict = require_unmasked
 
     def authorize(*args):
         decision = policy(*args)
         if decision == sqlite3.SQLITE_DENY or previous is None:
             return decision
         prior = previous(*args)
+        if strict and prior == sqlite3.SQLITE_IGNORE:
+            return sqlite3.SQLITE_DENY
         if decision == sqlite3.SQLITE_OK or prior != sqlite3.SQLITE_OK:
             return prior
         return decision
 
+    def verify(connection, sql, parameters):
+        nonlocal strict
+        strict = True
+        try:
+            verify_statement(connection, sql, parameters)
+        finally:
+            strict = require_unmasked
+
     sqlite3.Connection.set_authorizer(conn, authorize)
     conn._hermes_authorizer_callback = authorize
     conn._hermes_authorizer_locked = True
+    conn._hermes_statement_verifier = verify if verify_statement is not None else None
     try:
         yield
     finally:
@@ -197,6 +224,7 @@ def scoped_authorizer(conn: sqlite3.Connection, policy):
         finally:
             conn._hermes_authorizer_callback = previous
             conn._hermes_authorizer_locked = False
+            conn._hermes_statement_verifier = None
 
 
 _tracked_factory_cache: dict[type, type] = {}

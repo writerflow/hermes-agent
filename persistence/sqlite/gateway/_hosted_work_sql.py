@@ -68,8 +68,26 @@ def _check_connection(conn: sqlite3.Connection) -> None:
 def authorize_hosted_work(conn: sqlite3.Connection):
     """Constrain direct evidence statements until their results have been consumed."""
     _check_connection(conn)
-    with scoped_authorizer(conn, _evidence_authorizer):
+    with scoped_authorizer(conn, _evidence_authorizer, verify_statement=_verify_evidence_statement):
         yield
+
+
+def _explain_rows(conn: sqlite3.Connection, statement: str, parameters=()):
+    cursor = sqlite3.Connection.execute(conn, "EXPLAIN " + statement, parameters)
+    cursor.row_factory = None
+    return cursor.fetchall()
+
+
+def _reject_transaction_rollback(program, subject: str) -> None:
+    if any(opcode in {"Halt", "HaltIfNull"} and p1 != sqlite3.SQLITE_OK and p2 == _ROLLBACK_CONFLICT_MODE
+           for _, opcode, p1, p2, *_ in program):
+        raise sqlite3.DatabaseError(f"Hosted {subject} authorization denied: {subject} may roll back the caller transaction")
+
+
+def _verify_evidence_statement(conn: sqlite3.Connection, statement: str, parameters) -> None:
+    if isinstance(statement, str) and re.match(r"\s*SELECT\b", statement, flags=re.IGNORECASE):
+        return
+    _reject_transaction_rollback(_explain_rows(conn, statement, parameters), "statement")
 
 
 def _quoted(identifier: str) -> str:
@@ -115,8 +133,8 @@ def _verify_trigger_body(conn: sqlite3.Connection, table: str, name: str,
     columns = [_quoted(column) for column in update_columns]
     assignments = ", ".join(f"{column}={column}" for column in columns)
     observed = False
-    for probe in (f"EXPLAIN INSERT INTO {target} DEFAULT VALUES", f"EXPLAIN DELETE FROM {target}",
-                  f"EXPLAIN UPDATE {target} SET {assignments}"):
+    for probe in (f"INSERT INTO {target} DEFAULT VALUES", f"DELETE FROM {target}",
+                  f"UPDATE {target} SET {assignments}"):
         seen = set()
 
         def authorize(action, arg1, arg2, database, source):
@@ -127,13 +145,11 @@ def _verify_trigger_body(conn: sqlite3.Connection, table: str, name: str,
             return _evidence_authorizer(action, arg1, arg2, database, source)
 
         try:
-            with scoped_authorizer(conn, authorize):
-                program = conn.execute(probe).fetchall()
+            with scoped_authorizer(conn, authorize, require_unmasked=True):
+                program = _explain_rows(conn, probe)
         except sqlite3.DatabaseError:
             continue
-        if any(opcode in {"Halt", "HaltIfNull"} and p1 != sqlite3.SQLITE_OK and p2 == _ROLLBACK_CONFLICT_MODE
-               for _, opcode, p1, p2, *_ in program):
-            raise sqlite3.DatabaseError("Hosted trigger authorization denied: trigger may roll back the caller transaction")
+        _reject_transaction_rollback(program, "trigger")
         # SQLite prepares the applicable trigger program while explaining the
         # statement. CREATE alone authorizes only the trigger declaration.
         observed |= name in seen
