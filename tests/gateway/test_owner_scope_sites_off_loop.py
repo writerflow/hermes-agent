@@ -36,7 +36,7 @@ def _authority(home, **extra):
 def _bound():
     from agent.secret_scope import current_secret_scope, current_secret_scope_home
     from hermes_constants import get_hermes_home_override
-    from tools.terminal_scope import get_terminal_scope
+    from terminal_backends.terminal_scope import get_terminal_scope
     secrets = current_secret_scope()
     terminal = get_terminal_scope()
     return {"home": get_hermes_home_override(),
@@ -429,8 +429,7 @@ def test_publish_is_synchronous_between_install_and_voice_wiring(tmp_path, monke
 
 @pytest.mark.asyncio
 async def test_unrouted_owner_binds_its_prepared_scope_without_reading_or_warning(tmp_path, reads, n0, monkeypatch, caplog):
-    """A symbolic-id owner has no profile files: its prepared entry is ``None`` and recovery binds exactly
-    what the sync ``owner_scope`` binds, with no fallback warning (it is not a failed preparation)."""
+    """An unrouted owner prepares the launch scope off the loop, then binds it without another read."""
     from agent import secret_scope
     from tui_gateway import launch_profile_policy
     # Multiplex is off in tests, so ``owner_scope`` of an unrouted owner would bind nothing and the case
@@ -459,10 +458,17 @@ async def _unrouted_case(tmp_path, reads, monkeypatch, caplog, launch):
         expected = _bound()
     assert expected["home"] == str(launch), "owner_scope of an unrouted owner must bind the launch scope here"
     assert expected["secrets"], "the expected binding must not be empty"
+    launch_reads = len(reads.reads_for(launch))
+    assert launch_reads > 0
+    reads.reads.clear()
     prepared = await session_api_turn.prepare_api_recovery(adapter)
-    assert prepared[id(unrouted)] is None
+    assert id(unrouted) in prepared
+    _assert_reach(reads, launch, launch_reads)
+    _assert_off_loop(reads, launch, threading.get_ident())
+    reads.reads.clear()
     with caplog.at_level(logging.WARNING):
         session_api_turn.recover_api_turns(adapter, prepared)
+    assert reads.reads == []
     assert recovered[0][0] is unrouted and recovered[0][2] == expected
     assert recovered[1][2]["home"] == str(homes[0])
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
@@ -538,13 +544,13 @@ def _conn(authority):
 
 @pytest.mark.asyncio
 async def test_site_session_ancillary_show_tools_reads_off_the_loop(tmp_path, reads, n0, monkeypatch):
-    import model_tools
     from gateway import session_ancillary, session_policy
     from gateway.session_contract import SessionRef
+    from tools import schemas
     home = _make_home(tmp_path, "show-tools")
     authority = _session_authority(home)
     monkeypatch.setattr(session_policy, "policy_for_source", lambda runner, source: None)
-    monkeypatch.setattr(model_tools, "get_tool_definitions", lambda **kw: [])
+    monkeypatch.setattr(schemas, "get_tool_definitions", lambda **kw: [])
     await session_ancillary.show_tools(_conn(authority), SessionRef(str(home), "sid"), {"session_id": "sid"})
     _assert_reach(reads, home, n0)
     _assert_off_loop(reads, home, threading.get_ident())
@@ -645,7 +651,8 @@ async def test_site_session_tui_reads_context_breakdown_reads_off_the_loop(tmp_p
     from gateway.session_contract import SessionRef
     home = _make_home(tmp_path, "breakdown")
     agent = SimpleNamespace()
-    authority = _session_authority(home, db=SimpleNamespace(conversation_revision=lambda tip: 1))
+    authority = _session_authority(home, persistence=SimpleNamespace(
+        messages=SimpleNamespace(conversation_revision=lambda tip: 1)))
     authority.agent = lambda ref: agent
     authority.sessions["sid"].context_breakdown = None
     monkeypatch.setattr(session_commands, "_session_workspace", lambda runner, source: nullcontext())
@@ -663,29 +670,27 @@ async def test_site_session_tui_reads_context_breakdown_reads_off_the_loop(tmp_p
 async def test_site_session_hosted_transport_admission_check_runs_through_the_claim_hop(tmp_path, reads, n0, monkeypatch):
     """The real ``SessionAuthority._claim_next``: the admission check's ``owner_scope`` must land in the
     ``to_thread`` hop the claim makes, not on the loop. The test never calls ``to_thread`` itself."""
-    import sqlite3
-    from contextlib import closing, contextmanager
     from gateway import (session_authority, session_deferred_pick, session_local_recovery,
                          session_setting_commands)
     from gateway.config import Platform
     from gateway.session_contract import SessionRef
+    from persistence.authority.admissions import AdmissionRecord
     from persistence.core.errors import AuthorityRefusal
     home = _make_home(tmp_path, "admission")
-    row = {"status": "queued", "request_id": "hosted:r1", "admission_id": "a1", "payload": {}}
-
-    @contextmanager
-    def read_ctx():
-        with closing(sqlite3.connect(":memory:")) as conn:
-            conn.execute("CREATE TABLE state_meta (key TEXT, value TEXT)")
-            yield conn
+    row = AdmissionRecord(seq=1, admission_id="a1", request_id="hosted:r1", principal_id="alice",
+                          target_session_id="sid", payload={}, intent="queue", status="queued",
+                          outcome=None, owner_epoch=None, generation=None)
 
     async def no_op(*a, **k):
         return None
 
-    authority = _authority(home, db=SimpleNamespace(_read_ctx=read_ctx))
+    store = SimpleNamespace(
+        admissions=SimpleNamespace(list=lambda *, session_id: [row]),
+        hosted_rooms=SimpleNamespace(transport_binding=lambda session_id: None),
+    )
+    authority = _authority(home, persistence=store)
     live = SimpleNamespace(source=SimpleNamespace(platform=Platform.LOCAL), claim_gate=asyncio.Lock(),
-                           mutation_lock=asyncio.Lock())
-    monkeypatch.setattr(session_authority, "list_session_admissions", lambda db, session_id=None: [row])
+                           mutation_lock=asyncio.Lock(), pending_workspace=None)
     monkeypatch.setattr(session_setting_commands, "apply_pending_reasoning", no_op)
     monkeypatch.setattr(session_deferred_pick, "apply_deferred_pick", no_op)
     monkeypatch.setattr(session_local_recovery, "restore_local_session", lambda *a: None)
@@ -918,13 +923,14 @@ def _attach_world(tmp_path, monkeypatch, name="ws-serve", *, unrouted=False):
     from gateway.runtime_bootstrap import TicketStore
     from hermes_cli import web_server as web
     from hermes_cli import web_server_chat
+    from persistence_assembly import profile_scope
     from tests.gateway.test_session_socket_preload import _attach_scope
 
     home = _make_home(tmp_path, name)
     tickets = TicketStore("owner", [str(home)])
     ticket = tickets.mint(profile_id=str(home), subject="human", purpose="interactive")
-    authority = SimpleNamespace(db=SimpleNamespace(db_path=home / "state.db"), profile_id=str(home),
-                                runner=SimpleNamespace(config=SimpleNamespace(multiplex_profiles=not unrouted)))
+    authority = _authority(home, persistence=SimpleNamespace(scope=profile_scope(home=home)))
+    authority.runner.config.multiplex_profiles = not unrouted
     runner = SimpleNamespace(_draining=False, session_runtime_descriptor={"state": "ready"},
                              session_authority=authority, session_ticket_store=tickets)
     handled, sent = [], []
@@ -1009,7 +1015,7 @@ def _serve_world(tmp_path, monkeypatch):
     from gateway import run_runtime
     from gateway import session_hosted_service
     from gateway.platforms import webhook_ingress
-    from gateway import session_local_recovery
+    from gateway import session_local_startup
 
     home = _make_home(tmp_path, "served").resolve()
     authority = _authority(home)
@@ -1033,13 +1039,16 @@ def _serve_world(tmp_path, monkeypatch):
     async def webhook(auth):
         record("webhook")
 
+    async def local_sessions(auth, *, schedule):
+        record("local_sessions")
+
     monkeypatch.setattr(run_runtime, "_build_profile_authority", build)
     monkeypatch.setattr(run_runtime, "_retire_profile_authority", retire)
     monkeypatch.setattr(run_runtime, "_publish_served_set", lambda r: None)
     monkeypatch.setattr(run_runtime, "_drop_retired_local_adapter", lambda a: record("drop_adapter"))
     monkeypatch.setattr(run_runtime, "recover_bot_mailbox", mailbox)
     monkeypatch.setattr(run_runtime, "_recover_published_api_turns", lambda r, a: record("api_turns"))
-    monkeypatch.setattr(session_local_recovery, "recover_local_sessions", lambda a, schedule: record("local_sessions"))
+    monkeypatch.setattr(session_local_startup, "recover_local_sessions_async", local_sessions)
     monkeypatch.setattr(webhook_ingress, "recover_webhook_finalizations", webhook)
     monkeypatch.setattr(session_hosted_service, "start_ready_hosted_services", lambda r: None)
     return home, authority, runner, registry, steps, retired
@@ -1165,11 +1174,11 @@ async def test_site_bot_mailbox_recovery_a_failing_prepare_aborts_the_launch_pro
 
 
 # --- Sites 5 and 6: native-session recovery (run_runtime.py) -----------------------------------------
-# Site 5 (``recover_gateway_native_sessions``) enters one scope per authority and then calls site 6
-# (``recover_profile_native_sessions``), which enters its own: each home sees two scope entries.
+# Site 5 (``recover_gateway_native_sessions``) enters one scope per authority and then calls site 6.
+# Site 6 scans native rows under the owner scope in a worker, then restores them under the prepared scope.
 
 def _recovery_world(tmp_path, monkeypatch, names=("rec-a", "rec-b")):
-    from gateway import session_detached, session_hosted_service, session_local_recovery
+    from gateway import session_detached, session_hosted_service, session_local_startup
     from gateway.platforms import webhook_ingress
     homes = [_make_home(tmp_path, name).resolve() for name in names]
     steps, native = [], []
@@ -1179,9 +1188,9 @@ def _recovery_world(tmp_path, monkeypatch, names=("rec-a", "rec-b")):
             native.append((str(_home), threading.get_ident(), _bound()))
             return {}
 
-        authorities.append(_authority(
-            home, db=SimpleNamespace(_read_all=lambda sql: []), logical_owner=lambda sid: sid,
-            recover_native_sessions=recover_native))
+        store = SimpleNamespace(admissions=SimpleNamespace(pending_targets=lambda *, statuses: set()))
+        authorities.append(_authority(home, persistence=store, logical_owner=lambda sid: sid,
+                                      recover_native_sessions=recover_native))
     runner = SimpleNamespace(session_authorities=SimpleNamespace(serving=lambda: list(authorities)),
                              session_store=SimpleNamespace(list_sessions=list))
 
@@ -1191,9 +1200,11 @@ def _recovery_world(tmp_path, monkeypatch, names=("rec-a", "rec-b")):
     async def webhook(auth):
         steps.append(("webhook", auth.profile_id, _bound()["home"]))
 
+    async def local_sessions(auth, *, schedule):
+        steps.append(("local", auth.profile_id, _bound()["home"]))
+
     monkeypatch.setattr(session_hosted_service, "ensure_hosted_service", ensure)
-    monkeypatch.setattr(session_local_recovery, "recover_local_sessions",
-                        lambda auth, schedule: steps.append(("local", auth.profile_id, _bound()["home"])))
+    monkeypatch.setattr(session_local_startup, "recover_local_sessions_async", local_sessions)
     monkeypatch.setattr(webhook_ingress, "recover_webhook_finalizations", webhook)
     monkeypatch.setattr(session_detached, "recover_detached_sessions", lambda auth, pending: [])
     return homes, authorities, runner, steps, native
@@ -1206,7 +1217,7 @@ async def test_site_recover_profile_native_sessions_reads_the_profile_off_the_lo
     expected = _expected_scope(authorities[0])
     reads.reads.clear()
     assert await run_runtime.recover_profile_native_sessions(runner, authorities[0]) == {}
-    _assert_reach(reads, homes[0], n0)
+    _assert_reach(reads, homes[0], 2 * n0)
     _assert_off_loop(reads, homes[0], threading.get_ident())
     assert native == [(str(homes[0]), threading.get_ident(), expected)]
 
@@ -1220,8 +1231,8 @@ async def test_site_recover_gateway_native_sessions_reads_each_profile_off_the_l
     assert await run_runtime.recover_gateway_native_sessions(runner) == {}
     loop_ident = threading.get_ident()
     for home in homes:
-        # Two entries per home: site 5's own, then site 6's (``recover_profile_native_sessions`` is not stubbed).
-        _assert_reach(reads, home, 2 * n0)
+        # Startup recovery, followed by the native admission scan and its restoration scope.
+        _assert_reach(reads, home, 3 * n0)
         _assert_off_loop(reads, home, loop_ident)
     # Per-authority isolation and order: each home's steps ran under that home's binding.
     assert steps == [(step, str(home), str(home)) for home in homes for step in ("local", "webhook")]
@@ -1243,12 +1254,13 @@ class _RecordingSessions(dict):
 def _delivery_world(tmp_path, monkeypatch, *, known=True):
     from gateway import session_automation, session_cron, session_local_recovery, session_route_recovery
     from gateway.config import Platform
+    from persistence_assembly import profile_scope
     home = _make_home(tmp_path, "delivery").resolve()
     source = SimpleNamespace(platform=Platform.TELEGRAM)
     live = SimpleNamespace(source=source)
     sessions = _RecordingSessions({"chat1": live} if known else {})
     adapter = object()
-    authority = _authority(home, sessions=sessions, db=SimpleNamespace(db_path=home / "state.db"))
+    authority = _authority(home, sessions=sessions, persistence=SimpleNamespace(scope=profile_scope(home=home)))
     authority.runner._adapter_for_source = lambda src: adapter
     admitted = []
 
@@ -1305,7 +1317,7 @@ def _submit_world(tmp_path, monkeypatch, *, unrouted=False):
     from gateway.session_authority import SessionAuthority
     from gateway.session_contract import SessionRef
     home = _make_home(tmp_path, "submit").resolve()
-    authority = _authority(home, db=SimpleNamespace(), epoch=1, retiring=False, retired=False)
+    authority = _authority(home, persistence=SimpleNamespace(), epoch=1, retiring=False, retired=False)
     authority.runner._draining = False
     authority.runner.config.multiplex_profiles = not unrouted
     authority._require_admission_open = types.MethodType(SessionAuthority._require_admission_open, authority)
@@ -1411,8 +1423,8 @@ async def test_site_onboarding_start_reads_the_sibling_profile_off_the_loop(tmp_
 
 
 # --- Unrouted owners at the two sites that bind a prepared scope themselves (sites 2 and 8) -----------
-# A symbolic or single-profile owner prepares ``None``; binding it must give exactly what the sync
-# ``owner_scope`` gives (the launch scope under multi-profile hosting), with no profile read.
+# An unrouted owner under multi-profile hosting prepares the launch scope. Binding it must give
+# exactly what the sync ``owner_scope`` gives, without reading the unrouted profile.
 
 @pytest.mark.asyncio
 async def test_site_ws_serve_unrouted_owner_binds_the_launch_scope(tmp_path, reads, n0, monkeypatch):
