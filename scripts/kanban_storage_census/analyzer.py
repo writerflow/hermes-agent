@@ -17,6 +17,10 @@ from .sql import protected_effects, statement_hash
 
 _SINK_NAMES = {"execute", "executemany", "executescript"}
 _PROTECTED_FACTORY = "_protected_connection"
+_PROTECTED_FACTORY_OWNERS = frozenset({
+    "hermes_cli/kanban_db_task_state.py",
+    "hermes_cli/kanban_state_operations/dashboard_triage_release.py",
+})
 
 
 def _function_name(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> str:
@@ -549,12 +553,12 @@ def _evaluate_in_loops(node: ast.AST, call: ast.Call, parents: dict[ast.AST, ast
 
 def _import_problems(tree: ast.Module, relative: str) -> list[Problem]:
     problems: list[Problem] = []
-    if relative != "hermes_cli/kanban_db_task_state.py":
+    if relative not in _PROTECTED_FACTORY_OWNERS:
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module == "hermes_cli.kanban_db_connect":
                 if any(alias.name == _PROTECTED_FACTORY for alias in node.names):
                     problems.append(Problem(relative, node.lineno, "protected-factory-import",
-                                            "private protected connection factory imported outside task-state owner"))
+                                            "private protected connection factory imported outside typed operation owners"))
     return problems
 
 

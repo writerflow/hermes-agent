@@ -146,7 +146,16 @@ _CONTROL_ACTIONS = frozenset(
 )
 
 
+def _dashboard_triage_authorizer(action, table, _column, _db, _trigger):
+    if (action in {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE}
+            and table and table.startswith("dashboard_triage_")):
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
 def _ordinary_authorizer(action, table, argument, _db_name, _trigger):
+    if _dashboard_triage_authorizer(action, table, argument, _db_name, _trigger) == sqlite3.SQLITE_DENY:
+        return sqlite3.SQLITE_DENY
     if action in _SCHEMA_ACTIONS or action in _CONTROL_ACTIONS:
         return sqlite3.SQLITE_DENY
     if action == sqlite3.SQLITE_PRAGMA and argument is not None:
@@ -376,80 +385,9 @@ def _protected_connection(path: str | Path, *, operation: str):
     conn.text_factory = _kb._lossy_text
     _PROTECTED_CONNECTION_OPERATIONS[id(conn)] = operation
 
-    writable_tables = {
-        "block": {
-            "tasks", "task_runs", "task_events", "task_transition_receipts",
-            "kanban_claim_admissions", "kanban_writer_faults",
-        },
-        "classify_block": {
-            "tasks", "task_events", "task_transition_receipts",
-            "kanban_claim_admissions", "kanban_writer_faults",
-        },
-        "archive": {
-            "tasks", "task_runs", "task_events", "task_transition_receipts",
-            "kanban_claim_admissions", "kanban_writer_faults",
-        },
-        "delete": {
-            "tasks", "task_links", "task_comments", "task_events", "task_runs",
-            "kanban_notify_subs", "task_attachments", "task_transition_receipts",
-            "kanban_claim_admissions", "kanban_writer_faults",
-        },
-        "claim": {
-            "tasks", "task_runs", "task_events", "task_transition_receipts",
-            "kanban_claim_admissions", "kanban_writer_faults",
-            "kanban_ready_state", "kanban_ready_episodes",
-        },
-        "graph": {
-            "tasks", "task_links", "task_comments", "task_events",
-            "task_transition_receipts", "kanban_notify_subs", "kanban_claim_admissions", "kanban_writer_faults",
-        },
-        "create": {
-            "tasks", "task_runs", "task_links", "task_comments", "task_events",
-            "task_transition_receipts", "kanban_notify_subs", "kanban_claim_admissions", "kanban_writer_faults",
-        },
-        "lifecycle": {
-            "tasks", "task_runs", "task_events", "task_attachments",
-            "task_transition_receipts", "kanban_claim_admissions", "kanban_writer_faults",
-        },
-        "direct_status": {
-            "tasks", "task_runs", "task_comments", "task_events",
-            "task_transition_receipts", "kanban_claim_admissions", "kanban_writer_faults",
-        },
-        "edit_fields": {
-            "tasks", "task_events", "task_transition_receipts",
-            "kanban_claim_admissions", "kanban_writer_faults",
-        },
-        "recovery": {
-            "tasks", "task_runs", "task_events", "task_comments", "task_transition_receipts",
-            "kanban_claim_admissions", "kanban_writer_faults",
-        },
-        "authenticated_action": {
-            "tasks", "task_events", "task_comments", "action_receipts",
-            "operation_keys", "task_transition_receipts", "kanban_claim_admissions",
-            "kanban_writer_faults",
-        },
-    }.get(operation, set())
-    schema_actions = {
-        sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH, sqlite3.SQLITE_ALTER_TABLE,
-        sqlite3.SQLITE_CREATE_INDEX, sqlite3.SQLITE_CREATE_TABLE,
-        sqlite3.SQLITE_CREATE_TRIGGER, sqlite3.SQLITE_CREATE_VIEW,
-        sqlite3.SQLITE_DROP_INDEX, sqlite3.SQLITE_DROP_TABLE,
-        sqlite3.SQLITE_DROP_TRIGGER, sqlite3.SQLITE_DROP_VIEW,
-    }
+    from hermes_cli.kanban_state_operations.authority import protected_authorizer
 
-    def _authorize(action, table, _column, _db_name, _trigger):
-        safe_control_schema_read = (
-            action == sqlite3.SQLITE_PRAGMA
-            and table == "table_info"
-            and _column in {"kanban_dispatch_control", "kanban_dispatch_control_events"}
-        )
-        if action in schema_actions or (action == sqlite3.SQLITE_PRAGMA and not safe_control_schema_read):
-            return sqlite3.SQLITE_DENY
-        if action in {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE}:
-            return sqlite3.SQLITE_OK if table in writable_tables else sqlite3.SQLITE_DENY
-        return sqlite3.SQLITE_OK
-
-    conn.set_authorizer(_authorize)
+    conn.set_authorizer(protected_authorizer(operation))
     try:
         yield conn
     finally:
@@ -1121,6 +1059,7 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> s
             except Exception:
                 conn.close()
                 raise
+            conn.set_authorizer(_dashboard_triage_authorizer)
             return conn
         # Cache says "initialized", file says otherwise: it was deleted or
         # replaced under a live process and the open silently recreated an empty
@@ -1163,9 +1102,13 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> s
                     identity_board=identity_board,
                 )
                 _bind_action_receipt_board(conn, path, board)
+                from hermes_cli.kanban_state_operations.dashboard_triage_release import SCHEMA
+
+                conn.executescript(SCHEMA)
                 _INITIALIZED_PATHS.add(resolved)
 
         conn, _ = _open_configured(path, _init_if_needed)
+    conn.set_authorizer(_dashboard_triage_authorizer)
     return conn
 
 
@@ -1950,7 +1893,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
     """
     _kb._assert_not_delegated_child_mutation(_main_db_file(conn))
     if getattr(conn, "in_transaction", False):
-        if not allow_nested:
+        if not allow_nested and _protected_connection_operation(conn) != "dashboard_triage_edit":
             raise RuntimeError(
                 "write_txn: already inside a transaction. Nested composition "
                 "must opt in explicitly with write_txn(conn, allow_nested=True) "

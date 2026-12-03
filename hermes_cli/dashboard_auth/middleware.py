@@ -13,6 +13,7 @@ redirected to ``/login``; ``/api/*`` routes get a 401 JSON envelope.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
 from typing import Awaitable, Callable
 from urllib.parse import quote
@@ -219,11 +220,28 @@ def peek_session(request: Request):
         return None
 
 
+@dataclass(frozen=True)
+class VerifiedDashboardSession:
+    provider: str
+    issuer: str
+    org_id: str
+    user_id: str
+    mode: str
+
+
+def _set_verified_session(request: Request, session, mode: str) -> None:
+    request.state.session = session
+    if session.issuer and session.user_id and session.provider not in {"", _SESSION_TOKEN_PROVIDER}:
+        request.state.verified_dashboard_session = VerifiedDashboardSession(
+            session.provider, session.issuer, session.org_id, session.user_id, mode,
+        )
+
+
 async def _serve_refreshed(request: Request, call_next, new_session, provider: str) -> Response:
     """Serve the request under a just-rotated session and write the rotated cookies back. Writing
     the ROTATED RT is mandatory: Portal runs reuse detection, so replaying the stale RT would
     revoke the session."""
-    request.state.session = new_session
+    _set_verified_session(request, new_session, "cookie_refresh")
     response = await call_next(request)
     set_session_cookies(
         response, access_token=new_session.access_token, refresh_token=new_session.refresh_token,
@@ -273,7 +291,7 @@ async def _serve_bearer(request: Request, call_next: Callable[[Request], Awaitab
     except ProviderError as e:
         return unreachable_response(str(e))
     if bearer_session is not None:
-        request.state.session = bearer_session
+        _set_verified_session(request, bearer_session, "bearer")
         return await call_next(request)
     return _unauth_response(request, reason="invalid_or_expired_session")
 
@@ -351,7 +369,7 @@ async def gated_auth_middleware(
             return _session_expired_response(request)
         return await _serve_refreshed(request, call_next, *refreshed)
 
-    request.state.session = session
+    _set_verified_session(request, session, "cookie")
     response = await call_next(request)
     if not provider_hint and session.provider:
         set_session_provider_cookie(

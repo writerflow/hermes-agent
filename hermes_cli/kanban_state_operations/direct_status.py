@@ -153,10 +153,15 @@ def transition(
     )
     if not result.applied:
         return result.outcome
-    for pid, claim_lock, started_at in result.terminations:
-        kb._terminate_reclaimed_worker(pid, claim_lock, started_at=started_at)
-    if new_status == "ready":
-        kb.recompute_ready(conn)
+    from hermes_cli.kanban_state_operations.dashboard_edit import after_commit
+
+    def finish_move(committed):
+        for pid, claim_lock, started_at in result.terminations:
+            kb._terminate_reclaimed_worker(pid, claim_lock, started_at=started_at)
+        if new_status == "ready":
+            kb.recompute_ready(committed)
+
+    after_commit(conn, finish_move)
     return result.outcome
 
 

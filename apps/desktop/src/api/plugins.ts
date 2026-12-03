@@ -1,10 +1,10 @@
 import { isStableOpen, reconnectBackoffDelayMs } from '@hermes/shared'
 
-import type { HermesConnection } from '@/global'
+import type { HermesConnection, KanbanReleaseScope } from '@/global'
 import { hostHas } from '@/lib/host-capabilities'
 import { RECONNECT_ATTEMPT_TIMEOUT_MS, withTimeout } from '@/lib/with-timeout'
 
-import { $apiRequestScope, getApiRequestConnection, getApiRequestProfile, hermesApi, profileScoped } from './client'
+import { $apiRequestScope, ambientOwnerConnectionId, getApiRequestConnection, getApiRequestProfile, hermesApi, profileScoped } from './client'
 
 /** Resolve the ACTIVE backend's connection descriptor, (connectionId,
  *  profile)-scoped — mirroring how store/profile resolves $connection: a
@@ -85,6 +85,47 @@ export async function pluginRest<T>(pluginId: string, path: string, opts: Plugin
     timeoutMs: opts.timeoutMs,
     ...profileScoped()
   })
+}
+
+export interface PinnedKanbanConnection {
+  connectionId: string
+  profile: string
+}
+
+function pinnedKanbanRest<T>(
+  path: string, owner: PinnedKanbanConnection, scope: KanbanReleaseScope, opts: PluginRestOptions = {}
+): Promise<T> {
+  if (!owner.connectionId || !owner.profile || !scope.serverInstallId) {
+    throw new Error('The original Dashboard connection and profile are required')
+  }
+
+  const suffix = pluginPathSuffix('pinnedKanbanRest', path)
+
+  return hermesApi<T>({
+    path: `/api/plugins/kanban${suffix}`,
+    method: opts.method,
+    body: opts.body,
+    connectionId: owner.connectionId,
+    profile: owner.profile,
+    kanbanReleaseScope: { serverInstallId: scope.serverInstallId, boardInstance: scope.boardInstance }
+  })
+}
+
+export const kanbanReleaseTransport = {
+  currentOwner(): PinnedKanbanConnection | null {
+    const connectionId = ambientOwnerConnectionId()
+    const profile = getApiRequestProfile()
+
+    return connectionId && profile ? { connectionId, profile } : null
+  },
+  status(owner: PinnedKanbanConnection) {
+    return hermesApi<{ install_id?: string }>({
+      path: '/api/status',
+      connectionId: owner.connectionId,
+      profile: owner.profile
+    })
+  },
+  request: pinnedKanbanRest
 }
 
 /** Refusals in a row that do not clear by themselves before the socket stops for its current
