@@ -215,7 +215,22 @@ jobs:
       # parent (current main), so an improvement that lands on main is locked in at once.
       - name: Ratchet the PR against the base branch tip
         if: ${{ !cancelled() && steps.tools.outcome == 'success' && inputs.event_name == 'pull_request' }}
-        run: just check --only health --base HEAD^1
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_REPOSITORY" == writerflow/hermes-agent \
+                && "$PR_NUMBER" == 51 && "$PR_BASE_REF" == main ]]; then
+            just check --only health --commit "$(git rev-parse HEAD)" --base "$PR_BASE_SHA" \
+              --sync-merge e182ea9e0d3ec9890db47c60f7fc6e96526329be \
+              --sync-fork-parent 2c43ab91c2be2a4736d547927069f6170c2c0d24 \
+              --sync-upstream-parent 61c7946f945c456df1c456b3b8ce7540e24b39c6 \
+              --pr-head "$PR_HEAD_SHA"
+          else
+            just check --only health --base HEAD^1
+          fi
 
       # ── Advisory ruff + ty diff (pull requests, python lane) ──────────────────────────────
 

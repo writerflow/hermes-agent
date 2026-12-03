@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 from hermes_agent.compat.paths import PathMoves, moves_from_source
 
 
-def git(repo: Path, *args: str, check: bool = True) -> str:
+def git(repo: Path, *args: str, check: bool = True, accepted: tuple[int, ...] = (0,)) -> str:
     proc = subprocess.run(
         ["git", *args],
         cwd=repo,
@@ -25,7 +25,7 @@ def git(repo: Path, *args: str, check: bool = True) -> str:
         timeout=120,
         check=False,
     )
-    if check and proc.returncode != 0:
+    if check and proc.returncode not in accepted:
         raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
     return proc.stdout
 
@@ -36,6 +36,25 @@ def repo_root(start: Path) -> Path:
 
 def resolve_rev(repo: Path, rev: str) -> str:
     return git(repo, "rev-parse", "--verify", f"{rev}^{{commit}}").strip()
+
+
+def commit_parents(repo: Path, rev: str) -> tuple[str, ...]:
+    return tuple(git(repo, "show", "-s", "--format=%P", rev, "--").split())
+
+
+def tree_entries(repo: Path, rev: str, paths: set[str]) -> dict[str, tuple[str, str, str]]:
+    if not paths:
+        return {}
+    selected = [f":(literal){path}" for path in sorted(paths)]
+    result = {}
+    for entry in git(repo, "ls-tree", "-r", "-z", "--full-tree", rev, "--", *selected).split("\0"):
+        if not entry:
+            continue
+        metadata, path = entry.split("\t", 1)
+        if path in paths:
+            mode, kind, oid = metadata.split()
+            result[path] = (mode, kind, oid)
+    return result
 
 
 def resolve_tree(repo: Path, rev: str) -> str:
@@ -205,13 +224,14 @@ def first_party_names(repo: Path, tree: str | None) -> frozenset[str]:
     return frozenset(names)
 
 
-def known_env_names(repo: Path, tree: str | None) -> set[str]:
+def known_env_names(repo: Path, tree: str | None, *, strict: bool = False) -> set[str]:
     """Every HERMES_* literal in non-test Python of a tree (the HX002 allow set)."""
     args = ["grep", "-h", "-o", "-I", "-E", r"HERMES_[A-Z0-9_]+"]
     if tree is not None:
         args.append(tree)
     args += ["--", "*.py", ":!tests/**", ":!**/tests/**"]
-    out = git(repo, *args, check=False)
+    # Grep exits 1 when a readable tree contains no matches.
+    out = git(repo, *args, check=strict, accepted=(0, 1))
     names = set()
     for line in out.splitlines():
         # `git grep <tree>` prefixes "<tree>:" even with -h on some versions.

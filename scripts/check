@@ -39,6 +39,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from scripts.code_health import gitio  # noqa: E402
+from scripts.code_health.merge_sync import add_sync_arguments, sync_arguments  # noqa: E402
 from scripts.code_health.ruff_runner import resolve_ruff  # noqa: E402
 
 _HOOK_MARK = "# hermes-agent scripts/check hook"
@@ -176,7 +177,8 @@ def _tree_snapshot(tree: str) -> Iterator[tuple[Path, dict[str, str]]]:
 
 
 def _jobs(names: list[str], base: str | None, head: str | None,
-          root: Path = REPO, env: dict[str, str] | None = None) -> dict[str, _Job]:
+          root: Path = REPO, env: dict[str, str] | None = None,
+          health_options: dict[str, str] | None = None) -> dict[str, _Job]:
     jobs: dict[str, _Job] = {}
     for name in names:  # built only when selected: `--only shebangs` needs no ruff
         if name in _GUARDS:
@@ -195,6 +197,8 @@ def _jobs(names: list[str], base: str | None, head: str | None,
             health = [sys.executable, "-m", "scripts.code_health"]
             health += ["--base", base] if base else []
             health += ["--head", head] if head else []
+            for flag, value in (health_options or {}).items():
+                health.extend((flag, value))
             jobs[name] = _Job(health, root, env)
     return jobs
 
@@ -213,9 +217,11 @@ def _run_all(args: argparse.Namespace) -> dict[str, tuple[int, str]]:
         tree = head = gitio.git(REPO, "write-tree").strip()
     else:
         head = gitio.resolve_rev(REPO, args.commit)
+        if args.health_options and args.commit != head:
+            raise RuntimeError("upstream integration requires the full --commit identifier")
         tree = gitio.resolve_tree(REPO, head)
     with _tree_snapshot(tree) as (root, env):
-        return _run_jobs(_jobs(args.only, args.base, head, root, env))
+        return _run_jobs(_jobs(args.only, args.base, head, root, env, args.health_options))
 
 
 def _hooks_dir() -> Path:
@@ -273,8 +279,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--install-hook", nargs="?", const="pre-commit", choices=sorted(_HOOKS),
                         help="run on every commit (default) or every push")
     parser.add_argument("--uninstall-hook", action="store_true", help="remove our git hooks")
+    add_sync_arguments(parser)
     args = parser.parse_args(argv)
     args.only = _selected(parser, args.only)
+    args.health_options = sync_arguments(args, parser)
+    if args.health_options and (args.only != ["health"] or not args.commit or not args.base
+                                or args.install_hook or args.uninstall_hook):
+        parser.error("upstream integration requires --only health --commit and --base")
     if args.install_hook:
         return install_hook(args.install_hook)
     if args.uninstall_hook:
@@ -293,6 +304,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\n=== {name} ({label}) ===\n{output.rstrip()}")
     status = "FAILED: " + ", ".join(failed) if failed else "ok"
     print(f"\nscripts/check: {len(results)} checks, {status}")
+    if args.health_options:
+        return results["health"][0]
     return 1 if failed else 0
 
 

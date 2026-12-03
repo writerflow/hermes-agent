@@ -18,9 +18,10 @@ from pathlib import Path
 
 import pytest
 
+import hermes_yaml
 from hermes_agent.compat.paths import current_path
 from scripts import check_config_yaml_readers, check_config_yaml_writers
-from scripts.code_health import cli
+from scripts.code_health import cli, gitio
 from scripts.code_health.config import ENFORCEMENT
 
 REPO = Path(__file__).resolve().parents[2]
@@ -481,3 +482,138 @@ def test_tooling_failure_exits_2_without_a_traceback(tmp_path, monkeypatch, caps
     assert cli.main(["--base", base, "--head", "HEAD"]) == 2
     err = capsys.readouterr().err
     assert err.startswith("code health:") and "npm" in err
+
+
+def _merge_sync_repo(tmp_path):
+    repo = _engine_repo(tmp_path)
+    common = _commit(repo, {"pkg/shared.py": "def shared():\n    return 1\n"})
+    fork = _commit(repo, {"pkg/fork.py": _SWALLOW})
+    _git(repo, "checkout", "-q", "-b", "upstream", common)
+    upstream = _commit(repo, {
+        "pkg/inherited.py": _SWALLOW,
+        "pkg/shared.py": _SWALLOW,
+        "pkg/metric.py": _LEGACY,
+    })
+    _git(repo, "checkout", "-q", "-b", "sync", fork)
+    _git(repo, "merge", "--no-ff", "--no-edit", upstream)
+    merge = _git(repo, "rev-parse", "HEAD")
+    return repo, fork, upstream, merge
+
+
+def _sync_invocation(repo, fork, upstream, merge, base, head):
+    evaluated = _git(repo, "commit-tree", f"{head}^{{tree}}", "-p", base, "-p", head, "-m", "CI merge")
+    return (
+        "--only", "health", "--commit", evaluated, "--base", base,
+        "--sync-merge", merge, "--sync-fork-parent", fork,
+        "--sync-upstream-parent", upstream, "--pr-head", head,
+    )
+
+
+def test_merge_sync_proves_origins_with_the_committed_checker(tmp_path):
+    repo, fork, upstream, merge = _merge_sync_repo(tmp_path)
+    head = _commit(repo, {"pkg/repair.py": "def repair():\n    return 1\n"})
+    invocation = _sync_invocation(repo, fork, upstream, merge, fork, head)
+    ordinary = _check(repo, *invocation[:6])
+    assert ordinary.returncode == 1, ordinary.stdout + ordinary.stderr
+    for path in ("pkg/inherited.py", "pkg/shared.py", "pkg/metric.py"):
+        assert path in ordinary.stdout
+    _write(repo, {
+        "pkg/repair.py": _SWALLOW,
+        "scripts/code_health/cli.py": "raise AssertionError('read the dirty checker')\n",
+    })
+
+    result = _check(repo, *invocation)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Inherited from upstream" in result.stdout
+    for path in ("pkg/inherited.py", "pkg/shared.py", "pkg/metric.py"):
+        assert path in result.stdout
+    assert upstream in result.stdout
+    assert "pkg/repair.py" not in result.stdout
+    _git(repo, "restore", "scripts/code_health/cli.py")
+    raw = _sh(repo, sys.executable, "-m", "scripts.code_health", "--head", invocation[3],
+              *invocation[4:], "--json")
+    assert raw.returncode == 0, raw.stderr
+    findings = json.loads(raw.stdout)
+    assert {record["path"] for record in findings if record.get("upstream_origin") == upstream} == {
+        "pkg/inherited.py", "pkg/shared.py", "pkg/metric.py",
+    }
+
+
+
+def test_merge_sync_blocks_touched_paths_and_proves_invalid_binding(tmp_path):
+    repo, fork, upstream, merge = _merge_sync_repo(tmp_path)
+    _commit(repo, {"pkg/shared.py": "def shared():\n    return 0\n"})
+    head = _commit(repo, {"pkg/shared.py": _SWALLOW, "pkg/new.py": _SWALLOW})
+    invocation = _sync_invocation(repo, fork, upstream, merge, fork, head)
+    result = _check(repo, *invocation)
+    assert result.returncode == 1, result.stdout + result.stderr
+    inherited = result.stdout.split("Inherited from upstream", 1)[1]
+    assert "pkg/inherited.py" in inherited
+    assert "pkg/shared.py" not in inherited
+    assert "pkg/new.py" not in inherited
+    assert "pkg/shared.py" in result.stdout
+    assert "pkg/new.py" in result.stdout
+
+    for bad in (
+        invocation[:-2],
+        (*invocation[:-1], upstream),
+        (*invocation[:9], upstream, invocation[10], fork, *invocation[12:]),
+        (*invocation[:-1], "0" * len(head)),
+    ):
+        rejected = _check(repo, *bad)
+        assert rejected.returncode == 2, rejected.stdout + rejected.stderr
+
+
+def test_merge_sync_blocks_an_independently_changed_target(tmp_path):
+    repo, fork, upstream, merge = _merge_sync_repo(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "target", fork)
+    target = _commit(repo, {"pkg/shared.py": "def shared():\n    return 2\n"})
+    invocation = _sync_invocation(repo, fork, upstream, merge, target, merge)
+    result = _check(repo, *invocation)
+    assert result.returncode == 1, result.stdout + result.stderr
+    blocking, inherited = result.stdout.split("Inherited from upstream", 1)
+    assert "pkg/shared.py" in blocking
+    assert "pkg/shared.py" not in inherited
+
+
+def test_merge_sync_context_distinguishes_empty_from_read_failure(tmp_path):
+    repo, fork, _, _ = _merge_sync_repo(tmp_path)
+    empty = _git(repo, "commit-tree", _git(repo, "mktree"), "-p", fork, "-m", "empty")
+    assert gitio.known_env_names(repo, empty, strict=True) == set()
+    with pytest.raises(RuntimeError, match="git grep"):
+        gitio.known_env_names(repo, "0" * len(fork), strict=True)
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize(("overrides", "selected"), [
+    ({}, True),
+    ({"GITHUB_REPOSITORY": "other/hermes-agent"}, False),
+    ({"GITHUB_EVENT_NAME": "push"}, False),
+    ({"PR_NUMBER": "52"}, False),
+    ({"PR_BASE_REF": "other"}, False),
+])
+def test_merge_sync_workflow_dispatches_only_the_bound_pull_request(tmp_path, overrides, selected):
+    workflow = hermes_yaml.safe_load((REPO / ".github/workflows/lint.yml").read_text(encoding="utf-8"))
+    step = next(step for step in workflow["jobs"]["lint"]["steps"]
+                if step.get("name") == "Ratchet the PR against the base branch tip")
+    repo = _init(tmp_path / "repo")
+    head = _commit(repo, {"example.py": "pass\n"})
+    just = tmp_path / "just"
+    just.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+    just.chmod(0o700)
+    env = _env()
+    env.update(PATH=f"{tmp_path}{os.pathsep}{env['PATH']}", GITHUB_REPOSITORY="writerflow/hermes-agent",
+               GITHUB_EVENT_NAME="pull_request", PR_NUMBER="51", PR_BASE_REF="main",
+               PR_BASE_SHA="event-base", PR_HEAD_SHA="event-head")
+    env.update(overrides)
+    result = _sh(repo, "bash", "-e", "-c", step["run"], env=env)
+    assert result.returncode == 0, result.stderr
+    args = result.stdout.splitlines()
+    if selected:
+        assert args == ["check", "--only", "health", "--commit", head, "--base", "event-base",
+                        "--sync-merge", "e182ea9e0d3ec9890db47c60f7fc6e96526329be",
+                        "--sync-fork-parent", "2c43ab91c2be2a4736d547927069f6170c2c0d24",
+                        "--sync-upstream-parent", "61c7946f945c456df1c456b3b8ce7540e24b39c6",
+                        "--pr-head", "event-head"]
+    else:
+        assert args == ["check", "--only", "health", "--base", "HEAD^1"]

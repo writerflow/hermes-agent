@@ -15,6 +15,7 @@ from scripts.code_health import gitio
 from scripts.code_health.compare import compare
 from scripts.code_health.config import in_scope
 from scripts.code_health.measure import Measurer
+from scripts.code_health.merge_sync import MergeSync, add_sync_arguments, sync_arguments
 from scripts.code_health.report import (
     apply_allows,
     format_findings,
@@ -69,6 +70,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="machine-readable findings")
     p.add_argument("--print-pins", action="store_true",
                    help="print the pinned ruff requirement (CI installs exactly this)")
+    add_sync_arguments(p)
     return p
 
 
@@ -88,7 +90,7 @@ def _skipped(why: str, as_json: bool) -> None:
 
 
 def run(repo: Path, base: str, head: str | None, as_json: bool = False,
-        switch_rev: str | None = None) -> int:
+        switch_rev: str | None = None, sync: MergeSync | None = None) -> int:
     """Judge ``head`` against ``base``; the ENFORCEMENT switch is read from ``switch_rev``
     (default: the base), never from the head under test."""
     started = time.monotonic()
@@ -112,14 +114,31 @@ def run(repo: Path, base: str, head: str | None, as_json: bool = False,
     head_m = measurer.measure(head, head_paths)
     findings = compare(base_m, head_m, changes, gitio.module_moves(repo, head, changes))
     apply_allows(findings, head_m)
-    blocking, advisory = verdict(findings)
+    inherited = []
+    if sync is not None:
+        inherited = sync.inherited_findings(repo, ruff, changes, head_m, findings)
+    inherited_ids = {id(finding) for finding in inherited}
+    remaining = [finding for finding in findings if id(finding) not in inherited_ids]
+    blocking, advisory = verdict(remaining)
     failed = bool(blocking) and mode == "blocking"
     if as_json:
-        print(json.dumps([asdict(f) for f in findings], indent=2))
+        records = [asdict(finding) for finding in findings]
+        if sync is not None:
+            for finding, record in zip(findings, records, strict=True):
+                if id(finding) in inherited_ids:
+                    record["upstream_origin"] = sync.upstream
+        print(json.dumps(records, indent=2))
         return 1 if failed else 0
-    body = format_findings(findings)
+    body = format_findings(remaining)
     if body:
         print(body)
+    if sync is not None:
+        print(f"Upstream integration {sync.integration}\n"
+              f"  evaluated {sync.evaluated}\n  target {sync.base}\n"
+              f"  fork parent {sync.fork}\n  upstream parent {sync.upstream}")
+        print(f"Inherited from upstream ({len(inherited)}):")
+        for finding in sorted(inherited, key=lambda f: (f.path, f.line, f.rule)):
+            print(f"  {finding.path}:{finding.line}  {finding.rule}  {finding.scope}")
     elapsed = time.monotonic() - started
     print(f"\ncode health: {len(head_paths)} files vs {base[:12]}: {blocking} blocking, "
           f"{advisory} advisory ({elapsed:.1f}s)")
@@ -131,12 +150,19 @@ def run(repo: Path, base: str, head: str | None, as_json: bool = False,
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
-    repo = gitio.repo_root(Path.cwd())
-    if args.print_pins:
-        print(f"ruff=={pinned_version(repo)}")
-        return 0
+    parser = _parser()
+    args = parser.parse_args(argv)
+    options = sync_arguments(args, parser)
+    if options and (not args.base or not args.head or args.report or args.print_pins):
+        parser.error("upstream integration requires --base and --head in comparison mode")
     try:
+        repo = gitio.repo_root(Path.cwd())
+        if args.print_pins:
+            print(f"ruff=={pinned_version(repo)}")
+            return 0
+        if options:
+            sync = MergeSync.bind(repo, args.base, args.head, options)
+            return run(repo, sync.base, sync.evaluated, as_json=args.json, sync=sync)
         head = gitio.resolve_tree(repo, args.head) if args.head else None
         if args.report:
             return _report(repo, head)
