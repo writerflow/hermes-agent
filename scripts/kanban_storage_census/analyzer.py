@@ -657,6 +657,9 @@ def _random_savepoint_boundary(sql: ast.AST, assignments: dict[str, list[ast.AST
     definitions = assignments.get(name.id, [])
     if len(definitions) != 1 or sum(_bound_name(node) == name.id for node in ast.walk(scope)) != 1:
         return False
+    if any(isinstance(node, (ast.Global, ast.Nonlocal)) and name.id in node.names
+           for node in ast.walk(scope)):
+        return False
     identifier = _two_part_fstring(definitions[0])
     if identifier is None:
         return False

@@ -176,13 +176,18 @@ def write_augmented(conn, external):
     name = f"hermes_nested_{secrets.token_hex(8)}"
     name += external
     conn.execute(f"SAVEPOINT {name}")
+
+def write_global(conn):
+    global global_name
+    global_name = f"hermes_nested_{secrets.token_hex(8)}"
+    conn.execute(f"SAVEPOINT {global_name}")
 ''',
     })
     result, report = _run(repo)
 
     assert result.returncode == 1
     assert sorted(problem["kind"] for problem in report["problems"]) == [
-        "unallowlisted-writer", "unresolved-sql", "unresolved-sql", "unresolved-sql",
+        "unallowlisted-writer", "unresolved-sql", "unresolved-sql", "unresolved-sql", "unresolved-sql",
     ]
     assert [item["effects"] for item in report["inventory"]] == [["tasks.delete"]]
 
