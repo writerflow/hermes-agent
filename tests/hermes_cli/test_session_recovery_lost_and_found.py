@@ -282,7 +282,7 @@ def test_unreadable_schema_with_vulnerable_cli_refuses_with_wal_reset_reason(
     output = tmp_path / "schemaless-recovered.db"
     _make_schema_unreadable_source(source)
 
-    import hermes_cli.session_lost_and_found as laf
+    from persistence.sqlite.admin import _lost_and_found as laf
 
     real_which = shutil.which
     monkeypatch.setattr(

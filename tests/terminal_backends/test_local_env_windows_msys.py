@@ -322,8 +322,9 @@ class TestWrapCommandWindowsNativeCwd:
     def test_init_session_bootstrap_rewrites_backslash_snapshot_paths(self, monkeypatch):
         captured = {}
 
-        def fake_run_bash(self, cmd_string, *, login=False, timeout=120, stdin_data=None):
+        def fake_run_bash(self, cmd_string, *, login=False, timeout=120, stdin_data=None, resource_scope=None):
             captured.setdefault("script", cmd_string)  # bootstrap only; ignore the failure-path probe
+            captured.setdefault("resource_scope", resource_scope)
             raise RuntimeError("stop after capturing bootstrap")
 
         monkeypatch.setattr(LocalEnvironment, "_run_bash", fake_run_bash)
@@ -341,6 +342,7 @@ class TestWrapCommandWindowsNativeCwd:
             env.init_session()
 
         script = captured["script"]
+        assert captured["resource_scope"] is False
         assert "/c/Users/Alexander/AppData/Local/Temp/hermes-snap-deadbeef.sh" in script
         assert r"C:\Users\Alexander\AppData" not in script
 

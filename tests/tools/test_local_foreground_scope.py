@@ -418,7 +418,7 @@ class TestScopedCommand:
 class TestOnlyTheTerminalToolOptsIn:
     @pytest.fixture()
     def local_terminal(self, tmp_path, monkeypatch):
-        from tools.terminal_tool_lifecycle import cleanup_vm
+        from terminal_backends.lifecycle import cleanup_vm
         monkeypatch.setenv("TERMINAL_ENV", "local")
         monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
         task = f"fg-scope-{os.getpid()}"
@@ -577,16 +577,18 @@ class TestScopeLifecycle:
         from tools.terminal_tool_background import yield_to_background_handler
         fg_config()
         stopped = self._spy_stop(monkeypatch)
+        monkeypatch.setattr(pr, "_stop_systemd_unit", systemd_scope._stop_systemd_unit)
         proc = make_env()._run_bash("sleep 30", resource_scope=True)
         try:
             handler = yield_to_background_handler(
                 command="sleep 30", env_type="local", cwd=None, effective_task_id="fg-yield",
                 task_id="fg-yield", session_key="")
-            handed = handler(proc, "")
+            handed = handler(proc, "", "")
             session = pr.process_registry.get(handed["yielded_session_id"])
             call = stub.wait_for_call()
             assert session.systemd_unit == f"{call.unit}.scope"
-            pr.process_registry.kill_process(session.id)
+            result = pr.process_registry.kill_process(session.id)
+            assert result["status"] == "killed", result
             assert stopped == [f"{call.unit}.scope"]
         finally:
             proc.kill()

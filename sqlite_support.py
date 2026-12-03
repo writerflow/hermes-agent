@@ -18,8 +18,6 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from hermes_constants import get_hermes_home
-from hermes_cli.sqlite_pragmas import IntegerPragma, set_integer_pragma
-from hermes_cli.sqlite_runtime import is_sqlite_wal_reset_vulnerable as _is_sqlite_wal_reset_vulnerable
 from storage_errors import is_sqlite_lock_error
 
 try:  # Hard dependency, but tolerate scaffold-phase imports before pip install.
@@ -141,7 +139,9 @@ def _apply_wal_companions(conn: sqlite3.Connection) -> None:
 def is_sqlite_wal_reset_vulnerable(version_info: Optional[tuple] = None) -> bool:
     """True when the linked SQLite has the WAL-reset bug (3.7.0–3.51.2; fixed 3.51.3+, backports 3.50.7 /
     3.44.6). Pre-WAL libraries are safe. https://sqlite.org/wal.html#walresetbug"""
-    return _is_sqlite_wal_reset_vulnerable(sqlite3.sqlite_version_info if version_info is None else version_info)
+    from hermes_cli.sqlite_runtime import is_sqlite_wal_reset_vulnerable as check_version
+
+    return check_version(sqlite3.sqlite_version_info if version_info is None else version_info)
 
 
 def sqlite_source_id() -> str:
@@ -523,6 +523,8 @@ def _set_journal_mode_no_wait(conn: sqlite3.Connection, mode: str) -> str:
     holds the DB the pragma fails immediately with ``database is locked`` instead of sneaking the flip between a
     writer's transactions (how uncheckpointed WAL commits die). Callers must treat a raised ``OperationalError`` as
     "not exclusively owned: leave the mode alone", never as retryable. Returns the reported mode, ``""`` if no row."""
+    from hermes_cli.sqlite_pragmas import IntegerPragma, set_integer_pragma
+
     try:
         row = conn.execute("PRAGMA busy_timeout").fetchone()
         previous_timeout = int(row[0]) if row and row[0] is not None else 0
@@ -781,6 +783,8 @@ def apply_database_pragmas(conn: sqlite3.Connection, *, db_label: str = "state.d
     (pages), ``journal_size_limit`` (bytes), ``synchronous`` (unset leaves the compile-time default, which differs
     between bundled/distro/Homebrew builds). Best-effort: failures are ignored so DB init never breaks on a
     malformed section. Applied to ALL connection types: writer, read_only, WAL readers."""
+    from hermes_cli.sqlite_pragmas import IntegerPragma, set_integer_pragma
+
     try:
         from hermes_cli.config import cfg_get, load_config_readonly  # local: avoids a circular import
         cfg = load_config_readonly()

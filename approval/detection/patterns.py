@@ -35,6 +35,7 @@ from approval.detection.applescript import OSASCRIPT_OPAQUE_DESCRIPTION, OSASCRI
 from approval.detection.quoted_newlines import _mask_quoted_newlines
 from approval.detection.variation_selectors import _EMOJI_RANGE, _HIDDEN_VARIATION_SELECTOR_RE
 from approval.detection.wmic import WmicShadowDeleteMatcher
+from approval.detection.wrappers import _WRAPPER_WORDS
 
 
 # Sensitive write targets, matched via ~ / $HOME / $HERMES_HOME spellings. The resolved absolute
@@ -239,9 +240,10 @@ _HARDLINE_PATTERNS_NO_WHATIF = [
 # already understood by ``_CMDPOS``; CR stays intact for the Windows command-position rules.
 _FLAT_HARDLINE_COMMAND_RE = re.compile(r"[A-Za-z0-9 \t\r\n;-]*\Z")
 _FLAT_HARDLINE_COMPLEX_WORD_RE = re.compile(
-    r"\b(?:if|then|else|elif|do|while|until|eval|source|sh|bash|zsh|ksh|dash|env|exec|nohup|setsid|time|"
-    r"command|builtin|nice|timeout|stdbuf|ionice|chrt|taskset|chroot|sudo|doas|xargs|su|runuser|"
-    r"powershell|pwsh|cmd)\b",
+    r"\b(?:if|then|else|elif|do|while|until|eval|source|sh|bash|zsh|ksh|dash|"
+    r"chrt|taskset|chroot|su|runuser|powershell|pwsh|cmd|"
+    + "|".join(sorted(map(re.escape, _WRAPPER_WORDS)))
+    + r")\b",
     re.IGNORECASE,
 )
 # Commands that hand a quoted argument to another shell to EXECUTE: quoted text is code, not

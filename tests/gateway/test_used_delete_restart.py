@@ -4,6 +4,7 @@ from http.server import ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import secrets
 import socket
 import sqlite3
 import threading
@@ -34,10 +35,11 @@ def test_used_api_and_native_delete_restart_exact_retry(tmp_path):
            'auxiliary': {'title_generation': {'enabled': False}}, 'terminal': {'cwd': str(home)}}
     (home / 'config.yaml').write_text(json.dumps(cfg), encoding='utf-8')
     env = hermes_child_env(('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED'))
+    dashboard_token = secrets.token_urlsafe(32)
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
                OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=base, API_SERVER_KEY='ordinary-daemon-owned-secret',
                API_SERVER_ENABLED='true', API_SERVER_PORT=str(port), PYTHONUNBUFFERED='1',
-               HERMES_DASHBOARD_SESSION_TOKEN='foreign-dashboard-owner')
+               HERMES_DASHBOARD_SESSION_TOKEN=dashboard_token)
     url = f'http://127.0.0.1:{port}/v1'
     headers = {'Authorization': 'Bearer ordinary-daemon-owned-secret'}
     body = {'messages': [{'role': 'user', 'content': 'API_USED_ONCE'}]}
@@ -120,7 +122,7 @@ def test_used_api_and_native_delete_restart_exact_retry(tmp_path):
                     assert retry.status_code == 200 and retry.json() == receipt, retry.text
                     changed = client.delete(path, params=params | {'expected_revision': 999}, headers=native_headers(ticket(home, desc)))
                     assert changed.status_code == 409 and 'admission_conflict' in changed.text
-                    login = client.delete(path, params=params, headers={'Authorization': 'Bearer foreign-dashboard-owner'})
+                    login = client.delete(path, params=params, headers={'Authorization': f'Bearer {dashboard_token}'})
                     # The dashboard login is the machine owner: its exact retry replays the receipt.
                     assert login.status_code == 200 and login.json() == receipt, login.text
             assert asyncio.run(api_request()) == first

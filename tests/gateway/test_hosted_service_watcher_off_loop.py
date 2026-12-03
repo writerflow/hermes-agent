@@ -23,10 +23,12 @@ def profile_home(tmp_path):
 
 
 def _authority(home, service):
+    from persistence_assembly import profile_scope
+
     runner = SimpleNamespace(config=SimpleNamespace(multiplex_profiles=True),
                              session_control_server=object())
     authority = SimpleNamespace(runner=runner, profile_id=str(home), hosted_room_service=service,
-                                epoch=1, db=SimpleNamespace(db_path=str(home / "state.db")))
+                                epoch=1, persistence=SimpleNamespace(scope=profile_scope(home=home)))
     return runner, authority
 
 
@@ -124,7 +126,10 @@ def _stub_creation(monkeypatch, record=None):
         def attest(self, *a, **k):
             return None
 
-    monkeypatch.setattr(importer, "import_standalone_rooms", lambda *a, **k: None)
+    def import_rooms(path, *, runtime_epoch):
+        record["import_target"] = (path, runtime_epoch)
+
+    monkeypatch.setattr(importer, "import_standalone_rooms", import_rooms)
     monkeypatch.setattr(hosted, "CanonicalHostedRoomService", FakeService)
 
     def install(server, authority, loop, attest=None):
@@ -147,6 +152,7 @@ async def test_first_creation_reads_off_loop_and_keeps_owner_scope(profile_home,
     await _ensure_hosted_service(runner, authority)
 
     assert reads.on_loop(threading.get_ident()) == [], "load_env_file called on loop thread"
+    assert record["import_target"] == (profile_home / "state.db", authority.epoch)
     assert record["service_home"] == profile_home
     assert record["transport_home"] == profile_home
     assert authority.hosted_room_service._transport_installed is True

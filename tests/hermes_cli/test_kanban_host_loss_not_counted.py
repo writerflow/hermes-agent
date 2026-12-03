@@ -66,10 +66,11 @@ def _worker_emitted_reason(monkeypatch, exc):
     monkeypatch.setattr(managed_worker, "hello", dict)
     monkeypatch.setattr(managed_worker, "read_frame", lambda _stream: {})
     monkeypatch.setattr(managed_worker, "validate_bootstrap", lambda _frame: {})
+    monkeypatch.setattr(managed_worker, "_claim_stdin_control", object)
     monkeypatch.setattr(
         managed_worker,
         "execute",
-        lambda _frame, _channel: (_ for _ in ()).throw(exc),
+        lambda _frame, _channel, _controls_in: (_ for _ in ()).throw(exc),
     )
 
     assert managed_worker.main() == 1

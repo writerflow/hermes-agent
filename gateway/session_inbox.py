@@ -160,10 +160,10 @@ async def continue_if_inbox(connection, ref):
     if surface not in CONTINUE_SOURCES:
         return  # the run keeps its read-only refusal on a surface that may not continue it
     owner, stored, generation = found
-    from gateway.session_authorities import owner_scope
+    from gateway.session_authorities import async_owner_scope
     from gateway.session_policy_refresh import _publish
     from gateway.session_runtime_workers import tracked_write
-    with owner_scope(authority):
+    async with async_owner_scope(authority):
         policy = await asyncio.to_thread(_interactive_policy, authority, owner, stored, surface,
                                          getattr(connection.transport, 'desktop_local', False))
     await asyncio.to_thread(_clear_prompt_snapshot, store, owner)

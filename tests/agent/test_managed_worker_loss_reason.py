@@ -34,7 +34,8 @@ def test_worker_main_emits_host_loss_token_without_exception_text(monkeypatch):
     monkeypatch.setattr(managed_worker, "hello", dict)
     monkeypatch.setattr(managed_worker, "read_frame", lambda _stream: {})
     monkeypatch.setattr(managed_worker, "validate_bootstrap", lambda _frame: {})
-    monkeypatch.setattr(managed_worker, "execute", lambda _frame, _channel: (_ for _ in ()).throw(
+    monkeypatch.setattr(managed_worker, "_claim_stdin_control", object)
+    monkeypatch.setattr(managed_worker, "execute", lambda _frame, _channel, _controls_in: (_ for _ in ()).throw(
         TimeoutError("worker_receipt_timeout")))
 
     assert managed_worker.main() == 1

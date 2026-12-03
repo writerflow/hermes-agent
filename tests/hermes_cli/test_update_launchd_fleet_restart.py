@@ -225,7 +225,7 @@ class TestGetServicePidsScoping:
 def _fleet(monkeypatch, tmp_path, *, current, labels, located,
            registered=None, plist_exists=True,
            drain_results=None, kick_errors=None, wait_results=None,
-           current_supervised=True, legacy_labels=()):
+           current_supervised=True, legacy_labels=(), pending_pids=()):
     """Wire a fake launchd fleet through hermes_cli.gateway seams.
 
     ``located`` maps label -> (domain, pid) as ``_locate_launchd_gateway_service``
@@ -236,6 +236,7 @@ def _fleet(monkeypatch, tmp_path, *, current, labels, located,
     registered_checks.
     """
     from types import SimpleNamespace
+    from gateway import status
 
     rec = SimpleNamespace(
         kickstarts=[], drains=[], current_restarts=[], waits=[],
@@ -272,6 +273,17 @@ def _fleet(monkeypatch, tmp_path, *, current, labels, located,
     )
     monkeypatch.setattr(gw, "_locate_launchd_gateway_service", fake_locate)
     monkeypatch.setattr(gw, "_launchd_service_registered", fake_registered)
+    monkeypatch.setattr(gw, "_launchctl_supervised_pid", lambda _label: None)
+    # Fake launchd PIDs must not resolve to unrelated processes on the test host.
+    def fake_start_time(pid):
+        return pid + 1 if pid in pending_pids else None
+
+    def fake_signal_probe(pid, signal):
+        assert signal == 0 and pid in pending_pids
+
+    monkeypatch.setattr(status, "get_process_start_time", fake_start_time)
+    monkeypatch.setattr(gw.os, "kill", fake_signal_probe)
+    monkeypatch.setattr(gw, "probe_gateway_loop_liveness", lambda pid, **_: gw.GATEWAY_LOOP_ALIVE)
     monkeypatch.setattr(
         gw,
         "_graceful_restart_via_sigusr1",
@@ -478,6 +490,32 @@ class TestRestartMacosLaunchdGateways:
         assert rec.waits == [f"gui/{UID}/ai.hermes.gateway-a"]
         assert restarted == ["ai.hermes.gateway", "ai.hermes.gateway-a"]
         assert failed == []
+
+    def test_busy_sibling_defers_restart_while_idle_sibling_restarts(self, monkeypatch, tmp_path):
+        current = "ai.hermes.gateway"
+        busy = "ai.hermes.gateway-busy"
+        idle = "ai.hermes.gateway-idle"
+        rec = _fleet(
+            monkeypatch,
+            tmp_path,
+            current=current,
+            labels=[current, busy, idle],
+            located={
+                current: (f"gui/{UID}", 100),
+                busy: (f"user/{UID}", 200),
+                idle: (f"gui/{UID}", 300),
+            },
+            pending_pids={200},
+        )
+        restarted, failed, pending = [], [], set()
+
+        _restart_macos_launchd_gateways(restarted, failed, drain_budget=0.0, self_restart_pending=pending)
+
+        assert rec.drains == [200, 300]
+        assert rec.kickstarts == rec.waits == [f"gui/{UID}/{idle}"]
+        assert restarted == [current, idle]
+        assert failed == []
+        assert pending == {200}
 
     def test_kickstart_failure_is_recorded_and_rest_continue(
         self, monkeypatch, tmp_path
