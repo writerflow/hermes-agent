@@ -188,16 +188,16 @@ def test_default_worker_append_stays_on_transcript_append(tmp_path):
 def test_ttl_covers_budget_and_every_clock_that_must_outlive_it():
     """The executable coupling: change the budget or a clock without the others and this fails."""
     from agent import turn_liveness
-    from agent.runtime_session_store import OWNER_SILENCE_BUDGET_S, RECEIPT_ATTEMPT_TIMEOUT_S, RuntimeSessionStore
+    from agent.runtime_session_store import RuntimeSessionStore, worker_owner_wait_s
     from hermes_cli.config_defaults import DEFAULT_CONFIG
 
     refresh_interval, max_backoff, margin, slack = 60.0, 8.0, lease_module._REFRESH_EXPIRY_MARGIN_S, 60.0
-    worst_renewal = OWNER_SILENCE_BUDGET_S + RECEIPT_ATTEMPT_TIMEOUT_S + max_backoff
+    worst_renewal = worker_owner_wait_s() + max_backoff
     store_ttl = getattr(RuntimeSessionStore, "turn_lease_ttl_seconds", lease_module.LEASE_TTL_SECONDS)
     assert store_ttl >= refresh_interval + worst_renewal + margin + slack
     # Third clock: the liveness watchdog must not fire on a turn still inside the persist budget.
     liveness_s, _ = turn_liveness.resolve_turn_liveness_settings(DEFAULT_CONFIG)
-    assert liveness_s >= OWNER_SILENCE_BUDGET_S + 28
+    assert liveness_s >= worst_renewal
 
 
 def test_blocked_renewal_does_not_delay_other_scheduled_callbacks():

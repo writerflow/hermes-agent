@@ -184,6 +184,54 @@ def test_startup_replay_uses_stricter_budget(tmp_path, monkeypatch):
     assert rpc.calls == 1
 
 
+@pytest.mark.parametrize("reply_lost_again", [False, True])
+def test_startup_replay_retries_a_committed_receipt_after_its_reply_is_lost(tmp_path, monkeypatch, reply_lost_again):
+    import agent.runtime_session_store as module
+
+    scope = {"execution_id": "exec", "session_id": "session", "epoch": 1, "generation": 1}
+    entry = {"sequence": 1, "operation": "operation", "payload": {"value": "persisted"}}
+    outbox = tmp_path / "outbox"
+    outbox.mkdir()
+    (outbox / "pending.json").write_text(json.dumps({"scope": scope, "next_sequence": 2, "pending": [entry]}))
+    elapsed = [0.0]
+    requests = []
+    timeouts = []
+    monkeypatch.setattr(module, "_monotonic", lambda: elapsed[0])
+
+    class Link:
+        def send(self, request_id, message):
+            requests.append(json.loads(message))
+
+        def receive(self, timeout):
+            timeouts.append(timeout)
+            if len(requests) == 1 or reply_lost_again:
+                elapsed[0] += timeout
+                raise module.WorkerReceiptTimeout("worker_receipt_timeout")
+            return {"result": {"value": "already committed"}}
+
+    link = Link()
+    rpc = module.WorkerRPC(tmp_path)
+
+    def connect():
+        elapsed[0] += 2.0
+        return link
+
+    monkeypatch.setattr(rpc, "_connection", connect)
+    if reply_lost_again:
+        with pytest.raises(module.WorkerReceiptTimeout):
+            module.RuntimeSessionStore(rpc, scope, outbox)
+        assert json.loads((outbox / "pending.json").read_text())["pending"] == [entry]
+    else:
+        store = module.RuntimeSessionStore(rpc, scope, outbox)
+        try:
+            assert store.journal["pending"] == []
+        finally:
+            store.close()
+    assert [request["method"] for request in requests] == ["worker.persist", "worker.persist"]
+    assert [request["params"] for request in requests] == [scope | entry, scope | entry]
+    assert timeouts == [module._worker_rpc_patience_s()] * 2
+
+
 def test_owner_wait_covers_the_persist_budget_plus_one_attempt(tmp_path, monkeypatch):
     """The Kanban submitter is the second clock: if it gave up first, ``_watch_submitter`` would end a
     turn whose persist retry is still inside its budget."""
@@ -191,7 +239,7 @@ def test_owner_wait_covers_the_persist_budget_plus_one_attempt(tmp_path, monkeyp
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HOME", str(tmp_path))
-    from agent.runtime_session_store import OWNER_SILENCE_BUDGET_S, RECEIPT_ATTEMPT_TIMEOUT_S
+    from agent.runtime_session_store import OWNER_SILENCE_BUDGET_S, _worker_rpc_patience_s, worker_owner_wait_s
     from pathlib import Path
     import sys
     import types
@@ -201,11 +249,12 @@ def test_owner_wait_covers_the_persist_budget_plus_one_attempt(tmp_path, monkeyp
     monkeypatch.setitem(sys.modules, "hermes_bootstrap", types.ModuleType("hermes_bootstrap"))
     from hermes_cli.kanban_worker_client import OWNER_WAIT_S
 
-    assert OWNER_WAIT_S >= OWNER_SILENCE_BUDGET_S + RECEIPT_ATTEMPT_TIMEOUT_S
+    assert OWNER_WAIT_S == worker_owner_wait_s()
+    assert OWNER_WAIT_S > OWNER_SILENCE_BUDGET_S + _worker_rpc_patience_s()
 
 
 def test_persist_rides_out_a_290_second_owner_silence(tmp_path, monkeypatch):
-    """Fake clock: every attempt costs the 20 s receipt timeout; the owner answers after 290 s."""
+    """Fake clock: every attempt costs the active receipt timeout; the owner answers after 290 s."""
     import agent.runtime_session_store as module
 
     clock = [0.0]
@@ -217,7 +266,7 @@ def test_persist_rides_out_a_290_second_owner_silence(tmp_path, monkeypatch):
 
         def __call__(self, method, **params):
             self.calls += 1
-            clock[0] += module.RECEIPT_ATTEMPT_TIMEOUT_S
+            clock[0] += module._worker_rpc_patience_s()
             if clock[0] < 290.0:
                 raise TimeoutError("worker_receipt_timeout")
             return {"value": "committed"}
@@ -238,13 +287,13 @@ def test_unanswered_owner_exhausts_within_the_budget_plus_one_attempt(tmp_path, 
     monkeypatch.setattr(module, "_sleep_or_cancel", lambda cancel, delay: clock.__setitem__(0, clock[0] + delay) or False)
 
     def rpc(method, **params):
-        clock[0] += module.RECEIPT_ATTEMPT_TIMEOUT_S
+        clock[0] += module._worker_rpc_patience_s()
         raise TimeoutError("worker_receipt_timeout")
 
     store = make_store(tmp_path, rpc)
     with pytest.raises(TimeoutError):
         store._apply("operation", {})
-    assert module.OWNER_SILENCE_BUDGET_S <= clock[0] <= module.OWNER_SILENCE_BUDGET_S + module.RECEIPT_ATTEMPT_TIMEOUT_S
+    assert module.OWNER_SILENCE_BUDGET_S <= clock[0] <= module.OWNER_SILENCE_BUDGET_S + module._worker_rpc_patience_s()
     assert store.journal["pending"]
 
 

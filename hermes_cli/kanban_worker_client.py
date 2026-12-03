@@ -15,16 +15,16 @@ import sys
 import time
 from typing import Optional
 
+from agent.runtime_session_store import worker_owner_wait_s
+
 # A worker that loses its owner (a dropped socket, a restart, `hermes update` draining it or a new
 # owner still starting) waits for it instead of exiting: the condition is the host's, not the card's,
 # and a failed exit here spends the card's failure budget and lets the owner end the turn. Asking
 # again is safe: ``kanban.run`` is idempotent per attempt and ``prompt.receipt`` is a read.
 # ``OWNER_WAIT_S`` is the longest the owner may stay silent between answers before the worker
-# gives up. It must outlast the worker's persist retry (``OWNER_SILENCE_BUDGET_S`` 420 s plus one 20 s
-# receipt attempt): the turn's ``_watch_submitter`` ties the managed worker's life to this process, so a
-# submitter that quit first would end a turn still inside its budget. Pinned by
-# tests/agent/test_worker_persist_owner_silence_retry.py.
-OWNER_WAIT_S = 440.0
+# gives up. The turn's ``_watch_submitter`` ties the managed worker's life to this process, so use
+# the worker's real receipt deadline and connection allowance when setting the submitter's clock.
+OWNER_WAIT_S = worker_owner_wait_s()
 # Past the board lock wait: the owner's session setup and receipt before and after the write.
 ADMISSION_ANSWER_MARGIN_S = 60.0
 

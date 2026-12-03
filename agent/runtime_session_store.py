@@ -22,7 +22,6 @@ from websockets.exceptions import ConnectionClosed
 
 logger = logging.getLogger(__name__)
 
-RECEIPT_ATTEMPT_TIMEOUT_S = 20.0
 OWNER_SILENCE_BUDGET_S = 420.0
 STARTUP_REPLAY_BUDGET_S = 30.0
 _monotonic = time.monotonic
@@ -65,6 +64,13 @@ _RPC_REPLY_MARGIN_S = 15.0
 def _worker_rpc_patience_s() -> float:
     from persistence_assembly import transcript_write_patience_s
     return transcript_write_patience_s() + _RPC_REPLY_MARGIN_S
+
+
+def worker_owner_wait_s() -> float:
+    """Submitter allowance for the retry window and an in-flight last attempt."""
+    # One dial can use five waits: profile and multiplexer discovery, identity, ticket and WebSocket
+    # open. A pre-send disconnect can cause one more dial. Keep room for both and socket close.
+    return OWNER_SILENCE_BUDGET_S + _worker_rpc_patience_s() + 55.0
 
 
 def apply_row_annotations(messages, annotations):
@@ -192,8 +198,6 @@ class WorkerRPC:
     One connection serves every call (serialized by ``lock``, correlated by id); it is
     discovered, identified and ticketed on connect exactly as each call once was.
     """
-    RECEIPT_ATTEMPT_TIMEOUT_S = RECEIPT_ATTEMPT_TIMEOUT_S
-
     def __init__(self, home):
         self.home = Path(home).resolve()
         self.lock = threading.Lock()
@@ -307,10 +311,10 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
     # The process's async-delegation ledger belongs to the adopted execution, never a reserved child.
     binds_delegation_ledger = True
     # A renewal queues behind the persist retry on ``self.lock`` and can block for the whole owner-silence
-    # budget. The lease must outlive: refresh interval (60) + budget + one receipt attempt + max backoff (8)
-    # + expiry margin (2) + slack (60); tests/agent/test_turn_lease_outage_survival.py enforces it.
+    # budget. The lease includes the submitter allowance plus the refresh interval, backoff, expiry
+    # margin and slack. tests/agent/test_turn_lease_outage_survival.py checks this against the live timers.
     # SessionDB keeps 300 s. The owner accepts 0.1-3600 s, so there is no protocol change.
-    turn_lease_ttl_seconds = 600.0
+    turn_lease_ttl_seconds = 690.0
 
     def __init__(self, rpc, scope, outbox_dir, adopted=None, *, max_bytes=4 * 1024 * 1024):
         self.rpc = rpc
@@ -485,7 +489,12 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                                 entry['operation'], entry['sequence'])
                     raise WorkerPersistenceError('worker_cancelled') from exc
                 if isinstance(exc, WorkerReceiptTimeout):
-                    slowest_unanswered = max(slowest_unanswered or 0.0, now - attempt_started)
+                    unanswered = now - attempt_started
+                    if startup_replay and slowest_unanswered is None:
+                        # A sent request may already be committed. Give one full exact replay room
+                        # after observing the first reply deadline, including its connection setup.
+                        budget = max(budget, elapsed + unanswered + _RECOVERY_REDIAL_PAUSE_S)
+                    slowest_unanswered = max(slowest_unanswered or 0.0, unanswered)
                 retryable = (self._owner_unreachable(exc) if slowest_unanswered is not None
                              else _retryable_persistence_error(exc))
                 if not retryable:

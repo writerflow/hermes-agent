@@ -41,7 +41,7 @@ def test_budget_exhaustion_fails_the_renewal_and_interrupts_the_turn_once(tmp_pa
     monkeypatch.setattr(store_module, "_sleep_or_cancel", lambda cancel, delay: clock.__setitem__(0, clock[0] + delay) or False)
 
     def rpc(method, **params):
-        clock[0] += store_module.RECEIPT_ATTEMPT_TIMEOUT_S
+        clock[0] += store_module._worker_rpc_patience_s()
         raise TimeoutError("worker_receipt_timeout")
 
     store = store_module.RuntimeSessionStore(rpc, SCOPE, tmp_path)
@@ -112,8 +112,7 @@ def test_renewal_queued_behind_a_persist_retry_keeps_the_turn(owner, tmp_path, m
 
     budget, attempt, interval, silence = 8.0, 1.0, 0.2, 3.0
     monkeypatch.setattr(store_module, "OWNER_SILENCE_BUDGET_S", budget)
-    monkeypatch.setattr(store_module, "RECEIPT_ATTEMPT_TIMEOUT_S", attempt)
-    monkeypatch.setattr(store_module.WorkerRPC, "RECEIPT_ATTEMPT_TIMEOUT_S", attempt)
+    monkeypatch.setattr(store_module, "_worker_rpc_patience_s", lambda: attempt)
     monkeypatch.setattr(lease_module, "LEASE_TTL_SECONDS", 4.0)  # stands in for SessionDB's 300 s
     # The coupling invariant at test scale: interval + budget + attempt + max backoff (8) + margin + slack.
     monkeypatch.setattr(store_module.RuntimeSessionStore, "turn_lease_ttl_seconds",
