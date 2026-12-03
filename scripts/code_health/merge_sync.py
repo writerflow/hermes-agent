@@ -87,25 +87,31 @@ class MergeSync:
                           origins: dict[str, set[str]]) -> set[str]:
         if not renames:
             return set()
-        paths = set(renames) | set(renames.values())
+        sources = {source for destination in renames for source in origins.get(destination, ())}
+        paths = set(renames) | sources
         fork = gitio.tree_entries(repo, self.fork, paths)
         target = gitio.tree_entries(repo, self.base, paths)
-        sources = set(renames.values())
         upstream = gitio.tree_entries(repo, self.upstream, sources)
-        generated = gitio.generated_files(repo, self.upstream, strict=True)
+        aliases = {source for source in gitio.generated_files(repo, self.upstream, strict=True)
+                   if source in upstream and upstream[source][:2] in _REGULAR_BLOBS}
+        stable_fork_sources = {
+            source for source in sources
+            if source in fork and fork[source][:2] in _REGULAR_BLOBS and target.get(source) == fork[source]
+        }
         verified = {
-            destination: source for destination, source in renames.items()
-            if origins.get(destination) == {source}
+            destination: origins[destination] for destination, source in renames.items()
+            if source in origins.get(destination, ())
             and moves.original(destination) == source
-            and source in fork and fork[source][:2] in _REGULAR_BLOBS
-            and target.get(source) == fork[source]
             and destination not in fork and destination not in target
-            and (source not in upstream or source in generated and upstream[source][:2] in _REGULAR_BLOBS)
+            and origins[destination] <= stable_fork_sources
+            and (source not in upstream or source in aliases)
+            and origins[destination] - {source} <= aliases
         }
         for commit in (self.integration, *self.repairs, self.evaluated):
-            entries = gitio.tree_entries(repo, commit, set(verified.values()))
-            verified = {destination: source for destination, source in verified.items()
-                        if entries.get(source) == upstream.get(source)}
+            tracked_origins = {source for candidates in verified.values() for source in candidates}
+            entries = gitio.tree_entries(repo, commit, tracked_origins)
+            verified = {destination: candidates for destination, candidates in verified.items()
+                        if all(entries.get(source) == upstream.get(source) for source in candidates)}
         return set(verified)
 
     def inherited_findings(self, repo: Path, ruff: list[str], changes: list[gitio.Change],

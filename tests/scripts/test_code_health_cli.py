@@ -577,7 +577,9 @@ def test_merge_sync_blocks_an_independently_changed_target(tmp_path):
 
 
 @pytest.mark.parametrize("case", ["declared", "undeclared", "ambiguous", "destination-repaired",
-                                 "origin-restored", "target-changed", "live-copy", "hidden-move"])
+                                 "origin-restored", "target-changed", "live-copy", "hidden-move",
+                                 "generated-secondary", "generated-secondary-repaired",
+                                 "undeclared-secondary", "deleted-secondary", "target-secondary-changed"])
 def test_merge_sync_requires_proof_for_an_upstream_rename(tmp_path, case):
     repo = _engine_repo(tmp_path)
     old = "pkg/original.py"
@@ -588,17 +590,25 @@ def test_merge_sync_requires_proof_for_an_upstream_rename(tmp_path, case):
     moves = {"pkg.original": "pkg.renamed"}
     if case == "undeclared":
         moves.clear()
-    if case == "ambiguous":
+    if case == "ambiguous" or "secondary" in case:
         originals["pkg/second.py"] = clean
-        moves = {"pkg.second": "pkg.renamed", **moves}
+        moves["pkg.second"] = "pkg.renamed"
     common = _commit(repo, originals)
     fork = _commit(repo, {"pkg/fork.py": "pass\n"})
     _git(repo, "checkout", "-q", "-b", "upstream", common)
-    upstream = _commit(repo, {
+    upstream_files = {
         old: _SWALLOW if case == "live-copy" else None,
         new: moved,
         "hermes_agent/compat/moves.py": f"MOVES = {moves!r}\n",
-    })
+    }
+    secondary_stub = "from pkg.renamed import original\n"
+    if "secondary" in case:
+        upstream_files["pkg/second.py"] = secondary_stub if case != "deleted-secondary" else None
+        if case not in {"undeclared-secondary", "deleted-secondary"}:
+            attrs = (repo / ".gitattributes").read_text(encoding="utf-8")
+            upstream_files[".gitattributes"] = attrs.replace(
+                "# END shims", "/pkg/second.py linguist-generated=true\n# END shims")
+    upstream = _commit(repo, upstream_files)
     _git(repo, "checkout", "-q", "-b", "sync", fork)
     _git(repo, "merge", "--no-ff", "--no-edit", upstream)
     merge = _git(repo, "rev-parse", "HEAD")
@@ -615,15 +625,21 @@ def test_merge_sync_requires_proof_for_an_upstream_rename(tmp_path, case):
             old: clean,
             "hermes_agent/compat/moves.py": "MOVES = {}\n",
         })
+    if case == "generated-secondary-repaired":
+        _commit(repo, {"pkg/second.py": "# repair\n"})
+        head = _commit(repo, {"pkg/second.py": secondary_stub})
     if case == "target-changed":
         _git(repo, "checkout", "-q", "-b", "target", fork)
         target = _commit(repo, {old: clean.replace("1", "2")})
+    if case == "target-secondary-changed":
+        _git(repo, "checkout", "-q", "-b", "target", fork)
+        target = _commit(repo, {"pkg/second.py": clean.replace("1", "2")})
 
     invocation = _sync_invocation(repo, fork, upstream, merge, target, head)
     assert _check(repo, *invocation[:6]).returncode == 1
     result = _check(repo, *invocation)
     blocking, inherited = result.stdout.split("Inherited from upstream", 1)
-    if case == "declared":
+    if case in {"declared", "generated-secondary"}:
         assert result.returncode == 0, result.stdout + result.stderr
         assert f"{new}:" in inherited
     else:
