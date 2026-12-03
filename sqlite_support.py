@@ -824,6 +824,7 @@ def open_db(
     check_same_thread: bool = True,
     wal_lock_retries: int = 1,
     initialize: Callable[[sqlite3.Connection], None] | None = None,
+    connect_fn: Callable[..., sqlite3.Connection] | None = None,
 ) -> sqlite3.Connection:
     """Open ``path`` (parent created), apply the PRAGMA set, run ``initialize``; closed if anything raises.
 
@@ -837,7 +838,8 @@ def open_db(
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     # Resolved at call time: fd-leak tests patch ``sqlite3.connect`` through the caller's module.
-    conn = sqlite3.connect(path, timeout=busy_timeout_ms / 1000, check_same_thread=check_same_thread)
+    opener = sqlite3.connect if connect_fn is None else connect_fn
+    conn = opener(path, timeout=busy_timeout_ms / 1000, check_same_thread=check_same_thread)
     try:
         conn.row_factory = row_factory
         conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")

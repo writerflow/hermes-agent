@@ -168,6 +168,37 @@ class TrackedConnection(_TrackingMixin, sqlite3.Connection):
     places, some via ``contextlib.closing``, so counting closes by hand is unreliable)."""
 
 
+@contextlib.contextmanager
+def scoped_authorizer(conn: sqlite3.Connection, policy):
+    """Apply a stricter SQLite policy for the caller's exclusive connection scope."""
+    if not isinstance(conn, _TrackingMixin) or conn._hermes_tracked_path is None:
+        raise sqlite3.DatabaseError("SQLite authorization denied: connection is not tracked")
+    if conn._hermes_authorizer_locked:
+        raise sqlite3.DatabaseError("SQLite authorization denied: scoped policy is active")
+    previous = conn._hermes_authorizer_callback
+
+    def authorize(*args):
+        decision = policy(*args)
+        if decision == sqlite3.SQLITE_DENY or previous is None:
+            return decision
+        prior = previous(*args)
+        if decision == sqlite3.SQLITE_OK or prior != sqlite3.SQLITE_OK:
+            return prior
+        return decision
+
+    sqlite3.Connection.set_authorizer(conn, authorize)
+    conn._hermes_authorizer_callback = authorize
+    conn._hermes_authorizer_locked = True
+    try:
+        yield
+    finally:
+        try:
+            sqlite3.Connection.set_authorizer(conn, previous)
+        finally:
+            conn._hermes_authorizer_callback = previous
+            conn._hermes_authorizer_locked = False
+
+
 _tracked_factory_cache: dict[type, type] = {}
 
 

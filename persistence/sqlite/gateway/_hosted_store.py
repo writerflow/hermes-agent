@@ -13,6 +13,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Callable, TypeVar
 
+from hermes_cli.sqlite_safe_read import connect_tracked
 from persistence import PermanentStoreError, StoreContention
 from persistence.gateway.hosted_rooms import HostedPlacement
 from session_rules.hosted_rooms import _JOURNAL_MODE_LOCK_RETRIES
@@ -73,7 +74,7 @@ def _connect_shared(path: Path, steps: tuple[SchemaStep, ...]) -> sqlite3.Connec
     """The write connection: WAL, foreign keys, 10 s busy wait, then each step that is not current in its own ``BEGIN IMMEDIATE``."""
     return open_db(path, db_label="shared-state.db (hosted_rooms)", busy_timeout_ms=int(HOSTED_PATIENCE_S * 1000),
                    foreign_keys=True, wal_lock_retries=_JOURNAL_MODE_LOCK_RETRIES,
-                   initialize=lambda conn: _run_steps(conn, path, steps))
+                   initialize=lambda conn: _run_steps(conn, path, steps), connect_fn=connect_tracked)
 
 
 def _open_reader(path: Path) -> sqlite3.Connection:

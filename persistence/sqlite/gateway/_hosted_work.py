@@ -11,6 +11,7 @@ import sqlite3
 from typing import Any
 
 from persistence.gateway.hosted_rooms import AuthorityHistoryError, DriverStateError
+from persistence.sqlite.gateway._hosted_work_sql import authorize_hosted_work, install_work_trigger
 from session_rules.hosted_rooms import (
     INVALID_TABLE, LIMITATIONS, MAX_AUTHORITY_SPANS, MAX_BYTES, MAX_RECEIPTS, MAX_STORE_BYTES, MAX_STORE_ROWS,
     MAX_TASKS, PENDING_TABLE, SOURCE_TABLE, TARGET_TABLE, _RECEIPT_FIELDS, _TASK_FIELDS, AuthoritySpan,
@@ -39,7 +40,7 @@ def row_size_sql(table, prefix=""):
 
 def usage_sql(tables):
     return (" + ".join(f"(SELECT COALESCE(SUM({row_size_sql(t)}),0) FROM {t})" for t in tables),
-            " + ".join(f"(SELECT COUNT(*) FROM {t})" for t in tables))
+            " + ".join(f"(SELECT COUNT(*) FROM main.{t})" for t in tables))
 
 
 # The schema step under its own savepoint; the caller's transaction is always open here.
@@ -58,32 +59,40 @@ def initialize(conn):
 # Creates the work-record tables, rebuilds a table that predates the producer columns, then installs the triggers.
 def _initialize_locked(conn):
     tables = (SOURCE_TABLE, PENDING_TABLE)
+    legacy_triggers = []
     # Orphans are opaque evidence, not snapshots. No FK or producer can honestly
     # be supplied for them. Preserve every original column and forbid mutation.
-    conn.execute(f"""CREATE TABLE IF NOT EXISTS {INVALID_TABLE} (
-        evidence_id INTEGER PRIMARY KEY, source_table TEXT NOT NULL,
-        room_id TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL, record_json TEXT NOT NULL,
-        target_install_id TEXT, route_generation TEXT, status TEXT,
-        disposition TEXT NOT NULL CHECK(disposition='invalid'))""")
+    with authorize_hosted_work(conn):
+        conn.execute(f"""CREATE TABLE IF NOT EXISTS {INVALID_TABLE} (
+            evidence_id INTEGER PRIMARY KEY, source_table TEXT NOT NULL,
+            room_id TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL, record_json TEXT NOT NULL,
+            target_install_id TEXT, route_generation TEXT, status TEXT,
+            disposition TEXT NOT NULL CHECK(disposition='invalid'))""")
     for table in tables:
         pending = table == PENDING_TABLE
         parent = "hosted_room_replicas" if table == TARGET_TABLE else "hosted_rooms"
-        columns = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
-        legacy = bool(columns) and "producer_gateway_id" not in columns
-        # Preserve surrounding cleanup triggers by recreating the same table name
-        # inside this transaction, rather than renaming its referents.
-        rows = conn.execute(f"SELECT * FROM {table}").fetchall() if legacy else []
-        triggers = conn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND tbl_name=?", (table,)).fetchall() if legacy else []
-        if legacy:
-            conn.execute(f"DROP TABLE {table}")
-        extra = "target_install_id TEXT NOT NULL, route_generation TEXT NOT NULL, status TEXT NOT NULL," if pending else ""
-        key = ",target_install_id" if pending else ""
-        conn.execute(f"""CREATE TABLE IF NOT EXISTS {table} (
-            room_id TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL, record_json TEXT NOT NULL,
-            producer_gateway_id TEXT NOT NULL, producer_epoch INTEGER NOT NULL,
-            disposition TEXT NOT NULL CHECK(disposition IN ('current','superseded_authority','historical','invalid')),
-            {extra} PRIMARY KEY(room_id,producer_gateway_id,producer_epoch{key}),
-            FOREIGN KEY(room_id) REFERENCES {parent}(room_id) ON DELETE CASCADE)""")
+        with authorize_hosted_work(conn):
+            columns = {r["name"] for r in conn.execute(f"PRAGMA main.table_info({table})")}
+            legacy = bool(columns) and "producer_gateway_id" not in columns
+            # Preserve surrounding cleanup triggers by recreating the same table name
+            # inside this transaction, rather than renaming its referents.
+            rows = conn.execute(f"SELECT * FROM {table}").fetchall() if legacy else []
+            if legacy:
+                legacy_triggers.extend(
+                    (table, row["name"], row["sql"])
+                    for row in conn.execute("SELECT name, sql FROM main.sqlite_schema WHERE type='trigger' AND tbl_name=?",
+                                            (table,)).fetchall()
+                )
+            if legacy:
+                conn.execute(f"DROP TABLE {table}")
+            extra = "target_install_id TEXT NOT NULL, route_generation TEXT NOT NULL, status TEXT NOT NULL," if pending else ""
+            key = ",target_install_id" if pending else ""
+            conn.execute(f"""CREATE TABLE IF NOT EXISTS {table} (
+                room_id TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL, record_json TEXT NOT NULL,
+                producer_gateway_id TEXT NOT NULL, producer_epoch INTEGER NOT NULL,
+                disposition TEXT NOT NULL CHECK(disposition IN ('current','superseded_authority','historical','invalid')),
+                {extra} PRIMARY KEY(room_id,producer_gateway_id,producer_epoch{key}),
+                FOREIGN KEY(room_id) REFERENCES {parent}(room_id) ON DELETE CASCADE)""")
         for row in rows:
             if not conn.execute(f"SELECT 1 FROM {parent} WHERE room_id=?", (row["room_id"],)).fetchone():
                 fields = ["source_table", "room_id", "revision", "digest", "record_json", "disposition"]
@@ -91,7 +100,8 @@ def _initialize_locked(conn):
                 if pending:
                     fields += ["target_install_id", "route_generation", "status"]
                     values += [row[k] for k in fields[-3:]]
-                conn.execute(f"INSERT INTO {INVALID_TABLE} ({','.join(fields)}) VALUES ({','.join('?' for _ in fields)})", values)
+                with authorize_hosted_work(conn):
+                    conn.execute(f"INSERT INTO {INVALID_TABLE} ({','.join(fields)}) VALUES ({','.join('?' for _ in fields)})", values)
                 continue
             producer, epoch, disposition = "", 0, "invalid"
             try:
@@ -108,9 +118,12 @@ def _initialize_locked(conn):
                 fields += ["target_install_id", "route_generation", "status"]
                 values += [row[k] for k in fields[-3:]]
             values[6] = scope_disposition(conn, table, dict(zip(fields, values)))
-            conn.execute(f"INSERT INTO {table} ({','.join(fields)}) VALUES ({','.join('?' for _ in fields)})", values)
-        for trigger in triggers:
-            conn.execute(trigger[0])
+            with authorize_hosted_work(conn):
+                conn.execute(f"INSERT INTO {table} ({','.join(fields)}) VALUES ({','.join('?' for _ in fields)})", values)
+    # Validate only after both target tables have their final layout: a
+    # retained cleanup trigger can reference the other work-record table.
+    for table, name, statement in legacy_triggers:
+        install_work_trigger(conn, table, name, statement)
     _guards(conn, tables)
     _invalid_guards(conn)
     # Ordinary initialization owns schema/guards only. Each consuming operation
@@ -142,46 +155,53 @@ def _guards(conn, tables):
                         if operation == "INSERT" else row_size_sql(table, "OLD."))
             new_size = row_size_sql(table, "NEW.")
             old_count = f"(SELECT COUNT(*) FROM {table} WHERE {key})" if operation == "INSERT" else "1"
-            conn.execute(f"DROP TRIGGER IF EXISTS trg_{table}_budget_v2_{operation.lower()}")
-            conn.execute(f"DROP TRIGGER IF EXISTS trg_{table}_budget_v3_{operation.lower()}")
-            conn.execute(f"DROP TRIGGER IF EXISTS trg_{table}_budget_v4_{operation.lower()}")
-            conn.execute(f"""CREATE TRIGGER trg_{table}_budget_v4_{operation.lower()}
+            name = f"trg_{table}_budget_v4_{operation.lower()}"
+            with authorize_hosted_work(conn):
+                conn.execute(f"DROP TRIGGER IF EXISTS trg_{table}_budget_v2_{operation.lower()}")
+                conn.execute(f"DROP TRIGGER IF EXISTS trg_{table}_budget_v3_{operation.lower()}")
+                conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+            install_work_trigger(conn, table, name, f"""CREATE TRIGGER {name}
                 BEFORE {operation} ON {table} WHEN (
                     (({new_size})>({old_size}) AND ({total})-({old_size})+({new_size})>{MAX_STORE_BYTES})
                     OR ({old_count}=0 AND ({total}>{MAX_STORE_BYTES} OR {count}+1>{MAX_STORE_ROWS})))
                 BEGIN SELECT RAISE(ABORT, 'work record storage is full'); END""")
-        conn.execute(f"""CREATE TRIGGER IF NOT EXISTS trg_{table}_immutable_v2
+        name = f"trg_{table}_immutable_v2"
+        install_work_trigger(conn, table, name, f"""CREATE TRIGGER IF NOT EXISTS {name}
             BEFORE UPDATE ON {table} WHEN
                 NEW.room_id!=OLD.room_id OR NEW.producer_gateway_id!=OLD.producer_gateway_id
                 OR NEW.producer_epoch!=OLD.producer_epoch
                 OR (OLD.disposition!='current' AND (NEW.record_json!=OLD.record_json OR NEW.revision!=OLD.revision
                     OR NEW.digest!=OLD.digest OR NEW.disposition!=OLD.disposition))
             BEGIN SELECT RAISE(ABORT, 'historical work record is immutable'); END""")
-        conn.execute(f"""CREATE TRIGGER IF NOT EXISTS trg_{table}_delete_v2 BEFORE DELETE ON {table}
+        name = f"trg_{table}_delete_v2"
+        install_work_trigger(conn, table, name, f"""CREATE TRIGGER IF NOT EXISTS {name} BEFORE DELETE ON {table}
             WHEN OLD.disposition!='current' AND EXISTS (SELECT 1 FROM hosted_rooms
                 WHERE room_id=OLD.room_id AND disbanded_at IS NULL)
             BEGIN SELECT RAISE(ABORT, 'historical work record is immutable'); END""")
         # INSERT OR REPLACE performs a delete internally. Refuse it before the
         # uniqueness conflict can remove an immutable snapshot.
         extra = " AND p.target_install_id=NEW.target_install_id" if table == PENDING_TABLE else ""
-        conn.execute(f"""CREATE TRIGGER IF NOT EXISTS trg_{table}_replace_v2
+        name = f"trg_{table}_replace_v2"
+        install_work_trigger(conn, table, name, f"""CREATE TRIGGER IF NOT EXISTS {name}
             BEFORE INSERT ON {table} WHEN EXISTS (SELECT 1 FROM {table} p WHERE p.room_id=NEW.room_id
                 AND p.producer_gateway_id=NEW.producer_gateway_id AND p.producer_epoch=NEW.producer_epoch
                 {extra} AND p.disposition!='current')
             BEGIN SELECT RAISE(ABORT, 'historical work record is immutable'); END""")
-    conn.execute(f"""CREATE TRIGGER IF NOT EXISTS trg_work_pending_outcome_v2 BEFORE UPDATE ON {PENDING_TABLE}
+    install_work_trigger(conn, PENDING_TABLE, "trg_work_pending_outcome_v2",
+                         f"""CREATE TRIGGER IF NOT EXISTS trg_work_pending_outcome_v2 BEFORE UPDATE ON {PENDING_TABLE}
         WHEN OLD.disposition!='current' AND (NEW.status!=OLD.status OR NEW.route_generation!=OLD.route_generation
             OR NEW.target_install_id!=OLD.target_install_id)
         BEGIN SELECT RAISE(ABORT, 'historical delivery outcome is immutable'); END""")
     # A raw authority update by an older owner must also freeze old evidence.
-    conn.execute(f"""CREATE TRIGGER IF NOT EXISTS trg_work_authority_transition_v2
+    install_work_trigger(conn, "hosted_rooms", "trg_work_authority_transition_v2",
+                         f"""CREATE TRIGGER IF NOT EXISTS trg_work_authority_transition_v2
         AFTER UPDATE OF authority_gateway_id,authority_epoch ON hosted_rooms BEGIN
         UPDATE {SOURCE_TABLE} SET disposition='historical' WHERE room_id=NEW.room_id AND disposition='current'
             AND (producer_gateway_id!=NEW.authority_gateway_id OR producer_epoch!=NEW.authority_epoch);
         UPDATE {PENDING_TABLE} SET disposition=CASE WHEN status='acked' THEN 'historical' ELSE 'superseded_authority' END
             WHERE room_id=NEW.room_id AND disposition='current'
             AND (producer_gateway_id!=NEW.authority_gateway_id OR producer_epoch!=NEW.authority_epoch);
-        END""")
+        END""", update_columns=("authority_gateway_id", "authority_epoch"))
 
 
 def validate_stored_locked(conn, table, row):
@@ -199,7 +219,8 @@ def validate_stored_locked(conn, table, row):
             where = " AND ".join(f'"{k}" IS ?' for k in fields)
             conn.execute("SAVEPOINT work_record_invalidate")
             try:
-                conn.execute(f"UPDATE {table} SET disposition='invalid' WHERE {where}", [row[k] for k in fields])
+                with authorize_hosted_work(conn):
+                    conn.execute(f"UPDATE {table} SET disposition='invalid' WHERE {where}", [row[k] for k in fields])
             except BaseException:
                 conn.execute("ROLLBACK TO work_record_invalidate")
                 conn.execute("RELEASE work_record_invalidate")
@@ -220,8 +241,9 @@ def save_locked(conn, table, record, *, target_install_id=None, route_generation
         keys += ["target_install_id"]
     _budget(conn, table, dict(zip(fields, values)))
     updates = ','.join(f'{k}=excluded.{k}' for k in fields if k not in keys)
-    conn.execute(f"INSERT INTO {table} ({','.join(fields)}) VALUES ({','.join('?' for _ in fields)}) "
-                 f"ON CONFLICT({','.join(keys)}) DO UPDATE SET {updates}", values)
+    with authorize_hosted_work(conn):
+        conn.execute(f"INSERT INTO {table} ({','.join(fields)}) VALUES ({','.join('?' for _ in fields)}) "
+                     f"ON CONFLICT({','.join(keys)}) DO UPDATE SET {updates}", values)
 
 
 # Refuses every insert, update and delete on the invalid-evidence table.
@@ -229,7 +251,8 @@ def _invalid_guards(conn):
     # There is no reviewed retirement grant in this runtime. Opaque evidence
     # cannot acquire a first-writer owner or be reclaimed by an ordinary writer.
     for operation in ("INSERT", "UPDATE", "DELETE"):
-        conn.execute(f"""CREATE TRIGGER IF NOT EXISTS trg_work_invalid_{operation.lower()}
+        name = f"trg_work_invalid_{operation.lower()}"
+        install_work_trigger(conn, INVALID_TABLE, name, f"""CREATE TRIGGER IF NOT EXISTS {name}
             BEFORE {operation} ON {INVALID_TABLE}
             BEGIN SELECT RAISE(ABORT, 'invalid work evidence is immutable'); END""")
 
@@ -312,15 +335,16 @@ def source_prefix_locked(conn, room_id, authority, seq):
 # Refuses a write that would push the work-record tables past their byte or row budget.
 def _budget(conn, table, proposed):
     total_sql, count_sql = usage_sql((SOURCE_TABLE, PENDING_TABLE, INVALID_TABLE))
-    total, count = conn.execute(f"SELECT {total_sql}, {count_sql}").fetchone()
-    keys = ["room_id", "producer_gateway_id", "producer_epoch"]
-    if table == PENDING_TABLE:
-        keys.append("target_install_id")
-    where = " AND ".join(f"{k}=?" for k in keys)
-    old = conn.execute(f"SELECT {row_size_sql(table)} FROM {table} WHERE {where}",
-                       [proposed[k] for k in keys]).fetchone()
-    size = conn.execute(f"SELECT {row_size_sql(table)} FROM (SELECT "
-                        + ",".join(f"? AS {k}" for k in proposed) + ")", tuple(proposed.values())).fetchone()[0]
+    with authorize_hosted_work(conn):
+        total, count = conn.execute(f"SELECT {total_sql}, {count_sql}").fetchone()
+        keys = ["room_id", "producer_gateway_id", "producer_epoch"]
+        if table == PENDING_TABLE:
+            keys.append("target_install_id")
+        where = " AND ".join(f"{k}=?" for k in keys)
+        old = conn.execute(f"SELECT {row_size_sql(table)} FROM {table} WHERE {where}",
+                           [proposed[k] for k in keys]).fetchone()
+        size = conn.execute(f"SELECT {row_size_sql(table)} FROM (SELECT "
+                            + ",".join(f"? AS {k}" for k in proposed) + ")", tuple(proposed.values())).fetchone()[0]
     if total - (old[0] if old else 0) + size > MAX_STORE_BYTES or count - bool(old) + 1 > MAX_STORE_ROWS:
         raise WorkRecordCapacityError("work record storage is full")
 
@@ -329,8 +353,9 @@ def _budget(conn, table, proposed):
 def history_anchor(conn, table: str, room_id: str, seq: int) -> str:
     if seq == 0:
         return digest([])
-    row = conn.execute(f"""SELECT seq,event_id,kind,actor_json,authority_epoch,payload_json,created_at
-        FROM {table} WHERE room_id=? AND seq=?""", (room_id, seq)).fetchone()
+    with authorize_hosted_work(conn):
+        row = conn.execute(f"""SELECT seq,event_id,kind,actor_json,authority_epoch,payload_json,created_at
+            FROM {table} WHERE room_id=? AND seq=?""", (room_id, seq)).fetchone()
     if row is None:
         raise WorkRecordPrefixError("work record history prefix is unavailable")
     return digest([row["seq"], row["event_id"], row["kind"], json.loads(row["actor_json"]),
@@ -352,10 +377,11 @@ def _capture_tasks(conn, room_id):
         status,execution_generation,cancel_generation,settlement_id,cancel_id
         FROM hosted_room_driver_tasks AS t WHERE room_id=?""" + task_filter + " ORDER BY task_id LIMIT ?",
         (room_id, MAX_TASKS + 1)).fetchall()
-    receipts = [dict(row) for row in conn.execute(
-        f"SELECT {','.join(sorted(_RECEIPT_FIELDS))} FROM hosted_room_remote_runs AS t WHERE room_id=?"
-        + (f" AND {published}" if published else "") + " ORDER BY task_id,execution_generation,member_id LIMIT ?",
-        (room_id, MAX_RECEIPTS + 1))]
+    with authorize_hosted_work(conn):
+        receipts = [dict(row) for row in conn.execute(
+            f"SELECT {','.join(sorted(_RECEIPT_FIELDS))} FROM hosted_room_remote_runs AS t WHERE room_id=?"
+            + (f" AND {published}" if published else "") + " ORDER BY task_id,execution_generation,member_id LIMIT ?",
+            (room_id, MAX_RECEIPTS + 1))]
     if len(rows) > MAX_TASKS or len(receipts) > MAX_RECEIPTS:
         return [], [], "bounds_exceeded"
     tasks = []

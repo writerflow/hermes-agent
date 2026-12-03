@@ -811,3 +811,34 @@ def test_inventory_is_deterministic(tmp_path):
     assert [(row["path"], row["sink_ordinal"]) for row in first["inventory"]] == [
         ("app/a.py", 1), ("app/z.py", 1),
     ]
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    ("with authorize_hosted_work(conn):\n    conn.execute(sql).fetchall()", []),
+    ("conn.execute(sql)", ["unresolved-sql"]),
+    ("with authorize_hosted_work(other):\n    conn.execute(sql)", ["unresolved-sql"]),
+    ("with authorize_hosted_work(conn):\n    other.execute(sql)", ["unresolved-sql"]),
+    ("with other_guard(conn):\n    conn.execute(sql)", ["unresolved-sql"]),
+    ("authorize_hosted_work = other_guard\nwith authorize_hosted_work(conn):\n    conn.execute(sql)", ["unresolved-sql"]),
+    ("with authorize_hosted_work(conn):\n    conn = other\n    conn.execute(sql)", ["unresolved-sql"]),
+    ("with authorize_hosted_work(conn):\n    run = conn.execute\n    run(sql)", ["unresolved-sql"]),
+    ("with authorize_hosted_work(conn):\n    send(conn)\n    conn.execute(sql)", ["unresolved-sql"]),
+    ("with authorize_hosted_work(conn):\n    run = lambda: conn.execute(sql).fetchall()", ["unresolved-sql"]),
+    ("with authorize_hosted_work(conn):\n    rows = (conn.execute(sql).fetchall() for sql in statements)", ["unresolved-sql"]),
+    ("with authorize_hosted_work(conn):\n    conn.execute('DELETE FROM tasks')", ["unallowlisted-writer"]),
+])
+def test_hosted_guard_census_requires_the_genuine_lexical_receiver(tmp_path, body, expected):
+    repo = _repo(tmp_path, {
+        "app/kanban_hosted.py": (
+            "from persistence.sqlite.gateway._hosted_work_sql import authorize_hosted_work\n"
+            "def write(conn, other, sql):\n"
+            + "\n".join(f"    {line}" for line in body.splitlines()) + "\n"
+        ),
+        "persistence/sqlite/gateway/_hosted_work_sql.py": "def authorize_hosted_work(conn): ...\n",
+    })
+    result, report = _run(repo)
+    assert result.returncode == int(bool(expected))
+    assert [p["kind"] for p in report["problems"]] == expected
+    assert [i["effects"] for i in report["inventory"]] == (
+        [["tasks.delete"]] if expected == ["unallowlisted-writer"] else []
+    )

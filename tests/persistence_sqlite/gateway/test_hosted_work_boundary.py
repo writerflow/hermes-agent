@@ -1,0 +1,148 @@
+"""Real SQLite checks for the hosted evidence SQL boundary."""
+
+from __future__ import annotations
+
+from contextlib import closing, nullcontext
+import json
+import sqlite3
+
+import pytest
+
+from hermes_cli.sqlite_safe_read import connect_tracked
+from persistence.gateway.hosted_rooms import HostedTaskIdentity
+from persistence.sqlite.gateway import _hosted_work as work
+from persistence_assembly import open_persistence, profile_scope
+from session_rules.hosted_rooms import INVALID_TABLE, PENDING_TABLE, SOURCE_TABLE
+
+
+def _scope(conn):
+    # The unguarded baseline must reach SQLite, even before the scope exists.
+    return getattr(work, "authorize_hosted_work", nullcontext)(conn)
+
+
+@pytest.fixture
+def conn(tmp_path):
+    with closing(connect_tracked(tmp_path / "state.db")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("CREATE TABLE tasks (id INTEGER)")
+        conn.execute("INSERT INTO tasks VALUES (1)")
+        conn.execute("CREATE TABLE hosted_rooms (room_id TEXT PRIMARY KEY, authority_gateway_id TEXT, "
+                     "authority_epoch INTEGER, disbanded_at INTEGER)")
+        conn.execute("INSERT INTO hosted_rooms VALUES ('room', 'owner', 1, NULL)")
+        conn.commit()
+        yield conn
+
+
+@pytest.mark.parametrize("statement", [
+    "UPDATE tasks SET id = ?",
+    "SELECT id FROM tasks",
+    "ATTACH DATABASE ':memory:' AS linked",
+    "CREATE TEMP TABLE hidden (id INTEGER)",
+    "PRAGMA writable_schema=ON",
+    "CREATE TRIGGER direct AFTER UPDATE ON hosted_rooms BEGIN SELECT 1; END",
+    "COMMIT",
+    "ROLLBACK",
+])
+def test_evidence_scope_denies_external_objects_and_outer_transaction_control(conn, statement):
+    params = (2,) if "?" in statement else ()
+    if statement.startswith("UPDATE"):
+        conn.execute(statement, (1,))
+        conn.commit()
+    conn.execute("BEGIN")
+    with _scope(conn), pytest.raises(sqlite3.DatabaseError) as denied:
+        conn.execute(statement, params)
+    assert denied.value.sqlite_errorcode == sqlite3.SQLITE_AUTH
+    assert conn.in_transaction
+    assert conn.execute("SELECT id FROM tasks").fetchone()[0] == 1
+    conn.rollback()
+
+
+def test_evidence_scope_preserves_prior_ignore_and_restores_exact_callback(conn):
+    def prior(action, table, column, _schema, _source):
+        if action == sqlite3.SQLITE_READ and (table, column) == ("hosted_rooms", "authority_gateway_id"):
+            return sqlite3.SQLITE_IGNORE
+        return sqlite3.SQLITE_OK
+
+    conn.set_authorizer(prior)
+    conn.execute("BEGIN")
+    with _scope(conn):
+        assert conn.execute("SELECT authority_gateway_id FROM hosted_rooms").fetchone()[0] is None
+        with pytest.raises(sqlite3.DatabaseError):
+            conn.execute("DELETE FROM tasks")
+    assert conn.in_transaction
+    assert conn._hermes_authorizer_callback is prior
+    assert conn.execute("SELECT authority_gateway_id FROM hosted_rooms").fetchone()[0] is None
+    conn.execute("DELETE FROM tasks")
+    conn.rollback()
+    assert conn.execute("SELECT id FROM tasks").fetchone()[0] == 1
+
+
+def _seed_legacy(conn, body):
+    conn.execute(f"CREATE TABLE {SOURCE_TABLE} (room_id TEXT PRIMARY KEY, revision INTEGER, "
+                 "digest TEXT, record_json TEXT)")
+    conn.execute(f"INSERT INTO {SOURCE_TABLE} VALUES ('room', 1, 'old', 'opaque old bytes')")
+    conn.execute(body)
+    old = conn.execute("SELECT sql FROM sqlite_master WHERE name='legacy_cleanup'").fetchone()[0]
+    conn.commit()
+    conn.execute("BEGIN")
+    return old
+
+
+@pytest.mark.parametrize("header,body", [
+    ("AFTER INSERT", "UPDATE tasks SET id=99"),
+    ("AFTER UPDATE OF no_such_column", "SELECT 1"),
+])
+def test_unproved_legacy_trigger_preserves_old_schema_and_rows(conn, header, body):
+    original = _seed_legacy(
+        conn, f"CREATE TRIGGER legacy_cleanup {header} ON {SOURCE_TABLE} BEGIN {body}; END",
+    )
+    with pytest.raises((sqlite3.DatabaseError, work.WorkRecordError)):
+        work.initialize(conn)
+    assert conn.in_transaction
+    assert conn.execute(f"SELECT * FROM {SOURCE_TABLE}").fetchone()[:] == ("room", 1, "old", "opaque old bytes")
+    assert conn.execute("SELECT sql FROM sqlite_master WHERE name='legacy_cleanup'").fetchone()[0] == original
+    assert conn.execute("SELECT id FROM tasks").fetchone()[0] == 1
+    conn.rollback()
+
+
+def test_safe_legacy_trigger_keeps_bytes_and_executes_after_migration(conn):
+    original = _seed_legacy(
+        conn, f"CREATE TRIGGER legacy_cleanup AFTER INSERT ON {SOURCE_TABLE} BEGIN "
+        f"DELETE FROM {PENDING_TABLE} WHERE room_id=NEW.room_id AND status='pending'; END",
+    )
+    work.initialize(conn)
+    assert conn.in_transaction
+    assert conn.execute("SELECT sql FROM sqlite_master WHERE name='legacy_cleanup'").fetchone()[0] == original
+    assert conn.execute(f"SELECT record_json FROM {SOURCE_TABLE}").fetchone()[0] == "opaque old bytes"
+    conn.execute(f"INSERT INTO {PENDING_TABLE} (room_id,producer_gateway_id,producer_epoch,revision,digest,"
+                 "record_json,disposition,target_install_id,route_generation,status) "
+                 "VALUES ('room','owner',1,1,'one','{}','current','peer','route','pending')")
+    conn.execute(f"INSERT INTO {SOURCE_TABLE} (room_id,producer_gateway_id,producer_epoch,revision,digest,"
+                 "record_json,disposition) VALUES ('room','owner',2,1,'two','{}','current')")
+    assert conn.execute(f"SELECT COUNT(*) FROM {PENDING_TABLE}").fetchone()[0] == 0
+    with pytest.raises(sqlite3.IntegrityError, match="invalid work evidence is immutable"):
+        conn.execute(f"INSERT INTO {INVALID_TABLE} "
+                     "(source_table,room_id,revision,digest,record_json,disposition) "
+                     "VALUES ('source','orphan',1,'digest','{}','invalid')")
+    conn.rollback()
+    assert conn.execute(f"SELECT * FROM {SOURCE_TABLE}").fetchone()[:] == ("room", 1, "old", "opaque old bytes")
+
+
+@pytest.mark.parametrize("placement,filename", [("profile", "state.db"), ("shared", "shared-state.db")])
+def test_real_hosted_store_captures_evidence_on_both_placements(tmp_path, placement, filename):
+    with closing(open_persistence(profile_scope(home=tmp_path))) as store:
+        store.hosted_rooms.create_room(placement=placement, room_id="room", name="Evidence",
+                                       members=[{"profile": "ops", "handle": "ops"}],
+                                       authority_gateway_id="owner", now=10)
+        store.hosted_rooms.append_event(placement=placement, room_id="room", event_id="input",
+                                        kind="message.user", actor={"kind": "user", "id": "alice"},
+                                        payload={"text": "hello"}, authority_gateway_id="owner",
+                                        authority_epoch=1)
+        store.hosted_room_driver.admit_task(
+            placement=placement, identity=HostedTaskIdentity("room", "task", "thread", "turn"),
+            payload={"target_profile": "ops", "prompt": "private prompt", "source_event_seq": 1}, now=10,
+        )
+    with closing(sqlite3.connect(tmp_path / filename)) as reader:
+        raw = reader.execute(f"SELECT record_json FROM {SOURCE_TABLE}").fetchone()[0]
+    assert json.loads(raw)["tasks"][0]["task_id"] == "task"
+    assert "private prompt" not in raw

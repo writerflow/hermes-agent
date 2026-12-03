@@ -690,13 +690,80 @@ def _random_savepoint_boundary(sql: ast.AST, assignments: dict[str, list[ast.AST
     return True
 
 
+def _hosted_guard_bindings(tree: ast.Module, root: Path) -> set[str]:
+    module = "persistence.sqlite.gateway._hosted_work_sql"
+    if _module_path(root, module) is None:
+        return set()
+    bindings = [_bound_name(node) for node in ast.walk(tree)]
+    if "*" in bindings:
+        return set()
+    return {
+        alias.asname or alias.name
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == module
+        for alias in node.names
+        if alias.name == "authorize_hosted_work" and bindings.count(alias.asname or alias.name) == 1
+    }
+
+
+def _consumes_sql_result(call: ast.Call, parents: dict[ast.AST, ast.AST]) -> bool:
+    parent = parents.get(call)
+    if isinstance(parent, ast.Expr):
+        return True
+    if isinstance(parent, ast.comprehension) and parent.iter is call:
+        return isinstance(parents.get(parent), (ast.ListComp, ast.SetComp, ast.DictComp))
+    consumer = parents.get(parent)
+    return (isinstance(parent, ast.Attribute) and parent.value is call
+            and parent.attr in {"fetchall", "fetchone"}
+            and isinstance(consumer, ast.Call) and consumer.func is parent)
+
+
+def _direct_hosted_receiver(node: ast.Name, parents: dict[ast.AST, ast.AST]) -> bool:
+    method = parents.get(node)
+    call = parents.get(method)
+    return (isinstance(method, ast.Attribute) and method.value is node and method.attr == "execute"
+            and isinstance(call, ast.Call) and call.func is method and _consumes_sql_result(call, parents))
+
+
+def _scoped_hosted_execute(call: ast.Call, scope: ast.Module | ast.FunctionDef,
+                           parents: dict[ast.AST, ast.AST], guard_names: set[str]) -> bool:
+    if not (guard_names and isinstance(scope, ast.FunctionDef) and isinstance(call.func, ast.Attribute)
+            and isinstance(call.func.value, ast.Name) and call.func.attr == "execute"):
+        return False
+    name = call.func.value.id
+    parameters = (*scope.args.posonlyargs, *scope.args.args, *scope.args.kwonlyargs)
+    if not any(parameter.arg == name for parameter in parameters):
+        return False
+    if sum(_bound_name(node) == name for node in ast.walk(scope)) != 1:
+        return False
+    child: ast.AST = call
+    while (parent := parents.get(child)) is not None and parent is not scope:
+        if isinstance(parent, (ast.Lambda, ast.GeneratorExp)):
+            return False
+        if isinstance(parent, ast.With) and child in parent.body and len(parent.items) == 1:
+            item = parent.items[0]
+            guard = item.context_expr
+            if (item.optional_vars is None and isinstance(guard, ast.Call)
+                    and isinstance(guard.func, ast.Name) and guard.func.id in guard_names
+                    and not guard.keywords and len(guard.args) == 1
+                    and isinstance(guard.args[0], ast.Name) and guard.args[0].id == name):
+                return all(
+                    _direct_hosted_receiver(node, parents)
+                    for statement in parent.body for node in ast.walk(statement)
+                    if isinstance(node, ast.Name) and node.id == name
+                )
+        child = parent
+    return False
+
+
 def _scan_scope(scope: ast.Module | ast.FunctionDef, tree: ast.Module, root: Path,
                 parents: dict[ast.AST, ast.AST], functions: dict[str, ast.FunctionDef],
                 module_assignments: dict[str, list[ast.AST]], relative: str,
                 kanban_relevant: bool, module_aliases: set[str],
                 imported_assignments: dict[str, dict[str, list[ast.AST]]],
                 name_uses: dict[str, list[ast.Name]],
-                typed_command_classes: set[str]) -> tuple[list[InventoryItem], list[Problem]]:
+                typed_command_classes: set[str],
+                hosted_guard_names: set[str]) -> tuple[list[InventoryItem], list[Problem]]:
     function = scope if isinstance(scope, ast.FunctionDef) else None
     owner = _function_name(scope, parents) if function else "<module>"
     assignments = {name: list(values) for name, values in module_assignments.items()}
@@ -762,6 +829,8 @@ def _scan_scope(scope: ast.Module | ast.FunctionDef, tree: ast.Module, root: Pat
             if values.reason == "unsupported call secrets.token_hex" \
                     and _random_savepoint_boundary(sql_node, assignments, scope, tree, root, parents):
                 continue
+            if values.reason != "variant-overflow" and _scoped_hosted_execute(call, scope, parents, hosted_guard_names):
+                continue
             if kanban_relevant:
                 kind = "variant-overflow" if values.reason == "variant-overflow" else "unresolved-sql"
                 problems.append(Problem(relative, call.lineno, kind, values.reason or "unresolved SQL"))
@@ -806,10 +875,11 @@ def _scan_file(root: Path, path: Path) -> tuple[list[InventoryItem], list[Proble
         _typed_command_execute_classes(tree, root)
         if kanban_relevant and ".execute" in source else set()
     )
+    hosted_guard_names = _hosted_guard_bindings(tree, root) if kanban_relevant else set()
     for scope in [tree, *functions.values()]:
         found, refused = _scan_scope(
             scope, tree, root, parents, functions, module_assignments, relative, kanban_relevant,
-            module_aliases, imported_assignments, name_uses, typed_command_classes,
+            module_aliases, imported_assignments, name_uses, typed_command_classes, hosted_guard_names,
         )
         inventory.extend(found)
         problems.extend(refused)
