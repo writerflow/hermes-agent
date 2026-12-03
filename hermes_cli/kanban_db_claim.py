@@ -160,3 +160,75 @@ _claim_and_open_run = task_state._claim_and_open_run
 
 
 from hermes_cli import kanban_db as _kb
+
+
+def reclaim_task(
+    conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None, signal_fn=None,
+) -> bool:
+    """Operator reclaim regardless of TTL: release the claim, restore the source
+    phase, reset the failure counter. False when not running."""
+    from hermes_cli import kanban_db as kb
+
+    from hermes_cli.kanban_state_operations.dashboard_edit import (
+        current_edit, finish_pending_reclaim, record_pending_reclaim, resume_pending_reclaim,
+    )
+
+    if resume_pending_reclaim(conn, task_id, signal_fn):
+        return True
+    row = conn.execute(
+        "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    if not row:
+        return False
+    if row["status"] != "running" and row["claim_lock"] is None:
+        # Nothing to reclaim — already ready / blocked / done.
+        return False
+    prev_lock = row["claim_lock"]
+    edit = current_edit(conn)
+    worker_pid, started_at = row["worker_pid"], row["worker_started_at"]
+    termination = (
+        {"termination_pending": True} if edit is not None else
+        kb._terminate_reclaimed_worker(worker_pid, prev_lock, signal_fn=signal_fn, started_at=started_at)
+    )
+    with kb.write_txn(conn):
+        retry_status = kb._retry_status_for_run(conn, task_id)
+        cur = conn.execute(
+            "UPDATE tasks SET status = ?, claim_lock = NULL, "
+            "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
+            "WHERE id = ? AND status IN ('running', 'ready', 'blocked') "
+            "AND claim_lock IS ?", (retry_status, task_id, prev_lock),
+        )
+        if cur.rowcount != 1:
+            return False
+        run_id = kb._record_reclaim(
+            conn, task_id, termination,
+            error=f"manual_reclaim: {reason}" if reason else f"manual_reclaim lock={prev_lock}",
+            payload={"manual": True, "reason": reason, "prev_lock": prev_lock, "retry_status": retry_status},
+        )
+        if edit is not None:
+            record_pending_reclaim(conn, task_id, run_id, worker_pid, prev_lock, started_at)
+            edit.on_commit.append(lambda committed: finish_pending_reclaim(committed, task_id, signal_fn))
+    # Ordinary reclaim already signaled before changing the claim.
+    if edit is None:
+        kb._clear_failure_counter(conn, task_id)
+    return True
+
+
+def reassign_task(
+    conn: sqlite3.Connection, task_id: str, profile: Optional[str], *, reclaim_first: bool = False,
+    reason: Optional[str] = None,
+) -> bool:
+    """Reassign (None unassigns); a running task is refused unless
+    ``reclaim_first`` releases its claim — the "this profile's model is broken" path."""
+    from hermes_cli import kanban_db as kb
+
+    if reclaim_first:
+        # Safe to call even if nothing to reclaim.
+        kb.reclaim_task(conn, task_id, reason=reason or "reassign")
+    # assign_task handles its own txn + the still-running guard.
+    try:
+        return kb.assign_task(conn, task_id, profile)
+    except RuntimeError:
+        # Task is still running and reclaim_first was False; caller
+        # needs to decide whether to retry with reclaim.
+        return False

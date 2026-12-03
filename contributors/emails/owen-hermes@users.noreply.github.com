@@ -1,2 +1,2 @@
 sethfair
-# Owen (Hermes agent) fork agent identity
+# Owen (Hermes agent) fork agent/owner identity

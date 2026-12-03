@@ -963,6 +963,11 @@
     // Single-task card move. Drives confirmation + completion summary
     // dialogs via the hook, then dispatches via performMoveTask.
     const moveTask = useCallback(function (taskId, newStatus) {
+      const task = boardData?.columns.flatMap(column => column.tasks).find(card => card.id === taskId);
+      if (task?.dashboard_triage_hold) {
+        setSelectedTaskId(taskId);
+        return;
+      }
       requestMoveConfirm(newStatus, 1)
         .then(function (r1) {
           if (!r1.confirmed) return null;
@@ -976,7 +981,7 @@
           });
         })
         .catch(function () { /* dialog cancelled */ });
-    }, [requestMoveConfirm, requestCompletionSummary, performMoveTask]);
+    }, [boardData, requestMoveConfirm, requestCompletionSummary, performMoveTask]);
 
     const clearSelected = useCallback(function () {
       setSelectedIds(new Set());
@@ -3992,6 +3997,180 @@
     );
   }
 
+  function releaseOperationId() {
+    const bytes = window.crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const digits = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+    return [digits.slice(0, 8), digits.slice(8, 12), digits.slice(12, 16),
+      digits.slice(16, 20), digits.slice(20)].join("-");
+  }
+
+  function dashboardReleaseContext(task) {
+    return {
+      origin: window.location.origin,
+      base: (window.__HERMES_BASE_PATH__ || "").replace(/\/+$/, ""),
+      prefix: API,
+      board: task.dashboard_release_board,
+      profile: task.dashboard_release_profile,
+      taskId: task.id,
+    };
+  }
+
+  function dashboardReleasePath(scope, tail) {
+    if (scope.origin !== window.location.origin ||
+        scope.base !== (window.__HERMES_BASE_PATH__ || "").replace(/\/+$/, "") ||
+        scope.prefix !== API) {
+      throw new Error("Open the original Dashboard to recover this release.");
+    }
+    const query = new URLSearchParams({
+      board: scope.board,
+      profile: scope.profile,
+      expected_server_install_id: scope.serverInstallId,
+    });
+    if (scope.boardInstance) query.set("expected_board_instance", scope.boardInstance);
+    return `${scope.prefix}/tasks/${encodeURIComponent(scope.taskId)}/triage-release${tail || ""}?${query}`;
+  }
+
+  function DashboardTriageRelease({ scope, covered, displayedServerId, refresh }) {
+    const storageKey = "hermes.kanban.triageRelease:" + JSON.stringify(scope) + ":";
+    const [pending, setPending] = useState(null);
+    const [hold, setHold] = useState(null);
+    const [message, setMessage] = useState("");
+    const [busy, setBusy] = useState(false);
+    const running = useRef(false);
+
+    const acknowledged = pending?.acknowledged;
+
+    function loadSavedRelease() {
+      const storage = window.localStorage;
+      const saved = [];
+      for (let index = 0; index < storage.length; index += 1) {
+        const key = storage.key(index);
+        const value = key?.startsWith(storageKey) && storage.getItem(key);
+        if (value) saved.push(JSON.parse(value));
+      }
+      saved.sort((left, right) => left.createdAt - right.createdAt);
+      return saved.find(operation => !operation.acknowledged) || saved.at(-1) || null;
+    }
+
+    useEffect(function () {
+      let current = true;
+      async function load() {
+        const saved = loadSavedRelease();
+        setPending(saved);
+        setHold(null);
+        if (!covered || (saved && !saved.acknowledged)) return;
+
+        setMessage("Checking release availability…");
+        const statusQuery = new URLSearchParams({ profile: scope.profile });
+        const status = await SDK.fetchJSON(`/api/status?${statusQuery}`);
+        if (!status.install_id || status.install_id !== displayedServerId) {
+          throw new Error("The original Dashboard server could not be verified.");
+        }
+        const transport = Object.assign({}, scope, { serverInstallId: status.install_id });
+        const view = await SDK.fetchJSON(dashboardReleasePath(transport));
+        if (!current) return;
+        if (view.hold_id && view.board_instance && Number.isInteger(view.action_generation)) {
+          setHold(Object.assign(transport, {
+            boardInstance: view.board_instance,
+            holdId: view.hold_id,
+            generation: view.action_generation,
+          }));
+          setMessage("");
+        } else {
+          setMessage("Release is unavailable for this Dashboard sign-in.");
+        }
+      }
+      load().catch(function (error) {
+        if (current) setMessage(parseApiErrorMessage(error));
+      });
+      return function () { current = false; };
+    }, [acknowledged, storageKey, covered, displayedServerId]);
+
+    function displayedDecision(result) {
+      if (result.decision === "committed") {
+        return { decision: result.decision, landing_status: result.landing_status, readiness: result.readiness };
+      }
+      if (result.decision === "refused") return { decision: result.decision, reason: result.reason };
+      return undefined;
+    }
+
+    function persist(state) {
+      window.localStorage.setItem(storageKey + state.operationId, JSON.stringify(state));
+      setPending(state);
+    }
+
+    async function run(action) {
+      if (running.current) return;
+      running.current = true;
+      setBusy(true);
+      setMessage("");
+      try {
+        const operation = action === "submit" && hold
+          ? Object.assign({}, hold, { operationId: releaseOperationId(), createdAt: Date.now() })
+          : pending;
+        if (!operation) return;
+        const receipt = "/" + encodeURIComponent(operation.operationId);
+        const post = function (tail, body) {
+          return SDK.fetchJSON(dashboardReleasePath(operation, tail), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+        };
+        if (action === "acknowledge") {
+          const readback = await SDK.fetchJSON(dashboardReleasePath(operation, receipt));
+          const current = displayedDecision(readback);
+          if (!current || JSON.stringify(current) !== JSON.stringify(operation.terminal)) {
+            persist(Object.assign({}, operation, { terminal: current }));
+            return;
+          }
+          await post(receipt + "/acknowledge", { decision_token: readback.decision_token });
+          persist(Object.assign({}, operation, { acknowledged: true }));
+          setPending(loadSavedRelease());
+          return;
+        }
+        persist(operation);
+        const result = action === "check"
+          ? await SDK.fetchJSON(dashboardReleasePath(operation, receipt))
+          : await post("", {
+            operation_id: operation.operationId,
+            hold_id: operation.holdId,
+            expected_action_generation: operation.generation,
+          });
+        if (result.decision === "unknown") {
+          setMessage("Release outcome is unresolved. Check the original decision or retry the same request.");
+        } else {
+          persist(Object.assign({}, operation, { terminal: displayedDecision(result) }));
+          if (result.decision === "committed") refresh();
+        }
+      } catch (error) {
+        setMessage(parseApiErrorMessage(error));
+      } finally {
+        running.current = false;
+        setBusy(false);
+      }
+    }
+
+    if (!covered && !pending) return null;
+    const terminal = pending?.terminal;
+    const button = (label, action) => h(Button, { size: "sm", disabled: busy, onClick: () => run(action) }, label);
+    return h("div", { className: "hermes-kanban-actions" },
+      hold && (!pending || pending.acknowledged)
+        ? button("Release planning hold", "submit") : null,
+      pending && !terminal ? button("Check release", "check") : null,
+      pending && !terminal ? button("Retry release", "retry") : null,
+      terminal ? h("span", { role: "status" }, terminal.decision === "committed"
+        ? `Released to ${terminal.landing_status === "todo" ? "Todo" : "Ready"}.`
+        : "Release refused. The planning hold changed or is ineligible.") : null,
+      terminal?.readiness === "warning" ? h("span", { role: "status" }, "Readiness recomputation failed.") : null,
+      terminal?.readiness === "unverified" ? h("span", { role: "status" }, "Readiness is unverified.") : null,
+      pending && terminal && !pending.acknowledged ? button("Acknowledge decision", "acknowledge") : null,
+      message ? h("span", { role: "status" }, message) : null,
+    );
+  }
+
   function TaskDetail(props) {
     const { t: i18n } = useI18n();
     const t = props.data.task;
@@ -4000,6 +4179,7 @@
     const attachments = props.data.attachments || [];
     const links = props.data.links || { parents: [], children: [] };
     const childResults = props.data.child_results || [];
+    const releaseScope = dashboardReleaseContext(t);
 
     return h("div", { className: "hermes-kanban-drawer-body" },
       h("div", { className: "hermes-kanban-drawer-title" },
@@ -4040,12 +4220,19 @@
         }) : null,
         t.created_by ? h(MetaRow, { label: tx(i18n, "createdBy", "Created by"), value: t.created_by }) : null,
       ),
-      h(StatusActions, {
+      releaseScope.board && releaseScope.profile ? h(DashboardTriageRelease, {
+        key: JSON.stringify(releaseScope),
+        covered: !!t.dashboard_triage_hold,
+        displayedServerId: t.dashboard_release_server,
+        scope: releaseScope,
+        refresh: props.onRefresh,
+      }) : t.dashboard_triage_hold ? h("span", { role: "status" }, "Release is unavailable on this connection.") : null,
+      !t.dashboard_triage_hold ? h(StatusActions, {
         task: t,
         onPatch: props.onPatch,
         onSpecify: props.onSpecify,
         onDecompose: props.onDecompose,
-      }),
+      }) : null,
       h(DiagnosticsSection, {
         task: t,
         boardSlug: props.boardSlug,

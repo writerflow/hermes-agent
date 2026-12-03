@@ -69,6 +69,19 @@ with a name allows that one name only.
 | `tools.registry` | whole module | developer-guide / plugins docs |
 | `hermes_cli.kanban_control` | `control_status` | Kanban dashboard plugin pickup-control contract |
 | `hermes_cli.kanban_control` | `set_control_scope` | Kanban dashboard plugin pickup-control contract |
+| `hermes_cli.dashboard_auth.middleware` | `VerifiedDashboardSession` | Kanban dashboard plugin Triage release contract |
+| `hermes_cli.install_identity` | `get_install_id` | Kanban dashboard plugin Triage release contract |
+| `hermes_cli.kanban_state_operations.dashboard_edit` | `generic_task_edit` | Kanban dashboard plugin Triage release contract |
+| `hermes_cli.kanban_state_operations.dashboard_triage_release` | `ActiveHoldConflict` | Kanban dashboard plugin Triage release contract |
+| `hermes_cli.kanban_state_operations.dashboard_triage_release` | `ReleaseConflict` | Kanban dashboard plugin Triage release contract |
+| `hermes_cli.kanban_state_operations.dashboard_triage_release` | `ReleaseRequest` | Kanban dashboard plugin Triage release contract |
+| `hermes_cli.kanban_state_operations.dashboard_triage_release` | `Resolver` | Kanban dashboard plugin Triage release contract |
+| `hermes_cli.kanban_state_operations.dashboard_triage_release` | `canonical_board` | Kanban dashboard plugin Triage release contract |
+| `hermes_cli.kanban_state_operations.dashboard_triage_release` | `canonical_uuid` | Kanban dashboard plugin Triage release contract |
+| `hermes_cli.kanban_state_operations.dashboard_triage_release` | `hold_view` | Kanban dashboard plugin Triage release contract |
+| `hermes_cli.kanban_state_operations.dashboard_triage_release` | `parse_object` | Kanban dashboard plugin Triage release contract |
+| `hermes_cli.kanban_state_operations.dashboard_triage_release` | `recover_release` | Kanban dashboard plugin Triage release contract |
+| `hermes_cli.kanban_state_operations.dashboard_triage_release` | `release_hold` | Kanban dashboard plugin Triage release contract |
 | `agent.context_references` | whole module | PluginContext (hermes_cli/plugins_context.py) |
 | `agent.plugin_llm` | whole module | PluginContext (hermes_cli/plugins_context.py) |
 | `agent.transcription_provider` | whole module | PluginContext (hermes_cli/plugins_context.py) |

@@ -1,6 +1,7 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 
 import { createGlobalRemoteSessionRoute, probeRemoteAuthMode } from './global-remote-session-route'
+import { dispatchRegistryApiTransport, validateKanbanReleaseRequest } from './kanban-release-request'
 import type { GatewayEndpoint } from './local-gateway'
 import { configurePythonGatewayTicketClient, createLocalGatewayDials, createStaleGatewayRestarter, ensureLocalGateway, gatewayOwnerProfile, localGatewayDial, nativeGatewayHttpHeaders, redialLocalGateway, runGatewayEnsure, runGatewayOwnerRestart } from './local-gateway'
 import { closeGatewayTicketBridges, createGatewayTicketResolver } from './local-gateway-python'
@@ -171,6 +172,7 @@ import {
   type ProfileRouteOptions,
   profileSshOverride,
   type RegistryBackendRequestScope,
+  registryConnectionKind,
   resolveAuthMode,
   resolveProfileApiRequest,
   resolveProfileBackendRoute,
@@ -15705,37 +15707,30 @@ async function dispatchRegistryApiRequest(
   // SSH tunnel / remote dashboard. A passive read never dials, so it stays
   // OUT of the claim: an interactive open coalescing onto an in-flight
   // passive read would otherwise inherit its "no warm backend" rejection.
-  const connection: any = request?.passive
-    ? await ensureRegistryBackend(registryConnectionId, routeProfile, '', { passive: true })
-    : await backendDialClaims.run(backendScopeKey(registryConnectionId, routeProfile), () =>
+  const resolveConnection = () => request?.passive
+    ? ensureRegistryBackend(registryConnectionId, routeProfile, '', { passive: true })
+    : backendDialClaims.run(backendScopeKey(registryConnectionId, routeProfile), () =>
         ensureRegistryBackend(registryConnectionId, routeProfile)
       )
 
-  const requestPath = pathForRegistryBackendRequest(request.path, requestProfile, connection, request?.method || 'GET')
+  const { connection, requestPath, response } = await dispatchRegistryApiTransport(
+    request,
+    resolveConnection,
+    descriptor => pathForRegistryBackendRequest(request.path, requestProfile, descriptor, request?.method || 'GET'),
+    descriptor => getJsonForBackend(descriptor, '/api/status', { timeoutMs: 2_000 }),
+    (descriptor, path) => fetchJsonForBackend(descriptor, path, {
+      method: request?.method,
+      body: request?.body,
+      upload: request?.upload,
+      timeoutMs: resolveTimeoutMs(request?.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
+    })
+  )
 
-  const response = await fetchJsonForBackend(connection, requestPath, {
-    method: request?.method,
-    body: request?.body,
-    upload: request?.upload,
-    timeoutMs: resolveTimeoutMs(request?.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
-  })
-
-  desktopProfilePreferences.afterProfileRequest(registryConnectionId, request, response, connection.mode)
+  desktopProfilePreferences.afterProfileRequest(registryConnectionId, request, response, (connection as ResolvedConnectionDescriptor).mode)
 
   return (request?.method || 'GET').toUpperCase() === 'GET'
     ? tagRegistrySessionResponse(requestPath, response, registryConnectionId)
     : response
-}
-
-function registryConnectionKind(connectionId) {
-  const registry = readDesktopConnectionsRegistry()
-  const source = registry.connections.find(connection => connection.id === connectionId)
-
-  if (!source) {
-    throw new Error(`No connection with id "${connectionId}".`)
-  }
-
-  return source.kind
 }
 
 async function teardownConnectionScopedProfileBackend(connectionId, profile) {
@@ -15869,6 +15864,7 @@ function formatApiRequestFailure(
 }
 
 ipcMain.handle('hermes:api', async (_event, request) => {
+  validateKanbanReleaseRequest(request)
   // Hold the deletion gate for BOTH profile deletes and renames: a concurrent
   // renderer reconnect entering ensureBackend() mid-mutation would otherwise
   // respawn the old-name backend and recreate its HERMES_HOME (#45474).
@@ -15880,7 +15876,7 @@ ipcMain.handle('hermes:api', async (_event, request) => {
     if (deletingProfile && registryConnectionId) {
       return await dispatchConnectionScopedProfileDelete(request, {
         acquire: profile => profileDeletionGate.acquire(profile),
-        connectionKind: connectionId => registryConnectionKind(connectionId),
+        connectionKind: connectionId => registryConnectionKind(readDesktopConnectionsRegistry().connections, connectionId),
         dispatch: routeProfile =>
           dispatchRegistryApiRequest(request, registryConnectionId, routeProfile, deletingProfile),
         isDefaultProfile: profile => profile === 'default',

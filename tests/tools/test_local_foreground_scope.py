@@ -29,6 +29,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.waiting import wait_until
 from tools import foreground_scope as fs
 from tools import process_registry as pr
 from tools.environments.local import LocalEnvironment
@@ -115,6 +116,18 @@ class SystemdStub:
             env = dict(item.split("=", 1) for item in env_raw if "=" in item)
             out.append(Call(argv, env))
         return out
+
+    def wait_for_call(self) -> Call:
+        """The one recorded call, once the stub has written it (it records after the launch returns)."""
+        def recorded() -> list[Call]:
+            try:
+                found = self.calls()
+            except FileNotFoundError:  # argv written, env not yet
+                return []
+            return found if found and all(c.env for c in found) else []
+
+        (call,) = wait_until(recorded, timeout=10, what="the systemd-run stub's record")
+        return call
 
 
 @pytest.fixture()
@@ -563,7 +576,7 @@ class TestScopeLifecycle:
                 task_id="fg-yield", session_key="")
             handed = handler(proc, "")
             session = pr.process_registry.get(handed["yielded_session_id"])
-            (call,) = stub.calls()
+            call = stub.wait_for_call()
             assert session.systemd_unit == f"{call.unit}.scope"
             pr.process_registry.kill_process(session.id)
             assert stopped == [f"{call.unit}.scope"]

@@ -38,11 +38,16 @@ from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_diagnostics as kd
 from hermes_cli.kanban_db import KANBAN_ATTACHMENT_MAX_BYTES, _collision_free_path, _safe_attachment_name
 from plugins.kanban.dashboard.control_api import router as control_router
+from plugins.kanban.dashboard.triage_release_api import (
+    active_release_hold, generic_edit, protected_hold_conflict, release_board, release_install_id,
+    removal_errors, router as triage_release_router,
+)
 
 log = logging.getLogger(__name__)
 
 router = APIRouter()
 router.include_router(control_router)
+router.include_router(triage_release_router)
 
 _BOARD_Q = Query(None, description="Kanban board slug (omit for current)")
 
@@ -103,7 +108,16 @@ def _board_conn(board: Optional[str]) -> Iterator[tuple[Optional[str], sqlite3.C
     """Resolve the ``board`` query param, open a connection, close it on exit."""
     board = _resolve_board(board)
     with closing(_conn(board=board)) as conn:
-        yield board, conn
+        try:
+            yield board, conn
+        except sqlite3.IntegrityError as exc:
+            if str(exc) == "dashboard_triage_hold_active":
+                raise protected_hold_conflict() from exc
+            if str(exc) == "dashboard_triage_decision_unacknowledged":
+                raise HTTPException(409, "Acknowledge the Dashboard release decision before deleting this task.") from exc
+            if str(exc) == "dashboard_triage_reclaim_pending":
+                raise HTTPException(409, "Complete the pending worker reclaim before deleting this task.") from exc
+            raise
 
 
 def _with_board_pinned(board: Optional[str], fn: Callable[[], Any]) -> Any:
@@ -140,6 +154,10 @@ def _require_ok(ok: bool) -> None:
     """404 when a kanban_db mutator reports the task vanished mid-request."""
     if not ok:
         raise HTTPException(status_code=404, detail="task not found")
+
+
+class _BulkItemRefused(Exception):
+    """The per-item refusal is already recorded in the bulk response."""
 
 
 def _conflict(detail: str) -> HTTPException:
@@ -323,10 +341,15 @@ def get_board(
         # One query for the active run's start per card (avoids N+1); the run
         # clock ticks from this, not the task's first-ever start.
         run_start_map = kanban_db.current_run_started_ats(conn, [t.id for t in tasks])
+        release_holds = {row[0] for row in conn.execute(
+            "SELECT task_id FROM dashboard_triage_holds WHERE ended_by IS NULL",
+        )}
         for t in tasks:
             full = summary_map.get(t.id)
             d = _task_dict(t, latest_summary=(full[:_CARD_SUMMARY_PREVIEW_CHARS] if full else None),
                            current_run_started_at=run_start_map.get(t.id))
+            if t.id in release_holds:
+                d["dashboard_triage_hold"] = True
             d["link_counts"] = link_counts.get(t.id, {"parents": 0, "children": 0})
             d["comment_count"] = comment_counts.get(t.id, 0)
             d["progress"] = progress.get(t.id)  # None when the task has no children
@@ -392,6 +415,11 @@ def get_task(
         task_d = _task_dict(
             task, latest_summary=kanban_db.latest_summary(conn, task_id),
             current_run_started_at=kanban_db.current_run_started_ats(conn, [task_id]).get(task_id))
+        task_d["dashboard_release_board"] = release_board(conn)
+        task_d["dashboard_release_profile"] = _active_profile_name()
+        if active_release_hold(conn, task_id):
+            task_d["dashboard_triage_hold"] = True
+            task_d["dashboard_release_server"] = release_install_id()
         links = _links_for(conn, task_id)
         child_summaries = kanban_db.latest_summaries(conn, links["children"])
         children = filter(None, (kanban_db.get_task(conn, cid) for cid in links["children"]))
@@ -712,7 +740,10 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
 
 @router.patch("/tasks/{task_id}")
 def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Query(None)):
-    with _board_conn(board) as (board, conn):
+    protected_fields = any(getattr(payload, name, None) is not None for name in (
+        "status", "assignee", "block_kind", "block_subject", "title", "body",
+    ))
+    with _board_conn(board) as (board, conn), generic_edit(conn, task_id, protected_fields) as conn:
         _require_task(conn, task_id)
         # For a combined assignee+review patch, request_review must capture the
         # current implementer before the task is routed to the reviewer.
@@ -848,7 +879,18 @@ def bulk_update(payload: BulkTaskBody, board: Optional[str] = Query(None)):
                 if kanban_db.get_task(conn, tid) is None:
                     entry.update(ok=False, error="not found")
                 else:
-                    _bulk_apply_one(conn, tid, payload, board, entry)
+                    protected_fields = payload.archive or payload.status is not None or payload.assignee is not None
+                    with generic_edit(conn, tid, protected_fields) as writer:
+                        _bulk_apply_one(writer, tid, payload, board, entry)
+                        if writer is not conn and not entry["ok"]:
+                            raise _BulkItemRefused()
+            except _BulkItemRefused:
+                pass
+            except HTTPException as e:
+                if isinstance(e.detail, dict):
+                    entry.update(ok=False, error=e.detail["message"], code=e.detail["code"])
+                else:
+                    entry.update(ok=False, error=str(e.detail))
             except Exception as e:  # one bad id shouldn't kill the batch (incl. _StatusRejected)
                 entry.update(ok=False, error=str(e))
             results.append(entry)
@@ -1004,7 +1046,10 @@ class SpecifyBody(BaseModel):
 def specify_task_endpoint(task_id: str, payload: SpecifyBody, board: Optional[str] = Query(None)):
     """Flesh out a triage task via the auxiliary LLM (``hermes kanban specify``). Non-OK is NOT
     an HTTP error — the UI renders the reason inline. Sync ``def`` → runs in the threadpool."""
-    outcome = _run_aux(board, "kanban_specify", "specify_task", task_id, payload.author)
+    with _board_conn(board) as (_, conn):
+        if active_release_hold(conn, task_id):
+            raise protected_hold_conflict()
+        outcome = _run_aux(board, "kanban_specify", "specify_task", task_id, payload.author)
     return {"ok": bool(outcome.ok), "task_id": outcome.task_id, "reason": outcome.reason, "new_title": outcome.new_title}
 
 
@@ -1496,7 +1541,7 @@ def rename_board(slug: str, payload: RenameBoardBody):
 @router.delete("/boards/{slug}")
 def delete_board(slug: str, delete: bool = Query(False, description="Hard-delete instead of archive")):
     """Archive (default) or hard-delete a board."""
-    with _value_error_400():
+    with _value_error_400(), removal_errors():
         res = kanban_db.remove_board(slug, archive=not delete)
     return {"result": res, "current": kanban_db.get_current_board()}
 
@@ -1619,7 +1664,10 @@ class DecomposeBody(BaseModel):
 def decompose_task_endpoint(task_id: str, payload: DecomposeBody, board: Optional[str] = Query(None)):
     """Fan a triage task out into child tasks via the auxiliary LLM (``hermes kanban decompose``).
     Non-OK is NOT an HTTP error. Sync ``def`` → runs in the threadpool."""
-    outcome = _run_aux(board, "kanban_decompose", "decompose_task", task_id, payload.author)
+    with _board_conn(board) as (_, conn):
+        if active_release_hold(conn, task_id):
+            raise protected_hold_conflict()
+        outcome = _run_aux(board, "kanban_decompose", "decompose_task", task_id, payload.author)
     return {
         "ok": bool(outcome.ok), "task_id": outcome.task_id, "reason": outcome.reason,
         "fanout": bool(outcome.fanout), "child_ids": outcome.child_ids or [], "new_title": outcome.new_title}

@@ -842,6 +842,52 @@ hermes dashboard        # "Kanban" tab appears in the nav, after "Skills"
 
 Visually the target is the familiar Linear / Fusion layout: dark theme, column headers with counts, coloured status dots, pill chips for priority and tenant. The plugin reads only theme CSS vars (`--color-*`, `--radius`, `--font-mono`, ...), so it reskins automatically with whichever dashboard theme is active.
 
+### Release an enrolled planning hold
+
+Open the card in the browser Dashboard or Hermes Desktop and choose
+**Release planning hold**. The card goes to Todo while a parent remains open
+and to Ready when its parents are satisfied. The decision reports the status
+committed by the release. Readiness recomputation and worker pickup are
+separate.
+
+If the connection drops, reopen the card on its original board and choose
+**Check release**. **Retry release** resends the same operation. Once you have
+the decision and its readiness result, **Acknowledge decision** lets the board
+administrator complete any pending archive. The release preserves the task
+title, body, assignee, and links.
+
+This action is disabled without host configuration and a signed enrollment.
+On a supported POSIX host, the designated administrator applies a policy
+owner's signed decision with:
+
+```sh
+hermes kanban --board <slug> triage-release-hold enroll --decision decision.json --signature decision.sig
+hermes kanban --board <slug> triage-release-hold cancel --decision cancellation.json --signature cancellation.sig
+```
+
+The fixed file `/etc/hermes/kanban-triage-release/<slug>.json` must be
+root-owned and protected from non-owner writes. On macOS, Hermes opens the
+same file through its canonical path under `/private/etc`. Its fields are `database`
+(the canonical absolute database path), `board_instance` (the persisted
+board UUID), `admin_uid`, `agent_uids`, `policy_key` (the hexadecimal public
+Ed25519 key), and `enrollment_enabled`. Use a distinct administrator OS
+identity and include each agent OS identity in that installation's inventory.
+Only activate on a board whose writers and board-management binaries support
+the hold. Provision the permanent per-board lock under the canonical boards directory
+with filesystem access for the administrator and Dashboard service. Coordinate
+changes to enrollment and release under that lock. Retry a Dashboard
+reassignment with reclaim if its worker termination was interrupted. The
+claim remains fenced until the reclaim callback records its result.
+
+The signature file holds the raw Ed25519 signature over the exact UTF-8 JSON
+bytes. A version-1 document carries `version`, `action`, `board`,
+`board_instance`, `task`, `expected_action_generation`, `planning_wait`
+(the card's recorded block identity), `resolver` (`provider`, `issuer`,
+`org_id`, `user_id`), `decision_id`, and `expires_at` (Unix seconds).
+Cancellation also carries the exact `hold_id`. Keep the private signing key
+with the policy owner.
+
+
 ### Auto vs Manual orchestration
 
 The kanban board has two ways to handle a task you drop into the Triage column:

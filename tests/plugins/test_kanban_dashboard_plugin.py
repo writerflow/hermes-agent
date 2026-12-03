@@ -7,22 +7,27 @@ REST surface without spinning up the whole dashboard.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import importlib.util
 import json
 import os
 import subprocess
 import shutil
+import sqlite3
 import sys
 import time
+from uuid import uuid4
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from tests.hermes_cli.test_dashboard_triage_release_enrollment import make_planning_hold
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -1463,3 +1468,467 @@ def test_ws_events_for_archived_board_does_not_recreate_it(tmp_path, monkeypatch
         "/api/plugins/kanban/events?token=secret-xyz&board=alive"
     ) as ws:
         assert ws is not None
+
+
+
+@pytest.fixture
+def authenticated_triage_board(tmp_path, monkeypatch):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from hermes_cli.dashboard_auth import middleware, request_utils
+    from hermes_cli.dashboard_auth.base import Session
+    from hermes_cli.install_identity import read_or_create_install_id
+    from hermes_cli.kanban_state_operations import dashboard_triage_release as release
+    from tests.hermes_cli.test_dashboard_triage_release_enrollment import invoke
+
+    class Provider:
+        name = "test"
+        refresh_reuse_detection = False
+
+        def verify_session(self, *, access_token):
+            if access_token in {"resolver", "outsider"}:
+                return Session(
+                    access_token, "", "", "org", self.name, int(time.time()) + 3600,
+                    "", "", "test-issuer",
+                )
+            return None
+
+        def refresh_session(self, *, refresh_token):
+            assert refresh_token == "test-refresh"
+            return Session(
+                "resolver", "", "", "org", self.name, int(time.time()) + 3600,
+                "resolver", "test-rotated", "test-issuer",
+            )
+
+    class SessionToken(Provider):
+        name = "session-token"
+
+    path, decision = make_planning_hold(tmp_path, monkeypatch)
+    key = Ed25519PrivateKey.generate()
+    config = release.AdminConfig(path, decision["board_instance"], 1001, (1002,), key.public_key())
+    monkeypatch.setattr(release, "load_admin_config", lambda board: config)
+    monkeypatch.setattr(release, "effective_uid", lambda: 1001)
+    providers = [Provider(), SessionToken()]
+    monkeypatch.setattr(request_utils, "list_session_providers", lambda: providers.copy())
+    monkeypatch.setattr(middleware, "list_session_providers", lambda: providers.copy())
+    assert invoke(tmp_path, "enroll", decision, key) == 0
+    with contextlib.closing(sqlite3.connect(path)) as reader:
+        hold_id, = reader.execute("SELECT hold_id FROM dashboard_triage_holds").fetchone()
+    install_id = read_or_create_install_id()
+    assert install_id
+    app = FastAPI()
+    app.state.auth_required = True
+    app.middleware("http")(middleware.gated_auth_middleware)
+    app.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
+
+    target = f"/api/plugins/kanban/tasks/{decision['task']}/triage-release"
+    pins = {"board": "planning", "expected_server_install_id": install_id,
+            "expected_board_instance": decision["board_instance"]}
+    payload = {"operation_id": str(uuid4()), "hold_id": hold_id,
+               "expected_action_generation": decision["expected_action_generation"]}
+    return app, path, decision, target, pins, payload
+
+
+@pytest.mark.platforms("posix")
+def test_dashboard_triage_release_authorized_and_wrong_resolver(authenticated_triage_board):
+    app, path, decision, target, pins, payload = authenticated_triage_board
+    task_id = decision["task"]
+
+    async def exercise():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            denied = await client.post(target, headers={"Authorization": "Bearer outsider"},
+                                       params=pins, json=payload)
+            assert denied.status_code == 403, denied.text
+            with contextlib.closing(sqlite3.connect(path)) as reader:
+                assert reader.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone() == ("triage",)
+            accepted = await client.post(target, headers={"Authorization": "Bearer resolver"},
+                                         params=pins, json=payload)
+            assert accepted.status_code == 200, accepted.text
+            assert accepted.json()["landing_status"] == "todo"
+    asyncio.run(exercise())
+    with contextlib.closing(sqlite3.connect(path)) as reader:
+        assert reader.execute(
+            "SELECT status, title, body, assignee FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone() == ("todo", "Planning review", "Approved plan text", "reviewer")
+        assert reader.execute(
+            "SELECT count(*) FROM task_links WHERE child_id = ?", (task_id,),
+        ).fetchone() == (1,)
+        assert reader.execute(
+            "SELECT count(*) FROM task_events WHERE task_id = ? AND kind = 'dashboard_triage_released'",
+            (task_id,),
+        ).fetchone() == (1,)
+
+
+@pytest.mark.platforms("posix")
+def test_dashboard_triage_release_reconciles_after_lost_response(authenticated_triage_board, monkeypatch):
+    from dataclasses import replace
+    from hermes_cli.kanban_state_operations import dashboard_triage_release as release
+
+    app, path, decision, target, pins, payload = authenticated_triage_board
+    headers = {"Authorization": "Bearer resolver"}
+    receipt = f"{target}/{payload['operation_id']}"
+    board_path = "/api/plugins/kanban/boards/planning"
+    config = release.load_admin_config("planning")
+
+    def fail_recompute(conn):
+        raise RuntimeError("injected readiness failure")
+
+    class DropResponse(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            transport = httpx.ASGITransport(app=app)
+            response = await transport.handle_async_request(request)
+            await response.aclose()
+            raise httpx.ReadError("response lost after storage committed", request=request)
+
+    async def exercise():
+        with monkeypatch.context() as inject:
+            inject.setattr(kb, "recompute_ready", fail_recompute)
+            async with httpx.AsyncClient(transport=DropResponse(), base_url="http://testserver") as client:
+                with pytest.raises(httpx.ReadError):
+                    await client.post(target, headers=headers, params=pins, json=payload)
+        monkeypatch.setattr(release, "load_admin_config", lambda board: replace(config, enrollment_enabled=False))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+        ) as client:
+            for hard_delete in ("false", "true"):
+                response = await client.delete(board_path, headers=headers, params={"delete": hard_delete})
+                assert response.status_code == 409, response.text
+                assert path.is_file()
+            with pytest.raises(release.ReleaseConflict):
+                kb.remove_board("planning")
+            replay = await client.post(target, headers=headers, params=pins, json=payload)
+            assert replay.status_code == 200, replay.text
+            value = replay.json()
+            assert value["decision"] == "committed"
+            assert value["readiness"] == "warning"
+            assert value["readiness_reason"] == "recompute_failed"
+            looked_up = await client.get(receipt, headers=headers, params=pins)
+            assert looked_up.json() == value
+            delete_task = await client.delete(target.removesuffix("/triage-release"), headers=headers,
+                                              params={"board": "planning"})
+            assert delete_task.status_code == 409, delete_task.text
+            wrong_actor = await client.get(receipt, headers={"Authorization": "Bearer outsider"}, params=pins)
+            assert wrong_actor.status_code == 403
+            replay_collision = await client.post(
+                target, headers=headers, params=pins,
+                json={**payload, "expected_action_generation": payload["expected_action_generation"] + 1},
+            )
+            assert replay_collision.status_code == 409
+            assert "decision_token" not in replay_collision.text
+            wrong_token = await client.post(
+                f"{receipt}/acknowledge", headers=headers, params=pins, json={"decision_token": str(uuid4())},
+            )
+            assert wrong_token.status_code == 403
+            for _ in range(2):
+                ack = await client.post(
+                    f"{receipt}/acknowledge", headers=headers, params=pins,
+                    json={"decision_token": value["decision_token"]},
+                )
+                assert ack.json() == value
+            with contextlib.closing(sqlite3.connect(path)) as reader:
+                assert reader.execute("SELECT count(*) FROM dashboard_triage_release_permits").fetchone() == (0,)
+                assert reader.execute(
+                    "SELECT count(*) FROM task_events WHERE task_id = ? AND kind = 'dashboard_triage_released'",
+                    (decision["task"],),
+                ).fetchone() == (1,)
+            archived = await client.delete(board_path, headers=headers)
+            assert archived.json()["result"]["action"] == "archived"
+            kb.create_board("planning")
+            recreated = await client.get(receipt, headers=headers, params=pins)
+            assert recreated.status_code == 409
+            with contextlib.closing(sqlite3.connect(path)) as reader:
+                assert reader.execute("SELECT board_scope_id FROM kanban_board_identity").fetchone() != (
+                    pins["expected_board_instance"],
+                )
+    asyncio.run(exercise())
+
+
+@pytest.mark.platforms("posix")
+def test_dashboard_triage_release_writer_fence(authenticated_triage_board):
+    app, path, decision, target, _, _ = authenticated_triage_board
+    task_id = decision["task"]
+    generic = target.removesuffix("/triage-release")
+    headers = {"Authorization": "Bearer resolver"}
+    board = {"board": "planning"}
+
+    async def exercise():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+        ) as client:
+            changed = await client.patch(generic, headers=headers, params=board, json={
+                "status": "todo", "title": "Overwritten", "priority": 8, "assignee": "another",
+            })
+            assert changed.status_code == 409
+            assert changed.json()["detail"]["code"] == "dashboard_triage_hold_active"
+            bulk = await client.post(
+                "/api/plugins/kanban/tasks/bulk", headers=headers, params=board,
+                json={"ids": [task_id], "status": "todo", "priority": 8},
+            )
+            assert bulk.json()["results"][0]["code"] == "dashboard_triage_hold_active"
+            for verb in ("specify", "decompose"):
+                denied = await client.post(f"{generic}/{verb}", headers=headers, params=board, json={})
+                assert denied.status_code == 409
+            deleted = await client.delete(generic, headers=headers, params=board)
+            assert deleted.status_code == 409
+    asyncio.run(exercise())
+    with kbc.connect_closing(board="planning") as conn:
+        with pytest.raises(sqlite3.IntegrityError, match="dashboard_triage_hold_active"):
+            kb.specify_triage_task(conn, task_id, author="legacy")
+        with pytest.raises(sqlite3.IntegrityError, match="dashboard_triage_hold_active"):
+            kb.assign_task(conn, task_id, "another")
+        spare = kb.create_task(conn, title="Unrelated")
+        with pytest.raises(sqlite3.IntegrityError, match="dashboard_triage_hold_active"):
+            kb.link_tasks(conn, task_id, spare)
+        assert kb.child_ids(conn, task_id) == []
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            conn.execute(
+                "INSERT INTO dashboard_triage_release_permits VALUES (?, ?, ?, ?, ?)",
+                (task_id, decision["board_instance"], str(uuid4()), str(uuid4()), "todo"),
+            )
+    with contextlib.closing(sqlite3.connect(path)) as reader:
+        assert reader.execute(
+            "SELECT status, title, body, assignee, priority FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone() == ("triage", "Planning review", "Approved plan text", "reviewer", 0)
+        assert reader.execute(
+            "SELECT count(*) FROM task_links WHERE child_id = ?", (task_id,),
+        ).fetchone() == (1,)
+
+
+@pytest.mark.platforms("posix")
+def test_dashboard_triage_release_confused_server_or_board_has_no_effect(authenticated_triage_board):
+    app, path, decision, target, pins, payload = authenticated_triage_board
+    headers = {"Authorization": "Bearer resolver"}
+
+    async def exercise():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+        ) as client:
+            for swapped in (
+                {**pins, "expected_server_install_id": uuid4().hex},
+                {**pins, "expected_board_instance": str(uuid4())},
+            ):
+                refused = await client.post(target, headers=headers, params=swapped, json=payload)
+                assert refused.status_code == 409
+                receipt = await client.get(f"{target}/{payload['operation_id']}", headers=headers, params=swapped)
+                assert receipt.status_code == 409
+    asyncio.run(exercise())
+    with contextlib.closing(sqlite3.connect(path)) as reader:
+        assert reader.execute("SELECT status FROM tasks WHERE id = ?", (decision["task"],)).fetchone() == ("triage",)
+        assert reader.execute("SELECT count(*) FROM dashboard_triage_release_receipts").fetchone() == (0,)
+
+
+@pytest.mark.platforms("posix")
+def test_dashboard_triage_release_enabled_mixed_patch_rolls_back(authenticated_triage_board):
+    app, path, _, _, _, _ = authenticated_triage_board
+    with kbc.connect_closing(board="planning") as conn:
+        task_id = kb.create_task(conn, title="Unenrolled card")
+        before = conn.execute("SELECT status, action_generation FROM tasks WHERE id = ?", (task_id,)).fetchone()
+
+    async def exercise():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+        ) as client:
+            response = await client.patch(
+                f"/api/plugins/kanban/tasks/{task_id}", params={"board": "planning"},
+                headers={"Authorization": "Bearer resolver"},
+                json={"status": "triage", "priority": 7, "title": ""},
+            )
+            assert response.status_code == 400, response.text
+    asyncio.run(exercise())
+    with contextlib.closing(sqlite3.connect(path)) as reader:
+        assert reader.execute(
+            "SELECT status, action_generation, priority FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone() == (*tuple(before), 0)
+
+
+@pytest.mark.platforms("posix")
+def test_dashboard_triage_release_process_loss_before_readiness(authenticated_triage_board):
+    app, db_path, decision, target, pins, payload = authenticated_triage_board
+    child = """
+import json, os, sys
+from pathlib import Path
+from hermes_cli.kanban_state_operations import dashboard_triage_release as release
+path, instance, task, body = sys.argv[1:]
+body = json.loads(body)
+release.optional_admin_config = lambda board: release.AdminConfig(Path(path), instance, 1001, (1002,), None)
+release._record_readiness = lambda *args: os._exit(72)
+release.release_hold(
+    "planning", instance,
+    release.ReleaseRequest(task, body["operation_id"], body["hold_id"], body["expected_action_generation"]),
+    release.Resolver("test", "test-issuer", "org", "resolver"),
+)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", child, str(db_path), pins["expected_board_instance"], decision["task"], json.dumps(payload)],
+        cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 72, result.stderr
+
+    async def check():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+        ) as client:
+            recovered = await client.get(
+                f"{target}/{payload['operation_id']}", params=pins,
+                headers={"Authorization": "Bearer resolver"},
+            )
+            assert recovered.json()["decision"] == "committed"
+            assert recovered.json()["readiness"] == "unverified"
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("review_resume", [False, True])
+@pytest.mark.platforms("posix")
+def test_dashboard_triage_release_ready_and_review_resume(authenticated_triage_board, review_resume):
+    from hermes_cli.kanban_ready_monitor import ready_generation
+
+    app, _, decision, target, pins, payload = authenticated_triage_board
+    task_id = decision["task"]
+    with kbc.connect_closing(board="planning") as conn:
+        if review_resume:
+            kb._append_event(conn, task_id, "blocked", {"resume_status": "review"})
+            payload["expected_action_generation"], = conn.execute(
+                "SELECT action_generation FROM tasks WHERE id = ?", (task_id,),
+            ).fetchone()
+        else:
+            parent_id, = kb.parent_ids(conn, task_id)
+            assert kb.complete_task(conn, parent_id, summary="Prerequisite complete", force=True)
+
+    async def exercise():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+        ) as client:
+            headers = {"Authorization": "Bearer resolver"}
+            response = await client.post(target, params=pins, headers=headers, json=payload)
+            assert response.status_code == 200, response.text
+            if review_resume:
+                assert response.json()["decision"] == "refused"
+                replay = await client.post(target, params=pins, headers=headers, json=payload)
+                assert replay.json() == response.json()
+            else:
+                assert response.json()["landing_status"] == "ready"
+    asyncio.run(exercise())
+    with kbc.connect_closing(board="planning") as reader:
+        if review_resume:
+            assert kb.get_task(reader, task_id).status == "triage"
+            assert ready_generation(reader, task_id) is None
+        else:
+            assert kb.get_task(reader, task_id).status == "ready"
+            generation = ready_generation(reader, task_id)
+            assert generation is not None
+            assert reader.execute("SELECT kind FROM task_events WHERE id = ?", (generation[0],)).fetchone()[0] == "status"
+
+
+@pytest.mark.platforms("posix")
+def test_dashboard_triage_release_admits_verified_cookie_and_refresh_only(authenticated_triage_board):
+    app, path, _, target, pins, payload = authenticated_triage_board
+
+    async def exercise():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+        ) as client:
+            missing = await client.post(target, params=pins, json=payload)
+            assert missing.status_code == 401
+            token = await client.post(target, params=pins, json=payload,
+                                      headers={"X-Hermes-Session-Token": "resolver"})
+            assert token.status_code == 403
+            client.cookies.set("hermes_session_at", "resolver")
+            cross_origin = await client.post(
+                target, params=pins, json=payload, headers={"Sec-Fetch-Site": "cross-site"},
+            )
+            assert cross_origin.status_code == 403
+            view = await client.get(target, params=pins)
+            assert view.json()["hold_id"] == payload["hold_id"]
+            with contextlib.closing(sqlite3.connect(path)) as reader:
+                assert reader.execute("SELECT count(*) FROM dashboard_triage_release_receipts").fetchone() == (0,)
+            client.cookies.clear()
+            client.cookies.set("hermes_session_rt", "test-refresh")
+            committed = await client.post(target, params=pins, json=payload)
+            assert committed.json()["decision"] == "committed"
+            assert "test-rotated" in committed.headers["set-cookie"]
+    asyncio.run(exercise())
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("scenario", ["success", "interrupted", "wrong_host"])
+def test_dashboard_triage_release_reassign_fences_replacement(authenticated_triage_board, monkeypatch, scenario):
+    app, _, _, _, _, _ = authenticated_triage_board
+    with kbc.connect_closing(board="planning") as conn:
+        task_id = kb.create_task(conn, title="Running task", assignee="before")
+        assert kb.claim_task(conn, task_id, expect_assignee="before")
+        if scenario == "wrong_host":
+            conn.execute("UPDATE tasks SET worker_pid = 987654 WHERE id = ?", (task_id,))
+
+    native_termination = kb._terminate_reclaimed_worker
+    during_termination = []
+
+    def terminate(*args, **kwargs):
+        with kbc.connect_closing(board="planning") as conn:
+            during_termination.append(kb.claim_task(conn, task_id, expect_assignee="after"))
+        if len(during_termination) == 1:
+            if scenario == "interrupted":
+                raise RuntimeError("interrupted after durable reassignment")
+            if scenario == "wrong_host":
+                with monkeypatch.context() as remote:
+                    remote.setattr(kb, "_host_prefix", lambda: "different-test-host:")
+                    return native_termination(*args, **kwargs)
+        return {"terminated": True}
+
+    monkeypatch.setattr(kb, "_terminate_reclaimed_worker", terminate)
+
+    async def exercise():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+        ) as client:
+            result = await client.post(
+                "/api/plugins/kanban/tasks/bulk", params={"board": "planning"},
+                headers={"Authorization": "Bearer resolver"},
+                json={"ids": [task_id], "assignee": "after", "reclaim_first": True},
+            )
+            assert result.json()["results"] == [{"id": task_id, "ok": True}]
+            if scenario != "success":
+                with kbc.connect_closing(board="planning") as conn:
+                    assert kb.claim_task(conn, task_id, expect_assignee="after") is None
+                retried = await client.post(
+                    "/api/plugins/kanban/tasks/bulk", params={"board": "planning"},
+                    headers={"Authorization": "Bearer resolver"},
+                    json={"ids": [task_id], "assignee": "after", "reclaim_first": True},
+                )
+                assert retried.json()["results"] == [{"id": task_id, "ok": True}]
+    asyncio.run(exercise())
+    assert during_termination == ([None] if scenario == "success" else [None, None])
+    with kbc.connect_closing(board="planning") as conn:
+        assert kb.claim_task(conn, task_id, expect_assignee="after")
+
+
+@pytest.mark.platforms("posix")
+def test_dashboard_triage_release_deleted_task_cannot_admit_new_receipt(authenticated_triage_board):
+    app, path, _, target, pins, payload = authenticated_triage_board
+    headers = {"Authorization": "Bearer resolver"}
+    receipt = f"{target}/{payload['operation_id']}"
+
+    async def exercise():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+        ) as client:
+            committed = await client.post(target, headers=headers, params=pins, json=payload)
+            assert committed.json()["decision"] == "committed"
+            ack = await client.post(
+                f"{receipt}/acknowledge", headers=headers, params=pins,
+                json={"decision_token": committed.json()["decision_token"]},
+            )
+            assert ack.json()["decision"] == "committed"
+            deleted = await client.delete(
+                target.removesuffix("/triage-release"), headers=headers, params={"board": "planning"},
+            )
+            assert deleted.json()["deleted"] is True
+            replay = await client.post(target, headers=headers, params=pins, json=payload)
+            assert replay.json() == committed.json()
+            stale = await client.post(
+                target, headers=headers, params=pins, json={**payload, "operation_id": str(uuid4())},
+            )
+            assert stale.status_code == 409, stale.text
+    asyncio.run(exercise())
+    with contextlib.closing(sqlite3.connect(path)) as reader:
+        assert reader.execute("SELECT count(*) FROM dashboard_triage_release_receipts").fetchone() == (1,)

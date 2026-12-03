@@ -460,14 +460,19 @@ def test_tracked_connection_authorizer_restored_after_guard_error(kanban_home):
         assert conn._hermes_authorizer_locked is False
 
 
-def test_tracked_connection_without_authorizer_ends_without_one(kanban_home):
+@pytest.mark.parametrize("use_default_policy", [False, True])
+def test_tracked_connection_restores_its_original_policy(kanban_home, use_default_policy):
     with kbc.connect() as conn:
         task_id = _create_triage(conn)
-        kb.guarded_specify_triage_task(
+        if not use_default_policy:
+            conn.set_authorizer(None)
+        original_policy = conn._hermes_authorizer_callback
+        assert (original_policy is not None) == use_default_policy
+        receipt = kb.guarded_specify_triage_task(
             conn, task_id, guard=lambda _c, _t: kb.TriageReleaseGuardResult(True)
         )
-        assert conn._hermes_authorizer_callback is None
-        # No policy is left behind: a function call is not denied afterwards.
+        assert receipt.released
+        assert conn._hermes_authorizer_callback is original_policy
         assert conn.execute("SELECT abs(-1)").fetchone()[0] == 1
 
 

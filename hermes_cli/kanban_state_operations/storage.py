@@ -888,3 +888,31 @@ def block_task_transition(
 
 def compatibility_operation_id(task_id: str) -> str:
     return f"legacy-block:{task_id}:{secrets.token_hex(12)}"
+
+
+def record_archive_worker_termination(
+    conn: sqlite3.Connection,
+    task_id: str,
+    termination: dict[str, Any],
+    run_id: Optional[int],
+) -> None:
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    db_path = kbc._main_db_file(conn)
+    if not db_path:
+        raise ValueError("archive audit requires a file-backed Kanban database")
+    with kbc._protected_connection(db_path, operation="archive") as private:
+        try:
+            kbc._execute_boundary_with_retry(private, "BEGIN IMMEDIATE")
+            kb._append_event(
+                private,
+                task_id,
+                "archive_worker_termination",
+                termination,
+                run_id=run_id,
+            )
+            kbc._execute_boundary_with_retry(private, "COMMIT")
+        except BaseException:
+            _rollback(private)
+            raise

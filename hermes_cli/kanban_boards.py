@@ -98,7 +98,7 @@ def _cmd_boards_rm(args: argparse.Namespace) -> int:
     force_delete = getattr(args, "delete", False) or getattr(args, "boards_action", "") == "delete"
     try:
         res = kb.remove_board(args.slug, archive=not force_delete)
-    except ValueError as exc:
+    except (ValueError, RuntimeError, OSError) as exc:
         return _err(f"kanban boards rm: {exc}")
     if res["action"] == "archived":
         print(f"Board {res['slug']!r} archived → {res['new_path']}\n"
