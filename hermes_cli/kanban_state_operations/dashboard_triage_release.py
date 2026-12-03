@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import sys
 import time
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
@@ -19,7 +20,6 @@ if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 logger = logging.getLogger(__name__)
-_CONFIG_DIR = Path("/etc/hermes/kanban-triage-release")
 
 
 class ReleaseConflict(RuntimeError):
@@ -259,10 +259,15 @@ def generation(value) -> int:
     return value
 
 
+def _config_directory() -> Path:
+    system_config = "/private/etc" if sys.platform == "darwin" else "/etc"
+    return Path(system_config) / "hermes/kanban-triage-release"
+
+
 def _trusted_config_bytes(board: str) -> bytes:
     current = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     try:
-        for part in (*_CONFIG_DIR.parts[1:], f"{board}.json"):
+        for part in (*_config_directory().parts[1:], f"{board}.json"):
             last = part == f"{board}.json"
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             descriptor = os.open(part, flags if last else flags | os.O_DIRECTORY, dir_fd=current)

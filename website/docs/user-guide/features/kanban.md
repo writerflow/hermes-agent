@@ -866,7 +866,8 @@ hermes kanban --board <slug> triage-release-hold cancel --decision cancellation.
 ```
 
 The fixed file `/etc/hermes/kanban-triage-release/<slug>.json` must be
-root-owned and protected from non-owner writes. Its fields are `database`
+root-owned and protected from non-owner writes. On macOS, Hermes opens the
+same file through its canonical path under `/private/etc`. Its fields are `database`
 (the canonical absolute database path), `board_instance` (the persisted
 board UUID), `admin_uid`, `agent_uids`, `policy_key` (the hexadecimal public
 Ed25519 key), and `enrollment_enabled`. Use a distinct administrator OS

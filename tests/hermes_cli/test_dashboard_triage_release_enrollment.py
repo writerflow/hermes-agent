@@ -259,7 +259,7 @@ def test_dashboard_hold_config_refuses_a_symlink(tmp_path, monkeypatch):
     target.write_bytes(b"{}")
     config = tmp_path / "planning.json"
     config.write_bytes(b"{}")
-    monkeypatch.setattr(release, "_CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(release, "_config_directory", lambda: tmp_path)
     original_fstat = os.fstat
 
     def trusted_test_owner(fd):
@@ -273,3 +273,30 @@ def test_dashboard_hold_config_refuses_a_symlink(tmp_path, monkeypatch):
     with pytest.raises(OSError) as refusal:
         release._trusted_config_bytes("planning")
     assert refusal.value.errno == ELOOP
+
+
+@pytest.mark.platforms("posix")
+def test_dashboard_hold_config_uses_the_canonical_macos_path(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from hermes_cli.kanban_state_operations import dashboard_triage_release as release
+
+    config_dir = tmp_path / "private/etc/hermes/kanban-triage-release"
+    config_dir.mkdir(parents=True)
+    (tmp_path / "etc").symlink_to("private/etc", target_is_directory=True)
+    (config_dir / "planning.json").write_bytes(b"{}")
+    original_open = os.open
+    original_fstat = os.fstat
+
+    def open_test_root(path, flags, **kwargs):
+        return original_open(tmp_path if path == "/" else path, flags, **kwargs)
+
+    def trusted_test_owner(fd):
+        actual = original_fstat(fd)
+        return SimpleNamespace(st_uid=0, st_mode=actual.st_mode & ~0o022, st_size=actual.st_size)
+
+    monkeypatch.setattr(release, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(release, "os", SimpleNamespace(**(vars(os) | {
+        "open": open_test_root, "fstat": trusted_test_owner,
+    })))
+    assert release._trusted_config_bytes("planning") == b"{}"
