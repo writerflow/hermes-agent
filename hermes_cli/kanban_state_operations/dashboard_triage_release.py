@@ -213,7 +213,7 @@ class Decision:
 def effective_uid() -> int:
     if os.name != "posix":
         raise PermissionError("Dashboard hold administration requires POSIX")
-    return os.geteuid()
+    return os.geteuid()  # windows-footgun: ok — guarded by the POSIX check above
 
 
 def _closed_object(pairs):
@@ -273,7 +273,8 @@ def _trusted_config_bytes(board: str) -> bytes:
                 raise PermissionError("Dashboard hold configuration requires root-owned protected paths")
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > 16384:
             raise PermissionError("Dashboard hold configuration must be a small regular file")
-        with os.fdopen(os.dup(current), "rb") as stream:
+        config_fd = os.dup(current)
+        with os.fdopen(config_fd, "rb") as stream:
             return stream.read(16385)
     finally:
         os.close(current)
