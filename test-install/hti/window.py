@@ -368,7 +368,7 @@ class WindowRun:
 
 # ---------- the deciding window (WRI-2748 runs it with `hti window`) ----------
 
-DECIDING_RATES = {               # (period s, profiles): starting rates, sized against the TRD r3 floors
+DECIDING_RATES = {               # (period s, profiles): starting rates chosen here, sized against the TRD r3 floors
     'hosted_rpc': (60.0, 3),
     'websocket': (300.0, 3),
     'api_turn': (60.0, 3),
@@ -440,7 +440,7 @@ def deciding_plan(run, window_s, stacks=True) -> dict:
 def run_window(cfg, run_id, image, hours, control=False, docker=None):
     """`hti window`: launch the image, run a deciding window under the live guard, keep the record.
 
-    Every abort runs `hti stop` (purge only when the guard asks for it); a normal end runs
+    Every abort the loop sees runs `hti stop` (purge only when the guard asks for it); a normal end runs
     `hti stop` and keeps `<root>/<run-id>/record/` for `hti decide`.
     """
     from . import pin

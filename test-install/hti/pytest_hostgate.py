@@ -73,7 +73,7 @@ class GateControl:
     """Drives a RunControl from the session guard: pause and abort stop registered load and outages.
 
     On any abort it also runs every registered teardown (each host test registers the
-    `hti stop` of the runs it launched), so an abort leaves no test container running.
+    `hti stop` of the runs it launched), so an abort stops every run a host test registered.
     Registration is refused while the guard is paused or after it aborted.
     """
 

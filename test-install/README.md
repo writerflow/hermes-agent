@@ -70,14 +70,16 @@ Run from `test-install/` (or with `test-install` on `PYTHONPATH`). Exit codes: 0
 | Sample live gateway I/O pressure, write thresholds | `python -m hti baseline --config run.toml --duration 600 --rule interim` |
 | Build the pin image (run-root guard, then disk-gated; the build context under `<root>/build` is removed afterwards) | `python -m hti image build-pin --config run.toml --pin-clone <read-only clone with v0.23.6>` |
 | Build a control image | `python -m hti image build-control --config run.toml --pin-clone <clone> --which u1` |
+| Build the py-spy stack sampler (prints the image ID for `stacks_image`) | `python -m hti image build-sampler --config run.toml` |
 | Start the gateway container | `python -m hti launch --config run.toml --run-id R --image hti-pin:v0.23.6` |
+| Run a deciding window (WRI-2748): launch, drive, inject, record, then `hti stop` (80 h is an example; paused time does not count) | `python -m hti window --config run.toml --run-id R --image hti-pin:v0.23.6 --hours 80` |
 | List anything the harness made | `python -m hti status` |
 | Stop, and remove everything | `python -m hti stop --config run.toml --run-id R --purge` |
 | Decide from a record | `python -m hti decide --record <root>/R/record --mode deciding --controls controls.json` |
 
 ### Preflight and per-mount budgets
 
-`preflight` and `launch` check each mount on its own: the images estimate (or the measured size) against the Docker root's mount, the root and copies budgets against the run root's mount. Start refuses when current use plus the budget reaches the mount's `start` limit. During builds a watcher polls every 5 s (starting value) and at the `abort` limit kills the build, prunes `hti-builder` and removes the partial tag.
+`preflight` and `launch` also check that the config's `docker_root` is the daemon's own `DockerRootDir` (`docker info`), so the Docker-root budget is measured on the right disk. `preflight` and `launch` check each mount on its own: the images estimate (or the measured size) against the Docker root's mount, the root and copies budgets against the run root's mount. Start refuses when current use plus the budget reaches the mount's `start` limit. During builds a watcher polls every 5 s (starting value) and at the `abort` limit kills the build, prunes `hti-builder` and removes the partial tag.
 
 ### Baseline and thresholds
 
@@ -98,7 +100,12 @@ The guard reads the live gateway log, `systemctl --user show hermes-gateway.serv
 
 `RunControl` turns a pause or abort into: stop scheduling, stop the slow-disk load, send CONT to a stopped owner, then write the record. Paused time does not count toward the window.
 
-What is wired in this PR: during host tests the session guard drives a `RunControl` through the host gate. Host tests register their `LoadGen` and `QuietOwner` with `host_gate.register(...)`, and any pause or abort during a test fails that test. If an event handler raises, the guard records the error and aborts instead of stopping. The run loop of a deciding window is not built yet (see the PR's deferred list), so nothing schedules work there to stop.
+Who tears down after an abort: every abort asks for `hti stop` of the run. A guard abort that asks for a purge (a disk at its abort limit) runs `hti stop --purge`; any other abort (a second strike, a failed event handler, an error or interrupt in the loop) runs `hti stop` and keeps the record.
+
+- In `hti window`, `hti.window.WindowRun` does it: the guard runs on its own thread, its events drive the window's `RunControl`, and the loop ends and runs `hti stop` once the guard has aborted.
+- In host tests, the session guard drives a `RunControl` through the host gate. Host tests register their `LoadGen`, `QuietOwner` and the `hti stop` of each run (`PinRun` does this) with `host_gate.register(...)`; on any abort the gate runs every registered stop. The gate refuses new registrations while the guard is paused or after it aborted, and any pause or abort during a test fails that test.
+
+If an event handler raises, the guard records the error and aborts instead of stopping.
 
 Limit: a watchdog strike that does not kill leaves no log line and no unit change, so the guard cannot see it.
 
@@ -120,8 +127,23 @@ Control images (`hti-control-u1:v0.23.6`, `hti-control-u2:v0.23.6`) carry `hti.r
 | `outages.jsonl` | `inject.QuietOwner` and `inject.StopRestart` through `observer.JsonlRecord` |
 | `slowdisk.csv` | `slowdisk.ProbeLoop` |
 | `stacks/` (py-spy dumps plus `index.jsonl`) | `stacks.sample` |
-| `runs.jsonl`, `hits.json`, `watchdog.jsonl`, `window.json`, `slowdisk.json`, `guard.jsonl` | shape defined by `hti.evaluate.Record`; the run loop that writes them during a window is bound on the host with the pin image (see the PR's deferred list) |
+| `runs.jsonl` (one row per finished Kanban run, `hti.runs.RunTracker`), `hits.json`, `watchdog.jsonl` (watchdog kill lines of the test gateway), `window.json` (paused and unpaused time, completed turns, abort reason), `slowdisk.json`, `guard.jsonl` | `hti.window.WindowRun` |
 | `decision.json` (per-budget U2 table: budget, eligible n, counted, result, bound) | `decide` |
+
+## The host binding (`hti.pin`)
+
+A `PinRun` launches the pin (or a control) image with every launch guard, then adds, on the run's internal network:
+
+- the test install's own home under `<root>/<run-id>/data`: profile configs seeded from allowlisted live `config.yaml` keys, with an overlay that points every profile at the fake model, and a `.env` per profile with a random API key (mode 600). The key is passed to calls on stdin, not in an argv or the launch env;
+- the fake model server and a driver container (read-only, user nobody, no mounts) that makes the HTTP calls.
+
+Clients: API-server turns, Kanban cards on the run's own board, cron jobs, and WebSocket RPCs through the pin's own client. The deciding window's starting rates are in `hti.window.DECIDING_RATES`; they meet the TRD floors on paper (`tests/test_window.py`), not yet on the host.
+
+Open points the host tests decide:
+- whether the `hosted_rpc` site (`session.create` over the WebSocket) reaches the hosted-RPC create path the u1 control delays (`test_u1_positive_control_fires`);
+- whether an API-server turn on the pin runs in a managed worker whose control-pipe holder is the owner (`test_owner_found_in_live_container`).
+
+Not built: the `api_turn_recovery` site counts only when the observer confirms a recovery, and no code in `hti` calls `HitCounter.confirm` yet, so a deciding window misses that U1 floor. `runs.jsonl` cannot yet tell an intended park or an adoptable run; both are recorded as false.
 
 ## U2 per budget (D-2)
 

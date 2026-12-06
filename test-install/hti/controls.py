@@ -50,6 +50,7 @@ def launch_env(which, kind, threshold_s=5.0) -> dict:
 
 
 KINDS = {('u1', 'fire'), ('u1', 'below'), ('u2', 'fire')}
+# Starting values chosen here, not measured: re-check them in the first host run.
 U1_WINDOW_S = 30 * 60
 U1_DRIVE_EVERY_S = 5.0
 U2_WINDOW_S = 60 * 60
