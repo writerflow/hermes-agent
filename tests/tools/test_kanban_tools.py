@@ -462,6 +462,33 @@ def test_block_rejects_malformed_subject_without_effects(worker_env):
         assert list(conn.iterdump()) == before
 
 
+@pytest.mark.parametrize("kind,subject", [
+    (None, "adrian/decision"),
+    ("needs_input", None),
+    ("needs_input", ""),
+    ("needs_input", "  "),
+    ("needs_input", "owner/decision/extra"),
+    ("needs_input", "owner /decision"),
+    ("needs_input", "öwner/decision"),
+    ("needs_input", "a" * 65 + "/decision"),
+    ("needs_input", "owner/" + "a" * 65),
+    ("capability", "two words"),
+    ("transient", 4),
+    ("invalid", "valid"),
+    ("dependency", "t_ABCDEF12"),
+])
+def test_block_invalid_identity_never_mutates(worker_env, kind, subject):
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    with kbc.connect() as conn:
+        before = list(conn.iterdump())
+    result = json.loads(kt._handle_block({"reason": "waiting", "kind": kind, "subject": subject}))
+    assert result.get("error"), result
+    with kbc.connect() as conn:
+        assert list(conn.iterdump()) == before
+
+
 def test_block_happy_path(worker_env):
     from tools import kanban_tools as kt
     out = kt._handle_block({"reason": "need clarification", "kind": "needs_input", "subject": "adrian/decision"})
