@@ -41,6 +41,20 @@ def test_kanban_tools_hidden_without_env_var(monkeypatch, tmp_path):
 # Handler happy paths
 # ---------------------------------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def isolate_board(monkeypatch, tmp_path):
+    """Keep every default board connection in the per-test sandbox."""
+    from pathlib import Path
+    from hermes_cli import kanban_db as kb
+
+    db_path = tmp_path / "board.db"
+    assert not tmp_path.resolve().is_relative_to((Path.home() / ".hermes").resolve())
+    assert db_path.resolve().is_relative_to(tmp_path.resolve())
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
+    assert Path(kb.kanban_db_path()).resolve() == db_path.resolve()
+
+
 @pytest.fixture
 def worker_env(monkeypatch, tmp_path):
     """Simulate being a worker: HERMES_HOME isolated, HERMES_KANBAN_TASK set
@@ -388,6 +402,7 @@ def test_complete_goal_mode_rejected_by_judge(monkeypatch, tmp_path):
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
     conn = kbc.connect()
+    assert _Path(conn.execute("PRAGMA database_list").fetchone()[2]).resolve() == (tmp_path / "board.db").resolve()
     try:
         goal_task_id = kb.create_task(
             conn, title="goal-mode-test", assignee="test-worker",
@@ -880,6 +895,7 @@ def test_unblock_with_pending_parents_returns_todo(monkeypatch, tmp_path):
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
     conn = kbc.connect()
+    assert _Path(conn.execute("PRAGMA database_list").fetchone()[2]).resolve() == (tmp_path / "board.db").resolve()
     try:
         parent = kb.create_task(conn, title="parent", assignee="worker")
         child = kb.create_task(conn, title="child", assignee="worker", parents=[parent])
@@ -1093,6 +1109,7 @@ def test_orchestrator_complete_any_task_allowed(monkeypatch, tmp_path):
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
     conn = kbc.connect()
+    assert _P(conn.execute("PRAGMA database_list").fetchone()[2]).resolve() == (tmp_path / "board.db").resolve()
     try:
         tid = kb.create_task(conn, title="child to close out")
         conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (tid,))
