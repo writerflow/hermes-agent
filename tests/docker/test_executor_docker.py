@@ -52,11 +52,11 @@ def pin_export(tmp_path_factory):
 
 @pytest.fixture
 def run_probe(pin_export, tmp_path):
-    def run(*names, timeout=600, image=IMAGE):
+    def run(*names, timeout=600, image=IMAGE, executor_class=DockerExecutor):
         name = f"patch-build-test-{os.getpid()}-{tmp_path.name[-20:]}".replace("_", "-")
         log = tmp_path / "probe.log"
         paths = [f"tests/patch_probe/{n}" for n in names]
-        result = DockerExecutor(image).run(pin_export, paths, timeout, log_path=log, name=name)
+        result = executor_class(image).run(pin_export, paths, timeout, log_path=log, name=name)
         return SimpleNamespace(exit=result.exit, timed_out=result.timed_out, category=result.category,
                                log_text=log.read_text() if log.exists() else "", container=name)
     return run
@@ -119,3 +119,29 @@ def test_dependency_change_fixture_reported(fx):
     code = fx.run(provider=FakeProvider({901: fx.meta(901, head)}), executor=DockerExecutor(IMAGE))
     assert code == 2
     assert fx.last_report()["prs"][0]["category"] == "dependency-change"
+
+
+def _without(*options):
+    """A DockerExecutor with the named option pairs removed: the negative controls below."""
+    class Loosened(DockerExecutor):
+        def argv(self, export_dir, test_paths, name):
+            argv = super().argv(export_dir, test_paths, name)
+            for flag, value in options:
+                i = argv.index(flag)
+                assert argv[i + 1] == value
+                del argv[i:i + 2]
+            return argv
+    return Loosened
+
+
+def test_network_probe_fails_when_the_network_is_allowed(run_probe):
+    r = run_probe("test_probe_network.py", executor_class=_without(("--network", "none")))
+    assert r.exit not in (0, None), r.log_text[-3000:]
+    assert "FAILED tests/patch_probe/test_probe_network.py::test_no_dns" in r.log_text
+    assert "FAILED tests/patch_probe/test_probe_network.py::test_no_outbound_connection" in r.log_text
+
+
+def test_capability_probe_fails_without_cap_drop(run_probe):
+    r = run_probe("test_probe_caps.py", executor_class=_without(("--cap-drop", "ALL")))
+    assert r.exit not in (0, None), r.log_text[-3000:]
+    assert "FAILED tests/patch_probe/test_probe_caps.py::test_no_capabilities" in r.log_text

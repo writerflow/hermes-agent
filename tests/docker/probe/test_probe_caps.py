@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 
@@ -8,7 +9,10 @@ def _status(field):
     raise AssertionError(field)
 
 
-def test_no_effective_capabilities():
+def test_no_capabilities():
+    # CapEff is 0 for any non-root user; CapBnd is 0 only when every capability was dropped.
+    assert int(_status("CapBnd"), 16) == 0, _status("CapBnd")
+    assert int(_status("CapPrm"), 16) == 0
     assert int(_status("CapEff"), 16) == 0
 
 
@@ -17,6 +21,4 @@ def test_no_new_privileges():
 
 
 def test_not_root():
-    import os
-
     assert os.getuid() != 0

@@ -1,4 +1,6 @@
 import socket
+import subprocess
+import sys
 
 import pytest
 
@@ -9,5 +11,10 @@ def test_no_outbound_connection():
 
 
 def test_no_dns():
-    with pytest.raises(OSError):
-        socket.getaddrinfo("github.com", 443)
+    # The pin's conftest fences socket.getaddrinfo inside the test process, so resolve in a
+    # child process, which is outside that fence and sees only the container's network.
+    proc = subprocess.run(
+        [sys.executable, "-c", "import socket; socket.getaddrinfo('github.com', 443)"],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode != 0, "DNS resolved: the container has a network"
