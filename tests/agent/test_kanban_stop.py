@@ -73,6 +73,19 @@ def test_nudge_when_no_terminal_tool(clear_kanban_env):
     assert "t_46be8aa5" in nudge
 
 
+def test_nudges_require_block_identity(clear_kanban_env):
+    from agent.kanban_turn_recovery import build_recovery_nudge
+    from agent.prompt_builder import KANBAN_GUIDANCE
+
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
+    nudges = [KANBAN_GUIDANCE, build_kanban_stop_nudge(messages=[]),
+              build_recovery_nudge({}, attempt=1, max_attempts=2, task_id="t_abc")]
+    for nudge in nudges:
+        assert nudge is not None
+        assert "kind=" in nudge and "subject=" in nudge
+        assert "kanban_block(reason=...)" not in nudge
+
+
 def test_no_nudge_after_kanban_complete(clear_kanban_env):
     clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_abc")
     messages = [
