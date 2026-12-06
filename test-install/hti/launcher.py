@@ -143,7 +143,7 @@ def run_dir(cfg, run_id) -> Path:
 
 
 def launch(cfg, run_id, image, *, docker=None, control=False, statvfs=os.statvfs, stat=os.stat,
-           devices=None, weight_state=None, network_internal=True, scope_of=None) -> LaunchResult:
+           devices=None, weight_state=None, network_internal=True, scope_of=None, extra_env=None) -> LaunchResult:
     """Start the gateway container under every guard; raise Refused (2) or ProbeFailed (4)."""
     docker = docker or DockerCLI()
     devices = devices or iocontrol.resolve_devices
@@ -169,7 +169,8 @@ def launch(cfg, run_id, image, *, docker=None, control=False, statvfs=os.statvfs
     labels = [f'hti.run={run_id}']
     try:
         docker.network_create(f'hti-{run_id}', internal=network_internal, labels=labels)
-        env = {'HTI_RUN_ID': run_id, 'HERMES_UID': str(os.getuid()), 'HERMES_GID': str(os.getgid())}
+        env = {'HTI_RUN_ID': run_id, 'HERMES_UID': str(os.getuid()), 'HERMES_GID': str(os.getgid()),
+               **(extra_env or {})}
         cid = docker.run(gateway_run_argv(cfg, run_id, image, devs, env=env))
         shape = docker.inspect(cid)
         nets = {name: docker.network_internal(name)
@@ -193,7 +194,7 @@ def launch(cfg, run_id, image, *, docker=None, control=False, statvfs=os.statvfs
             raise ProbeFailed(f'launch failed: {exc}') from exc
         raise
     meta = observer.write_meta(cfg.root, run_id, image_tag=image, image_inspect=info, extra={
-        'control': bool(control),
+        'control': bool(control), 'extra_env': dict(extra_env or {}),
         'devices': {k: {'majmin': v.majmin, 'node': v.node} for k, v in devs.items()},
         'io_caps': cfg.io_caps, 'memory_limit': cfg.memory_limit, 'cpus': cfg.cpus,
         'io_weight': weight, 'probes': report.facts, 'io_max': io_state.io_max, 'io_max_verified': True,

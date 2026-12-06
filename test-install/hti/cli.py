@@ -11,7 +11,10 @@ def _cfg(args):
 
 def cmd_launch(args):
     cfg = _cfg(args)
-    res = launcher.launch(cfg, args.run_id, args.image, control=args.control)
+    extra = dict(kv.split('=', 1) for kv in (args.env or []))
+    if extra and not args.control:
+        raise launcher.Refused('--env is for control runs only; pass --control')
+    res = launcher.launch(cfg, args.run_id, args.image, control=args.control, extra_env=extra)
     return {'run_id': res.run_id, 'container': res.container_id, 'role': res.meta.get('role'),
             'probes': res.probes.facts}
 
@@ -102,6 +105,8 @@ def register(sub):
     p.add_argument('--run-id', required=True)
     p.add_argument('--image', required=True)
     p.add_argument('--control', action='store_true', help='allow an image labelled hti.role=control')
+    p.add_argument('--env', action='append', metavar='KEY=VALUE',
+                   help='control runs only, e.g. HTI_U1_DELAY_S=10.0 (see hti.controls.launch_env)')
     p.set_defaults(func=cmd_launch)
 
     p = sub.add_parser('stop', help='CONT a stopped owner, stop load, remove the run')

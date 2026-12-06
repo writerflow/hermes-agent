@@ -1,33 +1,12 @@
-import os
-import subprocess
-from pathlib import Path
-
 import pytest
 
+import pinsource
 from hti import budgets
-
-PIN_COMMIT = 'a6d60eda2aa6d0bf59189a79647ca8e35600a141'
-RAW = f'https://raw.githubusercontent.com/NousResearch/hermes-agent/{PIN_COMMIT}/'
-
 
 @pytest.fixture(scope='session')
 def pin_source(tmp_path_factory):
-    """Reads pin files: from HTI_PIN_SOURCE_DIR (an exported tree) if set, else from GitHub at the
-    pinned commit (content addressed by the commit ID). Fetched files are cached for the session."""
-    local = os.environ.get('HTI_PIN_SOURCE_DIR')
-    cache = tmp_path_factory.mktemp('pin-src')
-
-    def read(rel):
-        if local:
-            return (Path(local) / rel).read_text(encoding='utf-8')
-        p = cache / rel
-        if not p.exists():
-            p.parent.mkdir(parents=True, exist_ok=True)
-            # curl, not urllib: urllib stalled on this host's IPv6 route where curl falls back
-            subprocess.run(['curl', '-sfL', '--max-time', '60', '-o', str(p), RAW + rel], check=True)
-        return p.read_text(encoding='utf-8')
-
-    return read
+    path_of = pinsource.reader(tmp_path_factory.mktemp('pin-src'))
+    return lambda rel: path_of(rel).read_text(encoding='utf-8')
 
 
 def test_budget_table_loads_with_marks():
