@@ -98,8 +98,7 @@ def gateway_run_argv(cfg, run_id, image, devices, env=None):
         '--network', f'hti-{run_id}',
         '--memory', str(cfg.memory_limit), '--cpus', str(cfg.cpus),
     ]
-    for role in ('run_root', 'docker_root'):
-        dev, caps = devices[role].node, cfg.io_caps[role]
+    for dev, caps in iocontrol.effective_caps(cfg, devices).values():
         argv += ['--device-read-bps', f'{dev}:{caps["rbps"]}', '--device-write-bps', f'{dev}:{caps["wbps"]}',
                  '--device-read-iops', f'{dev}:{caps["riops"]}', '--device-write-iops', f'{dev}:{caps["wiops"]}']
     if cfg.io_weight is not None:

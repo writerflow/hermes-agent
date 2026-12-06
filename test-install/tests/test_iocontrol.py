@@ -126,3 +126,27 @@ def test_measured_throttle_slows_fsync_writes(host_gate):
     expected = 64 * 1024 * 1024 / cfg.io_caps['run_root']['wbps']
     assert res['capped_s'] >= 0.8 * expected, res
     assert res['uncapped_s'] < res['capped_s'], res
+
+
+def test_one_disk_for_both_roles_gets_the_tighter_cap_once(tmp_path):
+    """When the run root and the Docker root share a disk (CI runners), each cap is set once at the
+    smaller of the two configured values, and io.max is checked against that."""
+    cfg = _cfg(tmp_path, require_io_weight=False, io_weight_decision='t')
+    same = {'run_root': Device('8:0', '/dev/sda'), 'docker_root': Device('8:0', '/dev/sda')}
+    argv = launcher.gateway_run_argv(cfg, 'R', 'img', same)
+    pairs = [(argv[i], argv[i + 1]) for i in range(len(argv) - 1) if argv[i].startswith('--device-')]
+    assert sorted(pairs) == sorted([('--device-read-bps', '/dev/sda:52428800'),
+                                    ('--device-write-bps', '/dev/sda:20971520'),
+                                    ('--device-read-iops', '/dev/sda:400'),
+                                    ('--device-write-iops', '/dev/sda:200')])
+    state = iocontrol.IoState(io_max={'8:0': {'rbps': 52428800, 'wbps': 20971520, 'riops': 400, 'wiops': 200}})
+    assert iocontrol.caps_mismatches(state, cfg, same) == []
+
+
+def test_container_scope_found_under_either_cgroup_driver(tmp_path):
+    full = 'f' * 64
+    runner = FakeRunner(answers=[(['docker', 'inspect'], Result(0, '[{"Id": "%s"}]' % full, ''))])
+    (tmp_path / 'docker' / full).mkdir(parents=True)
+    assert iocontrol.container_scope(DockerCLI(runner), 'x', cgroup_root=tmp_path) == tmp_path / 'docker' / full
+    (tmp_path / 'system.slice' / f'docker-{full}.scope').mkdir(parents=True)
+    assert iocontrol.container_scope(DockerCLI(runner), 'x', cgroup_root=tmp_path).name == f'docker-{full}.scope'

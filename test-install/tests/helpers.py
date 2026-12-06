@@ -11,7 +11,7 @@ GiB = 1024 ** 3
 
 def config_text(root, *, live_roots=None, require_io_weight=True, io_weight_decision=None,
                 images=8 * GiB, root_budget=50 * GiB, copies=1 * GiB, run_root_limits=(90, 95),
-                memory_limit='6g', cpus=4.0, thresholds_file=None, extra=''):
+                memory_limit='6g', cpus=4.0, thresholds_file=None, extra='', docker_root_limits=(83, 84)):
     live_roots = live_roots if live_roots is not None else ['/home/macpro/.hermes', '/mnt/ssd/hermes']
     lines = [
         'schema = 1',
@@ -33,7 +33,7 @@ def config_text(root, *, live_roots=None, require_io_weight=True, io_weight_deci
         '[io_caps.run_root]', 'rbps = 52428800', 'wbps = 20971520', 'riops = 400', 'wiops = 200',
         '[io_caps.docker_root]', 'rbps = 104857600', 'wbps = 52428800', 'riops = 1000', 'wiops = 500',
         '[budget_bytes]', f'images = {images}', f'root = {root_budget}', f'copies = {copies}',
-        '[disk_limits.docker_root]', 'start = 83', 'abort = 84',
+        '[disk_limits.docker_root]', f'start = {docker_root_limits[0]}', f'abort = {docker_root_limits[1]}',
         '[disk_limits.run_root]', f'start = {run_root_limits[0]}', f'abort = {run_root_limits[1]}',
     ]
     return '\n'.join(lines) + '\n'

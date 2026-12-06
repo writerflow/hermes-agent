@@ -137,11 +137,15 @@ def _docker_leftovers(run_id):
 
 
 def _real_cfg(tmp_path):
+    """L2 config. The Docker-root start limit stays 83 % unless HTI_L2_DOCKER_ROOT_START says
+    otherwise; the CI workflow raises it because a hosted runner's disk is not the live SSD."""
     root = tmp_path / 'root'
     root.mkdir()
+    start = int(os.environ.get('HTI_L2_DOCKER_ROOT_START', '83'))
     return hti_config.load(write_config(
         tmp_path, root, live_roots=[str(tmp_path / 'no-such-live')], require_io_weight=False,
-        io_weight_decision='L2 test: weights not required', memory_limit='256m', cpus=1.0))
+        io_weight_decision='L2 test: weights not required', memory_limit='256m', cpus=1.0,
+        docker_root_limits=(start, min(start + 1, 100))))
 
 
 @pytest.mark.docker

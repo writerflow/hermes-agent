@@ -100,24 +100,36 @@ def read_scope(scope_dir) -> IoState:
     return state
 
 
+def effective_caps(cfg, devices) -> dict:
+    """{majmin: (node, caps)}; a disk shared by both roles gets the smaller value of each cap."""
+    out = {}
+    for role in ('run_root', 'docker_root'):
+        dev, caps = devices[role], cfg.io_caps[role]
+        if dev.majmin in out:
+            node, prev = out[dev.majmin]
+            caps = {k: min(prev[k], caps[k]) for k in caps}
+        out[dev.majmin] = (dev.node, dict(caps))
+    return out
+
+
 def caps_mismatches(state: IoState, cfg, devices) -> list[str]:
     out = []
-    for role, dev in devices.items():
-        want = cfg.io_caps[role]
-        have = state.io_max.get(dev.majmin)
+    for majmin, (_node, want) in effective_caps(cfg, devices).items():
+        have = state.io_max.get(majmin)
         if have is None:
-            out.append(f'{role} {dev.majmin}: no io.max line')
+            out.append(f'{majmin}: no io.max line')
             continue
         for key, value in want.items():
             if have.get(key) != value:
-                out.append(f'{role} {dev.majmin}: {key} is {have.get(key)}, configured {value}')
+                out.append(f'{majmin}: {key} is {have.get(key)}, configured {value}')
     return out
 
 
 def container_scope(docker, cid, cgroup_root='/sys/fs/cgroup') -> Path:
-    """The container's cgroup folder under the systemd driver (docker-<id>.scope)."""
+    """The container's cgroup folder: systemd driver (docker-<id>.scope) or cgroupfs (docker/<id>)."""
     full = docker.inspect(cid)['Id']
-    hits = list(Path(cgroup_root).glob(f'system.slice/docker-{full}.scope'))
+    root = Path(cgroup_root)
+    hits = [p for p in (root / 'system.slice' / f'docker-{full}.scope', root / 'docker' / full) if p.is_dir()]
     if not hits:
         raise DeviceUnknown(f'no cgroup scope found for container {full[:12]}')
     return hits[0]
