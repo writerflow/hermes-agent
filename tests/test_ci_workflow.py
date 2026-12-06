@@ -47,6 +47,8 @@ def test_ci_workflow_stays_minimal():
         for step in job["steps"]:
             if "uses" in step:
                 assert PINNED_USES.match(step["uses"]), step["uses"]
+                if step["uses"].startswith("actions/checkout@"):
+                    assert step.get("with", {}).get("persist-credentials") is False, job_name
 
     unit = jobs["unit"]
     assert unit["timeout-minutes"] == 15

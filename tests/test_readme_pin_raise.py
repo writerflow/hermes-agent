@@ -17,9 +17,9 @@ from conftest import TOOL_ROOT, FakeProvider, git
 COMMANDS = [
     "git fetch upstream refs/tags/<new-tag>:refs/tags/<new-tag>",
     "git rev-parse '<new-tag>^{commit}'",
-    "python scripts/build_patch_branch.py build --list patches.yaml --destination refs/heads/patched/<new-tag> "
+    ".venv/bin/python scripts/build_patch_branch.py build --list patches.yaml --destination refs/heads/patched/<new-tag> "
     "--report-root ~/.cache/hermes-patch-builds",
-    "python scripts/build_patch_branch.py verify --list patches.yaml --ref refs/heads/patched/<new-tag>",
+    ".venv/bin/python scripts/build_patch_branch.py verify --list patches.yaml --ref refs/heads/patched/<new-tag>",
 ]
 
 PIN_FIELDS = {"tag", "commit", "decided_by", "decided_on", "reference"}
@@ -59,7 +59,7 @@ def _substitute(cmd: str, fx, new_tag: str) -> list[str]:
     cmd = cmd.replace("<new-tag>", new_tag)
     cmd = cmd.replace("~/.cache/hermes-patch-builds", str(fx.report_root))
     argv = shlex.split(cmd)
-    if argv[:2] == ["python", "scripts/build_patch_branch.py"]:
+    if argv[:2] == [".venv/bin/python", "scripts/build_patch_branch.py"]:
         argv = [sys.executable, str(TOOL_ROOT / "scripts" / "build_patch_branch.py")] + [
             str(fx.list_path) if a == "patches.yaml" else a for a in argv[2:]
         ]

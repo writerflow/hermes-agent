@@ -90,9 +90,9 @@ Exit codes (schema 1):
 | Exit | Meaning |
 |---|---|
 | 0 | Succeeded: the destination moved. Status `succeeded-unreviewed-heads` means a carried head differs from its `reviewed_head`; do not use that build until a delta review updates the list |
-| 1 | Stopped: the destination did not move; the report names the PR and the category |
+| 1 | Stopped: the destination did not move by this run; the report names the PR and the category (for example `conflict`, `lookup-failed`, `destination-moved`, `update-failed`) |
 | 2 | Tests failed: the candidate ref exists, the destination did not move |
-| 3 | Usage or lookup error, including a write root under a live path (`live-path`) |
+| 3 | Error: bad list or arguments, a write root under a live path (`live-path`), or an unexpected internal error (`internal-error`, with the report still written). A GitHub lookup failure during `build` is a stop (exit 1, `lookup-failed`); for `verify` it is exit 3 |
 | 4 | This run succeeded, but it found a stale lock and the prior run's outcome was not "not updated": read `prior_run` in the report before using the branch |
 | 5 | Busy: another live run holds the lock |
 
@@ -169,9 +169,9 @@ pin:
 
 ```sh
 # 3. Build the pin image for the new commit (see Setup), then rebuild and read the report.
-python scripts/build_patch_branch.py build --list patches.yaml --destination refs/heads/patched/<new-tag> --report-root ~/.cache/hermes-patch-builds
+.venv/bin/python scripts/build_patch_branch.py build --list patches.yaml --destination refs/heads/patched/<new-tag> --report-root ~/.cache/hermes-patch-builds
 # 4. Verify the built branch.
-python scripts/build_patch_branch.py verify --list patches.yaml --ref refs/heads/patched/<new-tag>
+.venv/bin/python scripts/build_patch_branch.py verify --list patches.yaml --ref refs/heads/patched/<new-tag>
 ```
 
 Read the report: carried PRs that now conflict need a pin-adjusted version with its own
