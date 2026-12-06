@@ -51,7 +51,24 @@ def cmd_image(args):
     return {'tag': tag, 'size': images.read_sizes(cfg).get(tag)}
 
 
+def cmd_baseline(args):
+    from . import baseline
+    cfg = _cfg(args)
+    launcher.check_root(cfg)
+    rule = args.rule or ('day' if args.duration >= 24 * 3600 else 'interim')
+    samples = baseline.sample_series(baseline.PressureReader(), args.duration)
+    out = baseline.write_thresholds(cfg, args.out, samples, rule)
+    return {'thresholds': str(out), 'samples': len(samples), 'rule': rule}
+
+
 def register(sub):
+    p = sub.add_parser('baseline', help='sample live gateway I/O pressure (read only) and write thresholds')
+    p.add_argument('--config', required=True)
+    p.add_argument('--duration', type=int, required=True, help='seconds; 600 for an interim host-test baseline')
+    p.add_argument('--out', default='thresholds.toml', help='file name directly under the run root')
+    p.add_argument('--rule', choices=('day', 'interim'))
+    p.set_defaults(func=cmd_baseline)
+
     p = sub.add_parser('preflight', help='run every start guard and report them together')
     p.add_argument('--config', required=True)
     p.set_defaults(func=cmd_preflight)

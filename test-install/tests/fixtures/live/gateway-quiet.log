@@ -1,0 +1,2 @@
+2026-11-27 03:10:00,001 INFO gateway.run: hosted room watcher tick
+2026-11-27 03:10:30,001 WARNING gateway.run: slow turn on profile adrian (12.1s)

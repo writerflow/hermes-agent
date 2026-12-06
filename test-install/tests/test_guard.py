@@ -1,0 +1,179 @@
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+
+from hti import guard as g
+from hti.guard import Guard, GuardConfig, LiveReader, Observation, Thresholds
+
+from helpers import FakeStatvfs, GiB, Result, tree_hash
+
+FIX = Path(__file__).resolve().parent / 'fixtures' / 'live'
+KILL_LINE = (FIX / 'gateway-kill.log').read_text().splitlines()[1]
+MIN = 60.0
+
+
+def _guard(threshold=10.0):
+    return Guard(GuardConfig(disk_abort={'docker_root': 84, 'run_root': 95}), Thresholds(threshold, 'test'))
+
+
+def obs(t, **kw):
+    base = dict(t=t, log_lines=[], main_pid=100, n_restarts=0, gw_some_avg60=0.0, host_some_avg60=1.0,
+                host_full_avg60=0.5, mounts={'docker_root': 82, 'run_root': 10})
+    base.update(kw)
+    return Observation(**base)
+
+
+def kinds(events):
+    return [e.kind for e in events]
+
+
+def test_watchdog_kill_line_pauses_at_once():
+    gd = _guard()
+    assert gd.step(obs(0)) == []
+    ev = gd.step(obs(10, log_lines=[KILL_LINE]))
+    assert kinds(ev) == ['pause'] and 'strike' in ev[0].reason
+    assert gd.state == 'paused'
+    # A quiet ordinary log line does nothing.
+    gd2 = _guard()
+    gd2.step(obs(0))
+    assert gd2.step(obs(10, log_lines=(FIX / 'gateway-quiet.log').read_text().splitlines())) == []
+
+
+def test_mainpid_change_or_nrestarts_increase_pauses():
+    gd = _guard()
+    gd.step(obs(0))
+    assert kinds(gd.step(obs(10, main_pid=101))) == ['pause']
+    gd2 = _guard()
+    gd2.step(obs(0))
+    assert kinds(gd2.step(obs(10, n_restarts=1))) == ['pause']
+    # Both at once are one strike, not two.
+    gd3 = _guard()
+    gd3.step(obs(0))
+    assert kinds(gd3.step(obs(10, main_pid=101, n_restarts=1, log_lines=[KILL_LINE]))) == ['pause']
+    assert gd3.strikes == 1
+
+
+def test_resume_after_60_quiet_minutes_and_second_strike_aborts():
+    gd = _guard()
+    gd.step(obs(0))
+    gd.step(obs(10, log_lines=[KILL_LINE]))
+    assert gd.step(obs(10 + 59 * MIN)) == []
+    assert gd.state == 'paused'
+    assert kinds(gd.step(obs(10 + 60 * MIN))) == ['resume']
+    ev = gd.step(obs(10 + 61 * MIN, main_pid=102))
+    assert kinds(ev) == ['abort'] and gd.state == 'aborted'
+    assert gd.step(obs(10 + 62 * MIN)) == []
+
+
+def test_gateway_io_pressure_over_threshold_for_5_min_pauses_and_10_min_below_resumes():
+    gd = _guard(threshold=10.0)
+    gd.step(obs(0))
+    assert gd.step(obs(10, gw_some_avg60=12.0)) == []
+    assert gd.step(obs(10 + 4 * MIN, gw_some_avg60=12.0)) == []
+    # dipping below resets the 5-minute clock
+    assert gd.step(obs(10 + 4.5 * MIN, gw_some_avg60=9.0)) == []
+    assert gd.step(obs(10 + 5 * MIN, gw_some_avg60=12.0)) == []
+    assert gd.step(obs(10 + 9.9 * MIN, gw_some_avg60=12.0)) == []
+    ev = gd.step(obs(10 + 10 * MIN, gw_some_avg60=12.0))
+    assert kinds(ev) == ['pause'] and 'pressure' in ev[0].reason
+    assert gd.step(obs(11 * MIN, gw_some_avg60=5.0)) == []
+    assert gd.step(obs(20.9 * MIN, gw_some_avg60=5.0)) == []
+    assert kinds(gd.step(obs(21 * MIN, gw_some_avg60=5.0))) == ['resume']
+    # the host figure alone never pauses
+    gd2 = _guard()
+    gd2.step(obs(0))
+    for i in range(1, 20):
+        assert gd2.step(obs(i * MIN, host_some_avg60=90.0, host_full_avg60=60.0)) == []
+
+
+def test_disk_84_percent_on_any_watched_mount_aborts_and_requests_purge():
+    gd = _guard()
+    gd.step(obs(0))
+    ev = gd.step(obs(10, mounts={'docker_root': 84, 'run_root': 10}))
+    assert kinds(ev) == ['abort'] and ev[0].purge is True and 'docker_root' in ev[0].reason
+    gd2 = _guard()
+    gd2.step(obs(0))
+    assert kinds(gd2.step(obs(10, mounts={'docker_root': 82, 'run_root': 95}))) == ['abort']
+
+
+def test_any_read_failure_pauses():
+    gd = _guard()
+    gd.step(obs(0))
+    ev = gd.step(obs(10, read_error='io.pressure: Permission denied'))
+    assert kinds(ev) == ['pause'] and 'read' in ev[0].reason
+    # a first observation that fails also pauses
+    gd2 = _guard()
+    assert kinds(gd2.step(obs(0, read_error='systemctl failed'))) == ['pause']
+    # reads that work again for 10 minutes resume
+    assert gd.step(obs(10 + 9 * MIN)) == []
+    assert kinds(gd.step(obs(10 + 10 * MIN + 1))) == ['resume']
+
+
+def test_paused_time_not_counted_in_window():
+    gd = _guard()
+    gd.step(obs(0))
+    gd.step(obs(100, log_lines=[KILL_LINE]))
+    gd.step(obs(100 + 60 * MIN))  # resume
+    assert gd.window_seconds(100 + 60 * MIN + 50) == pytest.approx(150)
+    assert [e['kind'] for e in gd.log] == ['pause', 'resume']
+
+
+# ---------- live reader ----------
+
+def _live_tree(tmp_path):
+    live = tmp_path / 'live'
+    (live / 'logs').mkdir(parents=True)
+    shutil.copy(FIX / 'gateway-quiet.log', live / 'logs' / 'gateway.log')
+    cg = live / 'cgroup' / 'user.slice/user-1000.slice/user@1000.service/app.slice/hermes-gateway.service'
+    cg.mkdir(parents=True)
+    shutil.copy(FIX / 'io.pressure', cg / 'io.pressure')
+    (live / 'proc').mkdir()
+    shutil.copy(FIX / 'proc-pressure-io', live / 'proc' / 'io')
+    return live
+
+
+def _reader(live, opened):
+    def opener(path, flags, *a):
+        opened.append((str(path), flags))
+        return os.open(path, flags, *a)
+
+    show = (FIX / 'systemctl-show.txt').read_text()
+    return LiveReader(
+        log_path=live / 'logs' / 'gateway.log', cgroup_root=live / 'cgroup', proc_pressure=live / 'proc' / 'io',
+        mounts={'docker_root': '/var/lib/docker'}, runner=lambda argv: Result(0, show, ''),
+        statvfs=lambda p: FakeStatvfs(used=82, avail=18), opener=opener)
+
+
+def test_guard_reader_opens_live_files_read_only(tmp_path):
+    live = _live_tree(tmp_path)
+    before = tree_hash(live)
+    opened = []
+    reader = _reader(live, opened)
+    first = reader.observe(0)
+    assert first.read_error is None
+    assert first.log_lines == []  # tails from the end
+    assert first.main_pid == 3237752 and first.n_restarts == 0
+    assert first.gw_some_avg60 == 0.0 and first.host_some_avg60 == 3.96 and first.host_full_avg60 == 0.88
+    assert first.mounts == {'docker_root': 82}
+    assert tree_hash(live) == before
+    # new lines appended by the (fake) live gateway are read on the next observation
+    with open(live / 'logs' / 'gateway.log', 'a') as fh:
+        fh.write(KILL_LINE + '\n')
+    second = reader.observe(10)
+    assert second.log_lines == [KILL_LINE]
+    write_bits = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+    assert opened and all(flags & write_bits == 0 for _p, flags in opened)
+    assert {Path(p).name for p, _f in opened} >= {'gateway.log', 'io.pressure', 'io'}
+
+
+def test_reader_failure_is_reported_not_raised(tmp_path):
+    live = _live_tree(tmp_path)
+    (live / 'proc' / 'io').unlink()
+    o = _reader(live, []).observe(0)
+    assert o.read_error and 'io' in o.read_error
+    bad = LiveReader(log_path=live / 'logs' / 'gateway.log', cgroup_root=live / 'cgroup',
+                     proc_pressure=live / 'proc' / 'io', mounts={},
+                     runner=lambda argv: Result(1, '', 'Failed to connect to bus'))
+    assert 'systemctl' in bad.observe(0).read_error
