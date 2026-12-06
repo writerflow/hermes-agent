@@ -98,7 +98,8 @@ def test_weight_state_reads_scheduler_and_iocost(tmp_path):
 
 def test_launch_refuses_when_weight_required_but_ineffective(tmp_path):
     env = dict(statvfs=lambda p: FakeStatvfs(used=10 * GiB, avail=900 * GiB), devices=lambda c: DEVICES,
-               weight_state=lambda c, d: (False, 'mq-deadline, no iocost'))
+               weight_state=lambda c, d: (False, 'mq-deadline, no iocost'),
+               docker_root_check=lambda c, d: None)
     cfg = _cfg(tmp_path)  # require_io_weight defaults to true until Adrian records D-1
     assert cfg.require_io_weight is True
     runner = FakeRunner()

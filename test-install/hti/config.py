@@ -140,6 +140,8 @@ def check_docker_root_limits(cfg: RunConfig, stat=os.stat) -> None:
             shared = dev is None or stat(str(live)).st_dev == dev
         except FileNotFoundError:
             continue
+        except PermissionError as exc:
+            raise ConfigError(f'cannot check live root {live}: {exc}') from exc
         if shared:
             raise ConfigError(f'disk_limits.docker_root {lim["start"]}/{lim["abort"]} is above 83/84 and the '
                               f'Docker root may share a disk with live root {live}')

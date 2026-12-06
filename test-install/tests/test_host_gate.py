@@ -178,3 +178,32 @@ def test_session_guard_is_built_with_the_gate_on_event(pytester, monkeypatch, tm
     cfg = write_config(tmp_path, tmp_path, live_roots=[str(tmp_path / 'x')])
     res = _run(pytester, monkeypatch, {'HTI_HOST_TESTS': '1', 'HTI_RUN_CONFIG': str(cfg)})
     assert len(made) == 1 and getattr(made[0], '__self__', None).__class__.__name__ == 'GateControl'
+
+
+def test_gate_register_refuses_once_paused_or_aborted():
+    """PR 53 advisory A2: nothing new may start under a paused or aborted guard."""
+    from hti.guard import GuardEvent
+    ctl = pytest_hostgate.GateControl()
+    ctl.on_event(GuardEvent('pause', 'pressure', 1.0))
+    with pytest.raises(pytest_hostgate.GateClosed, match='paused'):
+        ctl.register(loadgen=FakeLoad())
+    ctl.on_event(GuardEvent('resume', 'cleared', 2.0))
+    ctl.register(loadgen=FakeLoad())
+    ctl.on_event(GuardEvent('abort', 'second strike', 3.0))
+    with pytest.raises(pytest_hostgate.GateClosed, match='aborted'):
+        ctl.register(quiet_owner=FakeOwner())
+
+
+def test_gate_abort_runs_registered_teardowns():
+    """PR 53 advisory A2: on any abort the gate runs `hti stop` for every run a host test registered."""
+    from hti.guard import GuardEvent
+    ctl = pytest_hostgate.GateControl()
+    stopped = []
+    ctl.register(teardown=lambda: stopped.append('run-a'))
+    ctl.register(teardown=lambda: (_ for _ in ()).throw(RuntimeError('stop failed')))
+    ctl.register(teardown=lambda: stopped.append('run-c'))
+    ctl.on_event(GuardEvent('pause', 'pressure', 1.0))
+    assert stopped == []
+    with pytest.raises(RuntimeError, match='stop failed'):
+        ctl.on_event(GuardEvent('abort', 'pause handler failed: x', 2.0))
+    assert stopped == ['run-a', 'run-c'], 'one failing teardown does not skip the others'

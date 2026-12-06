@@ -243,3 +243,48 @@ def test_guard_session_reads_the_configured_gateway_log(tmp_path, monkeypatch):
                                        extra=f'gateway_log = "{tmp_path}/gw.log"'))
     g.GuardSession.for_config(cfg)
     assert Path(seen['log']) == tmp_path / 'gw.log'
+
+
+def test_handler_failure_aborts_with_no_later_abort_reading():
+    """PR 53 advisory A1: the escalation itself aborts; no reading after it would abort."""
+    got = []
+
+    def on_event(ev):
+        got.append(ev)
+        if ev.kind == 'pause':
+            raise RuntimeError('loadgen.stop failed')
+
+    reader = SeqReader([obs(0, read_error='EIO')])   # a read failure pauses; nothing here aborts
+    session = g.GuardSession(reader, _guard(), on_event=on_event, clock=iter(range(0, 1000, 10)).__next__)
+    session.tick()
+    assert kinds(got) == ['pause', 'abort']
+    assert got[1].reason.startswith('pause handler failed: ') and 'loadgen.stop failed' in got[1].reason
+    assert session.guard.state == 'aborted'
+    session.tick()
+    assert kinds(got) == ['pause', 'abort'], 'an aborted guard emits nothing more'
+
+
+def test_reader_crash_inside_the_loop_aborts_and_ends_the_thread():
+    """PR 53 advisory A1: an exception the reader does not turn into read_error, raised in _loop."""
+    got = []
+
+    class CrashAfterFirst:
+        def __init__(self):
+            self.n = 0
+
+        def observe(self, t):
+            self.n += 1
+            if self.n > 1:
+                raise ZeroDivisionError('reader bug')
+            return obs(t)
+
+    session = g.GuardSession(CrashAfterFirst(), _guard(), on_event=got.append, interval=0.01)
+    session.start()          # the first tick runs on the caller's thread and reads cleanly
+    session._thread.join(timeout=5)
+    try:
+        assert not session._thread.is_alive(), 'the loop ends once the guard has aborted'
+        assert kinds(got) == ['abort']
+        assert got[0].reason.startswith('guard tick failed: ') and 'reader bug' in got[0].reason
+        assert any('ZeroDivisionError' in e for e in session.handler_errors)
+    finally:
+        session.stop()

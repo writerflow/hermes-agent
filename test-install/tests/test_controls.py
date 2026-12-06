@@ -71,7 +71,8 @@ def test_launch_refuses_control_tag_without_control_flag(tmp_path, monkeypatch):
     caps = {'8:48': cfg.io_caps['run_root'], '8:0': cfg.io_caps['docker_root']}
     monkeypatch.setattr(launcher.iocontrol, 'read_scope', lambda scope: IoState(io_max=caps))
     env = dict(statvfs=lambda p: FakeStatvfs(used=10 * GiB, avail=900 * GiB), devices=lambda c: devs,
-               weight_state=lambda c, d: (False, 'x'), scope_of=lambda d, c: tmp_path)
+               weight_state=lambda c, d: (False, 'x'), scope_of=lambda d, c: tmp_path,
+               docker_root_check=lambda c, d: None)
     runner = _launch_runner('control', root / 'R' / 'data')
     with pytest.raises(Refused, match='--control') as exc:
         launcher.launch(cfg, 'R', 'hti-control-u1:v0.23.6', docker=DockerCLI(runner), **env)

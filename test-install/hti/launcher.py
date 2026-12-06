@@ -78,6 +78,21 @@ def check_disk(cfg, statvfs, images_bytes=0):
     return verdict
 
 
+def check_docker_root(cfg, docker):
+    """Refuse unless the config's docker_root is the daemon's own DockerRootDir (PR 53 advisory A3).
+
+    The Docker-root disk budget and its abort limit are only meaningful on the right disk.
+    """
+    res = docker.call(['info', '--format', '{{.DockerRootDir}}'], check=False, timeout=30)
+    actual = res.stdout.strip()
+    if res.returncode != 0 or not actual:
+        raise Refused(f'cannot read DockerRootDir from docker info (exit {res.returncode}: '
+                      f'{res.stderr.strip()[:200]})')
+    if Path(os.path.realpath(actual)) != Path(os.path.realpath(str(cfg.docker_root))):
+        raise Refused(f'docker_root {cfg.docker_root} in the config is not the daemon\'s DockerRootDir {actual}')
+    return actual
+
+
 def check_io_weight(cfg, devices, weight_state):
     effective, why = weight_state(cfg, devices)
     if cfg.require_io_weight and not effective:
@@ -142,8 +157,13 @@ def run_dir(cfg, run_id) -> Path:
 
 
 def launch(cfg, run_id, image, *, docker=None, control=False, statvfs=os.statvfs, stat=os.stat,
-           devices=None, weight_state=None, network_internal=True, scope_of=None, extra_env=None) -> LaunchResult:
-    """Start the gateway container under every guard; raise Refused (2) or ProbeFailed (4)."""
+           devices=None, weight_state=None, network_internal=True, scope_of=None, extra_env=None,
+           docker_root_check=check_docker_root, prepare=None) -> LaunchResult:
+    """Start the gateway container under every guard; raise Refused (2) or ProbeFailed (4).
+
+    `prepare(data_dir)` runs after the run folder exists and before any container starts;
+    the pin binding uses it to write the test install's own config and .env there.
+    """
     docker = docker or DockerCLI()
     devices = devices or iocontrol.resolve_devices
     weight_state = weight_state or iocontrol.weight_state
@@ -154,6 +174,8 @@ def launch(cfg, run_id, image, *, docker=None, control=False, statvfs=os.statvfs
     check_disk(cfg, statvfs)
     devs = devices(cfg)
     weight = check_io_weight(cfg, devs, weight_state)
+    if docker_root_check is not None:
+        docker_root_check(cfg, docker)
     info, role = image_role_check(docker, image, control)
 
     rdir = run_dir(cfg, run_id)
@@ -164,6 +186,8 @@ def launch(cfg, run_id, image, *, docker=None, control=False, statvfs=os.statvfs
     data.mkdir()
     os.chmod(data, 0o777)  # the image's own user writes here; the 700 run folder keeps others out
     (rdir / 'record').mkdir()
+    if prepare is not None:
+        prepare(data)
 
     labels = [f'hti.run={run_id}']
     try:

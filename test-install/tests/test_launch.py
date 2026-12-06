@@ -34,8 +34,11 @@ def _env(**kw):
         statvfs=lambda p: FakeStatvfs(used=10 * GiB, avail=900 * GiB),
         devices=lambda cfg: DEVICES,
         weight_state=lambda cfg, devs: (False, 'mq-deadline, no iocost'),
+        docker_root_check=lambda cfg, docker: None,
     )
     base.update(kw)
+    for key in [k for k, v in base.items() if k == 'docker_root_check' and v is None]:
+        del base[key]   # None here means: use the real check against the fake runner
     return base
 
 
@@ -215,3 +218,40 @@ def test_purge_raises_when_the_purge_container_fails(tmp_path):
         assert runner.find('docker', 'run') and (locked / 'f').exists()
     finally:
         os.chmod(locked, 0o700)
+
+
+def test_docker_root_must_match_docker_info(tmp_path):
+    """PR 53 advisory A3: the config's docker_root is checked against the daemon's DockerRootDir."""
+    cfg = _cfg(tmp_path)
+    same = DockerCLI(FakeRunner([(['docker', 'info'], Result(0, '/var/lib/docker\n'))]))
+    launcher.check_docker_root(cfg, same)
+    assert same.runner.calls == [['docker', 'info', '--format', '{{.DockerRootDir}}']]
+    other = DockerCLI(FakeRunner([(['docker', 'info'], Result(0, '/mnt/ssd/docker\n'))]))
+    with pytest.raises(Refused, match='docker_root /var/lib/docker .* DockerRootDir /mnt/ssd/docker'):
+        launcher.check_docker_root(cfg, other)
+    broken = DockerCLI(FakeRunner([(['docker', 'info'], Result(1, '', 'Cannot connect'))]))
+    with pytest.raises(Refused, match='cannot read DockerRootDir'):
+        launcher.check_docker_root(cfg, broken)
+    empty = DockerCLI(FakeRunner([(['docker', 'info'], Result(0, '\n'))]))
+    with pytest.raises(Refused, match='cannot read DockerRootDir'):
+        launcher.check_docker_root(cfg, empty)
+
+
+def test_launch_refuses_a_docker_root_mismatch_before_creating_anything(tmp_path):
+    cfg = _cfg(tmp_path, require_io_weight=False, io_weight_decision='t')
+    runner = FakeRunner([(['docker', 'info'], Result(0, '/somewhere/else\n'))])
+    with pytest.raises(Refused, match='DockerRootDir'):
+        launcher.launch(cfg, 'R', 'img', docker=DockerCLI(runner), **_env(docker_root_check=None))
+    assert [c[:2] for c in runner.calls] == [['docker', 'info']]
+    assert not (cfg.root / 'R').exists()
+
+
+def test_preflight_reports_a_docker_root_mismatch(tmp_path):
+    from hti.preflight import preflight
+    cfg = _cfg(tmp_path, require_io_weight=False, io_weight_decision='t', thresholds_file='t.toml')
+    ok, reasons, _ = preflight(cfg, statvfs=lambda p: FakeStatvfs(used=10 * GiB, avail=900 * GiB),
+                               devices=lambda c: DEVICES, weight_state=lambda c, d: (False, 'x'),
+                               thresholds_check=lambda c: None,
+                               docker_root_check=lambda c: (_ for _ in ()).throw(
+                                   Refused('docker_root /var/lib/docker is not DockerRootDir /x')))
+    assert not ok and any(r.startswith('docker root: ') for r in reasons)

@@ -57,29 +57,56 @@ class _NoScheduler:
         pass
 
 
+class GateClosed(Exception):
+    """Raised by GateControl.register while the guard is paused or after it aborted."""
+
+
+class _Call:
+    def __init__(self, fn):
+        self.fn = fn
+
+    def run(self):
+        self.fn()
+
+
 class GateControl:
-    """Drives a RunControl from the session guard: pause and abort stop registered load and outages."""
+    """Drives a RunControl from the session guard: pause and abort stop registered load and outages.
+
+    On any abort it also runs every registered teardown (each host test registers the
+    `hti stop` of the runs it launched), so an abort leaves no test container running.
+    Registration is refused while the guard is paused or after it aborted.
+    """
 
     def __init__(self):
         from .runcontrol import RunControl
         self.events: list[dict] = []
         self._loads, self._owners = _Fanout('stop'), _Fanout('end_now')
+        self._teardowns = _Fanout('run')
         record = type('Record', (), {'write': lambda _self, entry: self.events.append(entry)})()
         self.run = RunControl(_NoScheduler(), type('L', (), {'stop': lambda _s: self._loads()})(),
                               type('O', (), {'end_now': lambda _s: self._owners()})(), record,
-                              purge=lambda reason: None)
+                              purge=lambda reason: self._teardowns(),
+                              teardown=lambda reason: self._teardowns())
 
-    def register(self, loadgen=None, quiet_owner=None):
+    def register(self, loadgen=None, quiet_owner=None, teardown=None):
+        if self.run.aborted:
+            raise GateClosed('the live-health guard aborted; nothing new may start')
+        if self.run.paused:
+            raise GateClosed('the live-health guard is paused; nothing new may start')
         if loadgen is not None:
             self._loads.items.append(loadgen)
         if quiet_owner is not None:
             self._owners.items.append(quiet_owner)
+        if teardown is not None:
+            self._teardowns.items.append(_Call(teardown))
 
-    def unregister(self, loadgen=None, quiet_owner=None):
+    def unregister(self, loadgen=None, quiet_owner=None, teardown=None):
         if loadgen in self._loads.items:
             self._loads.items.remove(loadgen)
         if quiet_owner in self._owners.items:
             self._owners.items.remove(quiet_owner)
+        if teardown is not None:
+            self._teardowns.items = [c for c in self._teardowns.items if c.fn is not teardown]
 
     def on_event(self, ev):
         if ev.kind == 'resume' and self.run.aborted:
