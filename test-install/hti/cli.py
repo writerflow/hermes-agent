@@ -29,7 +29,43 @@ def cmd_status(args):
             'images': d.image_ids('hti.role')}
 
 
+class PreflightRefused(Exception):
+    exit_code = 2
+
+
+def cmd_preflight(args):
+    from .preflight import preflight
+    ok, reasons, readings = preflight(_cfg(args))
+    if not ok:
+        raise PreflightRefused('; '.join(reasons))
+    return {'ok': True, 'readings': readings}
+
+
+def cmd_image(args):
+    from . import images
+    cfg = _cfg(args)
+    if args.image_cmd == 'build-pin':
+        tag = images.build_pin(cfg, args.pin_clone)
+    else:
+        tag = images.build_control(cfg, args.pin_clone, args.which)
+    return {'tag': tag, 'size': images.read_sizes(cfg).get(tag)}
+
+
 def register(sub):
+    p = sub.add_parser('preflight', help='run every start guard and report them together')
+    p.add_argument('--config', required=True)
+    p.set_defaults(func=cmd_preflight)
+
+    p = sub.add_parser('image', help='disk-gated image builds through hti-builder')
+    isub = p.add_subparsers(dest='image_cmd', required=True)
+    for name in ('build-pin', 'build-control'):
+        q = isub.add_parser(name)
+        q.add_argument('--config', required=True)
+        q.add_argument('--pin-clone', required=True, help='a read-only clone that has tag v0.23.6')
+        if name == 'build-control':
+            q.add_argument('--which', choices=('u1', 'u2'), required=True)
+        q.set_defaults(func=cmd_image)
+
     p = sub.add_parser('launch', help='start the gateway container under every guard')
     p.add_argument('--config', required=True)
     p.add_argument('--run-id', required=True)
