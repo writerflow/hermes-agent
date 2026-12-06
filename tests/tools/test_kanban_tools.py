@@ -673,6 +673,48 @@ def test_block_dependency_without_open_parent_is_refused(worker_env):
         assert list(conn.iterdump()) == before
 
 
+def test_block_dependency_parent_closes_before_transition(worker_env, monkeypatch):
+    """The transaction must refuse a parent closed after worker admission."""
+    import threading
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_task_state as state
+    from tools import kanban_tools as kt
+
+    with kbc.connect() as conn:
+        parent = kb.create_task(conn, title="parent", assignee="other")
+        conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", (parent, worker_env))
+        conn.commit()
+    admitted = threading.Event()
+    resume = threading.Event()
+    original = state.block_task_transition
+
+    def delayed_transition(*args, **kwargs):
+        admitted.set()
+        assert resume.wait(20)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(state, "block_task_transition", delayed_transition)
+    result = []
+    thread = threading.Thread(target=lambda: result.append(json.loads(kt._handle_block({
+        "reason": "wait", "kind": "dependency", "subject": parent,
+    }))))
+    thread.start()
+    try:
+        assert admitted.wait(20)
+        with kbc.connect() as conn:
+            conn.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
+            conn.commit()
+            before = list(conn.iterdump())
+    finally:
+        resume.set()
+        thread.join(30)
+    assert not thread.is_alive()
+    assert result and result[0].get("error"), result
+    with kbc.connect() as conn:
+        assert list(conn.iterdump()) == before
+
+
 def test_heartbeat_extends_claim_expires(worker_env):
     """The kanban_heartbeat tool MUST extend claim_expires, not just
     update last_heartbeat_at — otherwise long-running workers loop the
