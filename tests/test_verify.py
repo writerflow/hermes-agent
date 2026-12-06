@@ -102,3 +102,17 @@ def test_verify_refuses_source_not_in_current_pr(built, capsys):
     capsys.readouterr()
     assert built.verify(provider=provider) == 1
     assert "source not in current PR" in capsys.readouterr().out
+
+
+def test_verify_refuses_source_kind_that_does_not_match_entry(built, capsys):
+    # The list now says PR 701 is carried as a pin-adjusted version; the branch says "open".
+    record = {"branch": "pin-adjusted/v1.0/pr-701", "head": built.heads[701],
+              "based_on_head": built.heads[701], "reason": "fixture", "review": "fixture"}
+    built.write_list([built.entry(701, built.heads[701], pin_adjusted=record),
+                      built.entry(702, built.heads[702])])
+    first = git(built.clone, "rev-list", "--reverse", f"{built.pin}..{built.dest()}").split()[0]
+    capsys.readouterr()
+    assert built.verify(provider=_fresh_provider(built)) == 1
+    out = capsys.readouterr().out
+    assert first in out
+    assert "source kind open does not match" in out
