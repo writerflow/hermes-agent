@@ -189,5 +189,69 @@ def condition_met(samples, phases, threshold_ms=CONDITION_P99_MS):
     return p99 >= threshold_ms, p99
 
 
-def host_reachability(gate):
-    raise NotImplementedError('needs the pin image and the run root (Task 9 host test)')
+HOST_BASELINE_S = 600
+HOST_PHASE_S = 3600
+
+
+def _read_samples(path):
+    import csv
+    out = []
+    if Path(path).exists():
+        with open(path, encoding='utf-8') as fh:
+            for row in csv.DictReader(line for line in fh if not line.startswith('#')):
+                out.append((float(row['t']), float(row['fsync_ms']), float(row['read_ms'])))
+    return out
+
+
+def host_reachability(gate, pin_run=None, window_factory=None, pressure_reader=None, threshold=None,
+                      baseline_s=HOST_BASELINE_S, phase_s=HOST_PHASE_S):
+    """Host (Task 9, at most 2 h): one slow phase on the run root's disk after an unloaded baseline.
+
+    Reports whether the in-container probe's p99 reached the condition and whether the live
+    gateway's own `io.pressure` "some avg60" stayed under the interim threshold. Both series
+    are in the run's record, which `PinRun` keeps under <root>/evidence/<run-id>/.
+    Limit: the run root is a rotational disk, so this is not the live SSD's latency.
+    """
+    import json
+    from . import baseline, pin, window as W
+    if baseline_s + phase_s + W.LOAD_DEADLINE_SLACK_S > 2 * HOUR:
+        raise ValueError('the slow-disk host test is bounded at 2 h')
+    pin_run = pin_run or pin.PinRun
+    window_factory = window_factory or W.WindowRun
+    reader = pressure_reader or baseline.PressureReader()
+    if threshold is None:
+        threshold = baseline.check_thresholds_file(gate.config).threshold
+    phases = [(baseline_s, baseline_s + phase_s)]
+    with pin_run(gate, 'slowdisk') as run:
+        series, holder = [], {}
+
+        def sample_pressure():
+            now = time.time()
+            s = reader.sample(now)
+            series.append({'t': now, 'gw_some_avg60': s.gw_some_avg60, 'host_some_avg60': s.host_some_avg60,
+                           'host_full_avg60': s.host_full_avg60})
+
+        w = window_factory(
+            run.cfg, run.run_id, docker=run.docker, slow_phases=phases,
+            loadgen_factory=lambda deadline: LoadGen(run.docker, run.container, deadline, run.data),
+            disk_probe=lambda: run_probe_in(run.docker, run.container),
+            guard_factory=lambda on_event: pin.GateGuard(
+                gate, on_event, teardown=lambda: holder['w']._request_teardown('host gate abort')),
+            extra_jobs=[('gateway-pressure', PROBE_EVERY_S, sample_pressure)])
+        holder['w'] = w
+        w.run(baseline_s + phase_s + W.LOAD_DEADLINE_SLACK_S)
+        summary = json.loads((run.record / 'slowdisk.json').read_text(encoding='utf-8'))
+        start = summary['phases'][0][0] if summary.get('phases') else float('inf')
+        base = sorted(v for t, f, r in _read_samples(run.record / 'slowdisk.csv') if t < start for v in (f, r))
+        gw = [s['gw_some_avg60'] for s in series if s['gw_some_avg60'] is not None]
+        result = {
+            'condition_met': bool(summary.get('condition_met')), 'p99_ms': summary.get('p99_ms'),
+            'baseline_p99_ms': base[max(1, math.ceil(0.99 * len(base))) - 1] if base else None,
+            'threshold': threshold, 'gateway_some_avg60_max': max(gw) if gw else None,
+            'gateway_pressure_ok': bool(gw) and max(gw) <= threshold, 'pressure_samples': len(series),
+            'limit': 'rotational run-root disk; not the live SSD',
+        }
+        (run.record / 'gateway-pressure.jsonl').write_text(''.join(json.dumps(s) + '\n' for s in series),
+                                                           encoding='utf-8')
+        (run.record / 'host-reachability.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+        return result

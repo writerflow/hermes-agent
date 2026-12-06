@@ -82,13 +82,14 @@ class GateControl:
         self.events: list[dict] = []
         self._loads, self._owners = _Fanout('stop'), _Fanout('end_now')
         self._teardowns = _Fanout('run')
+        self._listeners: list = []
         record = type('Record', (), {'write': lambda _self, entry: self.events.append(entry)})()
         self.run = RunControl(_NoScheduler(), type('L', (), {'stop': lambda _s: self._loads()})(),
                               type('O', (), {'end_now': lambda _s: self._owners()})(), record,
                               purge=lambda reason: self._teardowns(),
                               teardown=lambda reason: self._teardowns())
 
-    def register(self, loadgen=None, quiet_owner=None, teardown=None):
+    def register(self, loadgen=None, quiet_owner=None, teardown=None, listener=None):
         if self.run.aborted:
             raise GateClosed('the live-health guard aborted; nothing new may start')
         if self.run.paused:
@@ -99,20 +100,35 @@ class GateControl:
             self._owners.items.append(quiet_owner)
         if teardown is not None:
             self._teardowns.items.append(_Call(teardown))
+        if listener is not None:
+            self._listeners.append(listener)
 
-    def unregister(self, loadgen=None, quiet_owner=None, teardown=None):
+    def unregister(self, loadgen=None, quiet_owner=None, teardown=None, listener=None):
         if loadgen in self._loads.items:
             self._loads.items.remove(loadgen)
         if quiet_owner in self._owners.items:
             self._owners.items.remove(quiet_owner)
         if teardown is not None:
             self._teardowns.items = [c for c in self._teardowns.items if c.fn is not teardown]
+        if listener in self._listeners:
+            self._listeners.remove(listener)
 
     def on_event(self, ev):
-        if ev.kind == 'resume' and self.run.aborted:
-            self.events.append({'event': 'resume', 'reason': ev.reason, 't': ev.t})
-            return
-        self.run.apply([ev])
+        """Apply the event, then pass it to every registered listener (a window run under the gate)."""
+        try:
+            if ev.kind == 'resume' and self.run.aborted:
+                self.events.append({'event': 'resume', 'reason': ev.reason, 't': ev.t})
+                return
+            self.run.apply([ev])
+        finally:
+            errors = []
+            for listener in list(self._listeners):
+                try:
+                    listener(ev)
+                except Exception as exc:  # every listener hears the event; the first failure is raised
+                    errors.append(exc)
+            if errors:
+                raise errors[0]
 
     def bad_events_since(self, index):
         return [e for e in self.events[index:] if e['event'] in ('pause', 'abort')]

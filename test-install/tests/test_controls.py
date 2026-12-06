@@ -117,3 +117,85 @@ def test_u2_positive_control_fires(host_gate):
     dec = controls.run_positive_control(host_gate, 'u2', 'fire')
     assert dec['u2']['result'] == 'fired'
     assert all('Kanban owner silent for' in e['reason'] for e in dec['u2']['evidence']['rule2_exits'])
+
+
+class _ControlRun:
+    """A fake PinRun for the control flows."""
+
+    def __init__(self, tmp_path, log, gate, name, image=None, control=False, extra_env=None, model='hti-text'):
+        self.run_id, self.docker, self.container = f'host-1-{name}', 'docker', f'hti-gw-host-1-{name}'
+        self.cfg = gate.config
+        self.data = tmp_path / self.run_id / 'data'
+        self.record = tmp_path / self.run_id / 'record'
+        self.record.mkdir(parents=True)
+        self.profiles = ['root', 'adrian', 'theo', 'maya']
+        self.api_key = 'k'
+        self.health = lambda p='root': 200
+        log.append(('launch', name, image, control, dict(extra_env or {}), model))
+        self.log = log
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.log.append(('exit',))
+
+    def owner_pid(self):
+        return 70
+
+    def stack_sampler(self):
+        return lambda: ('', 0.0, 0.1, True)
+
+
+def _control(tmp_path, which, kind, **kw):
+    from types import SimpleNamespace
+    log, seen = [], {}
+    gate = SimpleNamespace(config=SimpleNamespace(root=tmp_path, stacks_image='sha256:' + 'a' * 64))
+
+    class FakeWindow:
+        def __init__(self, cfg, run_id, **wkw):
+            seen.update(wkw, run_id=run_id)
+
+        def run(self, duration_s):
+            seen['duration'] = duration_s
+
+    def decide_fn(record, mode, controls=None):
+        seen['decide'] = (str(record), mode, controls)
+        return {'u1': {'result': 'fired'}, 'u2': {'result': 'not_fired'}}
+
+    dec = controls.run_positive_control(gate, which, kind,
+                                        pin_run=lambda g, name, **k: _ControlRun(tmp_path, log, g, name, **k),
+                                        window_factory=FakeWindow, decide_fn=decide_fn, **kw)
+    return dec, log, seen
+
+
+def test_u1_control_launches_the_control_image_with_the_delay_and_decides_in_control_mode(tmp_path):
+    dec, log, seen = _control(tmp_path, 'u1', 'fire')
+    assert log[0] == ('launch', 'control-u1-fire', 'hti-control-u1:v0.23.6', True, {'HTI_U1_DELAY_S': '10.0'},
+                      'hti-text')
+    assert log[-1] == ('exit',)
+    assert [d.site for d, _ in seen['drivers']] == ['hosted_rpc']
+    assert seen['stack_sampler'] is not None and seen['liveness_probe']() is True
+    assert seen['decide'][1] == 'control' and seen['decide'][0].endswith('host-1-control-u1-fire/record')
+    assert seen['duration'] <= 2 * 3600 and dec['u1']['result'] == 'fired'
+
+
+def test_u1_below_control_uses_half_the_threshold(tmp_path):
+    _dec, log, _seen = _control(tmp_path, 'u1', 'below')
+    assert log[0][4] == {'HTI_U1_DELAY_S': '2.5'}
+
+
+def test_u2_control_drives_kanban_cards_with_quiet_owner_outages_of_60_s(tmp_path):
+    from hti.window import OutageSpec
+    _dec, log, seen = _control(tmp_path, 'u2', 'fire')
+    assert log[0][2] == 'hti-control-u2:v0.23.6' and log[0][3] is True
+    assert [d.site for d, _ in seen['drivers']] == ['kanban_card']
+    assert seen['outages'] and all(o.kind == 'quiet_owner' and o.duration_s == 60.0 for o in seen['outages'])
+    assert all(isinstance(o, OutageSpec) for o in seen['outages'])
+    assert seen['runs_source'] is not None
+    assert max(o.at_s + o.duration_s for o in seen['outages']) < seen['duration'] <= 2 * 3600
+
+
+def test_positive_control_refuses_an_unknown_kind(tmp_path):
+    with pytest.raises(ValueError, match='kind'):
+        _control(tmp_path, 'u2', 'below')

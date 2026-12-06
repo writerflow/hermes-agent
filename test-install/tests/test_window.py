@@ -296,3 +296,55 @@ def test_stack_samples_written_with_an_index(tmp_path):
     w.run(61.0)
     idx = [json.loads(x) for x in (_record(cfg) / 'stacks' / 'index.jsonl').read_text().splitlines()]
     assert len(idx) == 3 and (_record(cfg) / 'stacks' / idx[0]['file']).read_text() == dump
+
+
+# ---------- the deciding window plan (used by `hti window`, run by WRI-2748) ----------
+
+class _PlanRun:
+    run_id, docker, container = 'R', None, 'hti-gw-R'
+    profiles = ['root'] + [f'p{i}' for i in range(14)]
+    api_key = 'k'
+    data = Path('/nonexistent/R/data')
+    record = Path('/nonexistent/R/record')
+    cfg = None
+    health = staticmethod(lambda p='root': 200)
+
+    def owner_pid(self):
+        return 70
+
+    def stack_sampler(self):
+        return lambda: ('', 0.0, 0.1, True)
+
+
+def test_deciding_plan_meets_the_trd_floors_on_paper():
+    """Rates x 72 h against the TRD r3 floors; whether the pin acknowledges them is the window's job."""
+    plan = window.deciding_plan(_PlanRun(), 72 * 3600, stacks=True)
+    per_site = {}
+    for driver, period in plan['drivers']:
+        per_site[driver.site] = per_site.get(driver.site, 0) + len(driver.profiles) * (72 * 3600 / period)
+    assert per_site['hosted_rpc'] >= 10_000 and per_site['websocket'] >= 1_000
+    assert per_site['cron_submit'] >= 500 and per_site['api_turn'] >= 2_000
+    assert per_site['kanban_card'] / 15 / 3 >= 144, 'cards per profile per day'
+    quiet = [o for o in plan['outages'] if o.kind == 'quiet_owner']
+    for budget in (30, 75, 180):
+        assert sum(1 for o in quiet if o.duration_s < budget) >= 20, budget
+    assert sorted({o.duration_s for o in quiet}) == [10.0, 60.0, 150.0]
+    assert sum(b - a for a, b in plan['slow_phases']) >= 12 * 3600
+    assert all(b - a >= 3600 for a, b in plan['slow_phases'])
+    assert plan['stack_sampler'] is not None and plan['runs_source'] is not None
+    assert any(name == 'cron-deliveries' for name, _p, _f in plan['extra_jobs'])
+
+
+def test_deciding_plan_outages_never_overlap_and_end_inside_the_window():
+    plan = window.deciding_plan(_PlanRun(), 72 * 3600, stacks=False)
+    spans = sorted((o.at_s, o.at_s + max(o.duration_s, 1.0)) for o in plan['outages'])
+    assert all(a2 >= b1 for (_a1, b1), (a2, _b2) in zip(spans, spans[1:]))
+    assert spans[-1][1] < 72 * 3600 and plan['stack_sampler'] is None
+
+
+def test_window_cli_is_registered():
+    import subprocess
+    import sys
+    here = Path(__file__).resolve().parents[1]
+    out = subprocess.run([sys.executable, '-m', 'hti', 'window', '--help'], cwd=here, capture_output=True, text=True)
+    assert out.returncode == 0 and '--hours' in out.stdout and '--run-id' in out.stdout

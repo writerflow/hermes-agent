@@ -43,7 +43,7 @@ class DockerCLI:
     def run(self, args) -> str:
         return self.call(['run', *args]).stdout.strip()
 
-    def exec(self, cid, argv, user=None, input=None, timeout=None, check=True, detach=False):
+    def exec(self, cid, argv, user=None, input=None, timeout=None, check=True, detach=False, env=None):
         args = ['exec']
         if detach:
             args.append('-d')
@@ -51,6 +51,8 @@ class DockerCLI:
             args.append('-i')
         if user:
             args += ['-u', user]
+        for key, value in sorted((env or {}).items()):
+            args += ['-e', f'{key}={value}']
         return self.call([*args, cid, *argv], input=input, timeout=timeout, check=check)
 
     def inspect(self, ref) -> dict:

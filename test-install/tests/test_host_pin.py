@@ -1,11 +1,13 @@
 """Host tests on the pin image. They need the image built on this host (sda1 room), the run
-root and the D-1 record; until then they are skipped, or fail at the host gate."""
+root and the D-1 record; until then they are skipped, or fail at the host gate.
+The owner and retried-budget tests drive real turns through `hti.pin.PinRun`."""
 import os
 import subprocess
+import time
 
 import pytest
 
-from hti import launcher, owner
+from hti import inject, launcher, observer, owner, pin
 from hti.docker import DockerCLI
 
 HEALTH = ("import urllib.request,sys\n"
@@ -43,20 +45,46 @@ def test_pin_image_isolation_probes(pin_run):
 
 
 @pytest.mark.host
-@pytest.mark.xfail(strict=True, reason='no driver yet puts a managed worker in flight in the pin container '
-                   '(host binding, follow-up WRI-2750 PR)')
-def test_owner_found_in_live_container(pin_run):
-    res, docker = pin_run
-    snap = owner.snapshot_container(docker, res.container_id)
-    workers = owner.managed_worker_pids(snap)
-    assert workers, 'drive a turn first so a managed worker is in flight'
-    assert owner.find_owner(snap, workers)
+def test_owner_found_in_live_container(host_gate):
+    """D3-A4 on the pin: a slow API-server turn puts a managed worker in flight; its control-pipe
+    holder is the owner, and that holder is not an s6 wrapper."""
+    with pin.PinRun(host_gate, 'owner') as run:
+        pid = run.owner_of_turn_in_flight()
+        snap = owner.snapshot_container(run.docker, run.container)
+        assert pid in snap and not owner._is_wrapper(snap[pid]['cmdline']), snap.get(pid)
 
 
 @pytest.mark.host
-@pytest.mark.xfail(strict=True, reason='Kanban submitter driver not bound to the pin yet '
-                   '(host binding, follow-up WRI-2750 PR)')
-def test_retried_budgets_do_not_end_submitter(pin_run):
+def test_retried_budgets_do_not_end_submitter(host_gate):
     """A 40 s quiet owner (above 30 s and 10 s, below 180 s) leaves an in-flight Kanban submitter
     alive, confirming the "retried" marks of the budget table."""
-    pytest.fail('needs a Kanban submitter driver bound to the pin (Task 6 host binding)')
+    with pin.PinRun(host_gate, 'retried') as run:
+        sub = pin.KanbanSubmitter(run.docker, run.run_id, model='hti-card-slow')
+        profile = next(p for p in run.profiles if p != 'root')
+        assert sub(profile), 'the Kanban card was not created'
+        deadline = time.monotonic() + 300
+        while not sub.in_flight():
+            sub.snapshots()
+            assert time.monotonic() < deadline, 'no Kanban run in flight after 300 s'
+            time.sleep(5)
+        before = _submitters(run)
+        assert before, 'no kanban_worker_client process in the container'
+        marker = run.data.parent / 'owner-stopped.json'
+        quiet = inject.QuietOwner(run.docker, run.container, run.owner_pid,
+                                  observer.JsonlRecord(run.record / 'outages.jsonl'), marker,
+                                  ready=lambda: bool(sub.in_flight()))
+        host_gate.register(quiet_owner=quiet)
+        try:
+            row = quiet.run(40.0)
+        finally:
+            host_gate.unregister(quiet_owner=quiet)
+        assert row and row['duration_s'] >= 40.0, row
+        assert before & _submitters(run), 'the submitter ended during a 40 s quiet owner'
+        silent = [s for s in sub.snapshots() if 'Kanban owner silent' in (s.get('error') or '')
+                  or any('Kanban owner silent' in line for line in s['log'])]
+        assert not silent, silent
+
+
+def _submitters(run):
+    snap = owner.snapshot_container(run.docker, run.container)
+    return {pid for pid, info in snap.items() if 'hermes_cli.kanban_worker_client' in ' '.join(info['cmdline'])}

@@ -110,7 +110,7 @@ class WindowRun:
                  outages=(), make_outage=None, slow_phases=(), loadgen_factory=None, disk_probe=None,
                  runs_source=None, side_effects=None, stack_sampler=None, stack_every_s=STACK_EVERY_S,
                  guard_factory=None, stop_fn=launcher.stop, clock=time.time, sleep=time.sleep,
-                 tick_s=TICK_S):
+                 tick_s=TICK_S, extra_jobs=()):
         self.cfg, self.run_id, self.docker = cfg, run_id, docker
         self.drivers = list(drivers)                 # [(Driver, period_s)]
         self.counter = counter or HitCounter()
@@ -124,6 +124,7 @@ class WindowRun:
         self.stack_sampler = stack_sampler           # () -> (dump text, start, end, nonblocking)
         self.stack_every_s = stack_every_s
         self.guard_factory = guard_factory
+        self.extra_jobs = list(extra_jobs)          # [(name, period_s, fn)], observation jobs (not paused)
         self.stop_fn = stop_fn
         self.clock, self.sleep, self.tick_s = clock, sleep, tick_s
         self.record = observer.record_dir(cfg.root, run_id)
@@ -276,6 +277,8 @@ class WindowRun:
         s.every('watchdog', WATCHDOG_EVERY_S, self._watchdog, pausable=False)
         if self.stack_sampler is not None:
             s.every('stacks', self.stack_every_s, self._stack, pausable=False)
+        for name, period, fn in self.extra_jobs:
+            s.every(name, period, fn, pausable=False)
 
     # ---- the loop
     def run(self, duration_s):
@@ -361,3 +364,91 @@ class WindowRun:
             'phases': phases, 'samples': len(samples),
             'limit': 'run root on a rotational disk: not the live SSD latency',
         })
+
+
+# ---------- the deciding window (WRI-2748 runs it with `hti window`) ----------
+
+DECIDING_RATES = {               # (period s, profiles): starting rates, sized against the TRD r3 floors
+    'hosted_rpc': (60.0, 3),
+    'websocket': (300.0, 3),
+    'api_turn': (60.0, 3),
+    'cron_submit': (1800.0, 15),
+    'kanban_card': (600.0, 15),  # one card per profile per 10 minutes (drivers.card_rate_floor)
+}
+QUIET_ROTATION_S = (10.0, 60.0, 150.0)
+QUIET_EVERY_S = 3600.0
+QUIET_FIRST_S = 1800.0
+STOP_RESTART_EVERY_S = 8 * 3600.0
+
+
+def deciding_plan(run, window_s, stacks=True) -> dict:
+    """WindowRun keyword arguments for a deciding window on a PinRun `run`.
+
+    Quiet-owner outages rotate 10/60/150 s once an hour (72 in 72 h, so each worker-ending
+    budget sees at least 20 shorter outages); a stop-and-restart outage every 8 h, between
+    them; slow-disk blocks per `slowdisk.phase_schedule`.
+    Not covered: the `api_turn_recovery` site counts only on observer confirmation of a
+    recovery, which this plan does not produce, so U1's floor for it stays unmet.
+    """
+    from . import inject, pin
+    from .drivers import Driver
+    counter = HitCounter()
+    named = [p for p in run.profiles if p != 'root'] or list(run.profiles)
+    key = lambda: run.api_key  # noqa: E731
+    clients = {
+        'hosted_rpc': pin.WsRpc(run.docker, run.run_id, 'session.create', params=pin.hosted_rpc_params),
+        'websocket': pin.WsRpc(run.docker, run.run_id, 'session.list'),
+        'api_turn': pin.ApiTurn(run.docker, run.run_id, key),
+        'cron_submit': pin.CronDriver(run.docker, run.run_id, run.data),
+        'kanban_card': pin.KanbanSubmitter(run.docker, run.run_id, model='hti-card'),
+    }
+    drivers = [(Driver(site, clients[site], (list(run.profiles) if n >= len(run.profiles) else named[:n]),
+                       counter), period) for site, (period, n) in DECIDING_RATES.items()]
+    sub, cron = clients['kanban_card'], clients['cron_submit']
+    marker = Path(run.data).parent / 'owner-stopped.json'
+    outages, i, t = [], 0, QUIET_FIRST_S
+    while t + max(QUIET_ROTATION_S) < window_s:
+        outages.append(OutageSpec(t, 'quiet_owner', QUIET_ROTATION_S[i % len(QUIET_ROTATION_S)]))
+        i += 1
+        t += QUIET_EVERY_S
+    t = STOP_RESTART_EVERY_S
+    while t < window_s - 60:
+        outages.append(OutageSpec(t, 'stop_restart', 0.0))
+        t += STOP_RESTART_EVERY_S
+    outages.sort(key=lambda o: o.at_s)
+
+    def make_outage(spec, record):
+        if spec.kind == 'stop_restart':
+            return inject.StopRestart(run.docker, run.container, run.owner_pid, record)
+        return inject.QuietOwner(run.docker, run.container, run.owner_pid, record, marker,
+                                 ready=lambda: inject.gate_ready(sub.in_flight()))
+
+    def cron_deliveries():
+        counter.counts['cron_delivery'] = sum(cron.deliveries().values())
+
+    return dict(
+        drivers=drivers, counter=counter, liveness_probe=lambda: run.health('root') == 200,
+        outages=outages, make_outage=make_outage,
+        slow_phases=slowdisk.phase_schedule(window_s),
+        loadgen_factory=lambda deadline: slowdisk.LoadGen(run.docker, run.container, deadline, run.data),
+        disk_probe=lambda: slowdisk.run_probe_in(run.docker, run.container),
+        runs_source=sub.snapshots, stack_sampler=run.stack_sampler() if stacks else None,
+        stack_every_s=STACK_EVERY_S, extra_jobs=[('cron-deliveries', 300.0, cron_deliveries)],
+    )
+
+
+def run_window(cfg, run_id, image, hours, control=False, docker=None):
+    """`hti window`: launch the image, run a deciding window under the live guard, keep the record.
+
+    Every abort runs `hti stop` (purge only when the guard asks for it); a normal end runs
+    `hti stop` and keeps `<root>/<run-id>/record/` for `hti decide`.
+    """
+    from . import pin
+    from .guard import GuardSession
+    gate = pin.StandaloneGate(cfg, image, run_id)
+    with pin.PinRun(gate, run_id, image=image, control=control, docker=docker, purge_on_exit=False) as run:
+        w = WindowRun(cfg, run.run_id, docker=run.docker,
+                      guard_factory=lambda on_event: GuardSession.for_config(cfg, on_event=on_event),
+                      **deciding_plan(run, hours * 3600.0, stacks=bool(cfg.stacks_image)))
+        w.run(hours * 3600.0)
+    return {'run_id': run_id, 'record': str(observer.record_dir(cfg.root, run_id))}
