@@ -330,3 +330,31 @@ def test_gate_guard_forwards_gate_events_to_the_window_and_registers_teardown():
     assert [e.kind for e in got] == ['pause', 'abort'] and torn == [False]
     shim.stop()
     assert ctl._listeners == [] and ctl._teardowns.items == []
+
+
+def test_kanban_snapshots_survive_a_driver_thread_creating_cards():
+    """PR 54 review R2-1: the Kanban driver thread adds cards while the loop thread reads snapshots."""
+    import threading
+    show = {'task': {'id': 't', 'status': 'running'},
+            'runs': [{'id': 1, 'profile': 'a', 'status': 'running', 'outcome': None, 'started_at': 1,
+                      'ended_at': None}]}
+    made = {'n': 0}
+    sub = None
+
+    class Docker:
+        def exec(self, container, argv, **kw):
+            if 'create' in argv and 'boards' not in argv:
+                made['n'] += 1
+                return SimpleNamespace(returncode=0, stdout=json.dumps({'id': f't_new{made["n"]}'}))
+            if 'show' in argv:
+                t = threading.Thread(target=sub, args=('b',))   # the driver thread creates a card now
+                t.start()
+                t.join(2)
+                return SimpleNamespace(returncode=0, stdout=json.dumps(show))
+            return SimpleNamespace(returncode=0, stdout='')
+    sub = pin.KanbanSubmitter(Docker(), 'R')
+    sub.cards = {'t_1': {'card': 'c1', 'profile': 'a', 'closed': False}}
+    snaps = sub.snapshots()
+    assert [s['task_id'] for s in snaps] == ['t_1']
+    assert made['n'] == 1 and 't_new1' in sub.cards
+    assert sub.in_flight() == [('t_1:1', 'a')]

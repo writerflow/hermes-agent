@@ -185,7 +185,12 @@ def board_slug(run_id) -> str:
 
 
 class KanbanSubmitter:
-    """Creates one card per call on the run's own board and reads back the runs of its cards."""
+    """Creates one card per call on the run's own board and reads back the runs of its cards.
+
+    `__call__` runs on the Kanban driver's thread and `snapshots` on the window loop, so
+    this class reads and writes `cards` and `_running` under `_lock` (PR 54 review R2-1).
+    The `hermes kanban` calls themselves run outside the lock.
+    """
 
     def __init__(self, docker, run_id, model='hti-card'):
         self.docker, self.run_id, self.model = docker, run_id, model
@@ -194,6 +199,7 @@ class KanbanSubmitter:
         self.n = 0
         self._board_ready = False
         self._running: list[tuple[str, str]] = []
+        self._lock = threading.Lock()
 
     def _hermes(self, *args, timeout=60):
         return self.docker.exec(gw_name(self.run_id), hermes_argv('root', *args), user=GW_USER, check=False,
@@ -220,14 +226,15 @@ class KanbanSubmitter:
             task_id = None
         if not task_id:
             return False
-        self.cards[task_id] = {'card': card, 'profile': profile, 'closed': False}
+        with self._lock:
+            self.cards[task_id] = {'card': card, 'profile': profile, 'closed': False}
         return True
 
     def snapshots(self) -> list[dict]:
         snaps, running = [], []
-        for task_id, info in self.cards.items():
-            if info['closed']:
-                continue
+        with self._lock:
+            open_cards = [(task_id, dict(info)) for task_id, info in self.cards.items() if not info['closed']]
+        for task_id, info in open_cards:
             res = self._kanban('show', task_id, '--json')
             try:
                 show = json.loads(res.stdout)
@@ -249,13 +256,16 @@ class KanbanSubmitter:
                     running.append((snap['run_key'], snap['profile']))
             status = (show.get('task') or {}).get('status')
             if status in ('done', 'archived') and runs and all(r.get('ended_at') is not None for r in runs):
-                info['closed'] = True
-        self._running = running
+                with self._lock:
+                    self.cards[task_id]['closed'] = True
+        with self._lock:
+            self._running = running
         return snaps
 
     def in_flight(self) -> list[tuple[str, str]]:
         """(run, profile) of every run still running at the last `snapshots` call."""
-        return list(self._running)
+        with self._lock:
+            return list(self._running)
 
 
 class CronDriver:
