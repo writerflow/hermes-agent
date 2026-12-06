@@ -52,11 +52,10 @@ def test_loadgen_writes_only_under_data_mount_on_run_root(tmp_path):
         assert call[:3] == ['docker', 'exec', '-d']
         assert call[-1] == 'hti-load-loop'
         script = call[-2]
-        assert '/opt/data/hti-load' in script
-        for word in ('of=', 'mkdir', 'rm -f'):
-            for part in script.split():
-                if part.startswith(word) or part.startswith('of='):
-                    assert '/opt/data/hti-load' in part or '$D' in part, part
+        import re
+        assert script.splitlines()[0] == 'D=/opt/data/hti-load'
+        targets = re.findall(r'of=(\S+)', script) + re.findall(r'(?:mkdir -p|rm -f) (\S+)', script)
+        assert targets and all(t.startswith('"$D') for t in targets), targets
         assert 'oflag=direct' in script and 'conv=fsync' in script
         assert (data / 'hti-load' / 'heartbeat').exists()
     finally:
