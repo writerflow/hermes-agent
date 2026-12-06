@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tarfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -56,9 +57,8 @@ def run_probe(pin_export, tmp_path):
         log = tmp_path / "probe.log"
         paths = [f"tests/patch_probe/{n}" for n in names]
         result = DockerExecutor(image).run(pin_export, paths, timeout, log_path=log, name=name)
-        result.log_text = log.read_text() if log.exists() else ""
-        result.container = name
-        return result
+        return SimpleNamespace(exit=result.exit, timed_out=result.timed_out, category=result.category,
+                               log_text=log.read_text() if log.exists() else "", container=name)
     return run
 
 
