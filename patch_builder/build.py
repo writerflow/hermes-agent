@@ -215,9 +215,23 @@ class Run:
             new = gitops.add_trailer(self.worktree, f"Patch-Source: {src.kind} {n} {src.head}")
             rec["applied_commits"].append({"source": sha, "new": new})
         after = gitops.out(self.worktree, "rev-parse", "HEAD")
+        self.select_and_run_tests(index, entry, rec, before, after)
+
+    def select_and_run_tests(self, index, entry, rec, before, after):
+        n = entry.number
         added = gitops.changed_files(self.cwd, before, after, "AM")
-        rec["test_paths"] = [p for p in added if is_test_file(p)]
-        log_name = f"logs/pr-{entry.number}.log"
+        tests = [p for p in added if is_test_file(p)]
+        rec["non_test_files"] = [p for p in added if p.startswith("tests/") and not is_test_file(p)]
+        rec["test_paths"] = tests + [p for p in entry.extra_tests if p not in tests]
+        deps = [p for p in gitops.changed_files(self.cwd, before, after) if p in DEPENDENCY_FILES]
+        if deps:
+            rec["dependency_files"] = deps
+            rec["category"] = "dependency-change"
+            return
+        if not rec["test_paths"]:
+            rec["category"] = "no-tests"
+            return
+        log_name = f"logs/pr-{n}.log"
         result, duration = self.run_tests(rec["test_paths"], after, f"export-{index + 1}", log_name,
                                           f"patch-build-{self.run_id}-{index + 1}")
         self.record_result(rec, result, duration, log_name)
@@ -354,7 +368,18 @@ class Run:
         gitops.run(self.cwd, "update-ref", cand, head)
         self.data["candidate_ref"] = cand
         self.data["tree"] = gitops.tree_of(self.cwd, head)
+        carried = [r for r in self.data["prs"] if r["decision"] == "carried"]
+        not_pass = [r["number"] for r in carried if r["category"] is not None]
+        if not_pass:
+            self.data["final_tests"] = {"test_paths": [], "exit": None, "timed_out": False,
+                                        "category": "not-run", "log": None}
+            raise Stop("tests-failed", f"PR tests did not pass for PR {', '.join(map(str, not_pass))}; "
+                                       "the destination does not move", exit_code=EXIT_TESTS_FAILED,
+                       status="tests-failed")
         self.final_tests(head)
+        if self.data["final_tests"]["category"] not in ("pass", "none"):
+            raise Stop("tests-failed", "the final run of all carried PRs' tests did not pass",
+                       exit_code=EXIT_TESTS_FAILED, status="tests-failed")
         self.update_destination(head)
         return "succeeded", EXIT_SUCCEEDED
 
@@ -379,6 +404,9 @@ class Run:
         print(f"patch-build {self.run_id}: {status} (exit {code})"
               + (f" {category}: {message}" if category else "") + f" report={self.run_dir}")
         return code
+
+
+DEPENDENCY_FILES = {"pyproject.toml", "setup.py", "uv.lock", "pm/lock.json", "pm/uv.lock"}
 
 
 def is_test_file(path: str) -> bool:
