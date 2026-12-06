@@ -550,6 +550,10 @@ def run_build(args: BuildArgs, provider, executor) -> int:
             return run.finish(status, code)
         except Stop as stop:
             return run.finish(stop.status, stop.exit_code, stop.category, stop.message)
+        except Exception as exc:  # noqa: BLE001 - any other failure still gets a report
+            return run.finish("error", EXIT_USAGE, "internal-error",
+                              f"unexpected {type(exc).__name__}: {exc}; check the destination "
+                              "readback in this report before rerunning")
         finally:
             run.cleanup()
     finally:

@@ -295,3 +295,25 @@ def test_second_breaker_does_not_take_a_fresh_lock(tmp_path):
     assert json.loads(path.read_text())["run_id"] == "run-a"
     assert renamed is None
     assert sorted(p.name for p in tmp_path.iterdir()) == ["patch-build.lock", "patch-build.lock.stale-run-a"]
+
+
+def test_unexpected_error_still_writes_the_report(fx):
+    _seed(fx)
+
+    class Exploding:
+        def run(self, *args, **kwargs):
+            raise RuntimeError("executor blew up (simulated)")
+
+    [h] = fx.make_pr(804, [{"src/x.txt": "x\n", "tests/test_x.py": PASSING_TEST}])
+    fx.write_list([fx.entry(804, h)])
+    code = fx.run(provider=FakeProvider({804: fx.meta(804, h)}), executor=Exploding())
+    assert code == 3
+    report = fx.last_report()
+    assert report["status"] == "error"
+    assert report["category"] == "internal-error"
+    assert "executor blew up" in report["message"]
+    assert fx.dest() == fx.base
+    run_dir = fx.reports()[-1]
+    assert not (run_dir / "worktree").exists()
+    assert not list(run_dir.glob("export-*"))
+    assert not (fx.clone / ".git" / "patch-build.lock").exists()
