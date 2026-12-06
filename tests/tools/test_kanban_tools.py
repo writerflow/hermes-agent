@@ -692,6 +692,24 @@ def test_block_dependency_without_open_parent_is_refused(worker_env):
         assert list(conn.iterdump()) == before
 
 
+def test_block_dependency_accepts_open_direct_parent(worker_env):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    with kbc.connect() as conn:
+        parent = kb.create_task(conn, title="open parent", assignee="other")
+        conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", (parent, worker_env))
+        conn.commit()
+    result = json.loads(kt._handle_block({"reason": "wait", "kind": "dependency", "subject": parent}))
+    assert result.get("ok"), result
+    with kbc.connect() as conn:
+        row = conn.execute("SELECT status, block_identity_state, block_identity FROM tasks WHERE id=?", (worker_env,)).fetchone()
+    assert row[0] == "todo"
+    assert row[1] == "known"
+    assert json.loads(row[2])["subject"] == parent
+
+
 def test_block_dependency_parent_closes_before_transition(worker_env, monkeypatch):
     """The transaction must refuse a parent closed after worker admission."""
     import threading
