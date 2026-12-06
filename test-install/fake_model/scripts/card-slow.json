@@ -1,0 +1,43 @@
+{
+  "description": "Slow Kanban card turn: the card script with a 45 s wait before each answer, so workers are in flight during an outage.",
+  "steps": [
+    {
+      "tool_calls": [
+        {
+          "name": "write_file",
+          "arguments": {
+            "path": "hti-work/{turn}.txt",
+            "content": "card work {turn}\n"
+          }
+        }
+      ],
+      "delay_s": 45
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "read_file",
+          "arguments": {
+            "path": "hti-work/{turn}.txt"
+          }
+        }
+      ],
+      "delay_s": 45
+    },
+    {
+      "tool_calls": [
+        {
+          "name": "terminal",
+          "arguments": {
+            "command": "echo {card} {call_id} >> /opt/data/hti-side-effects.log"
+          }
+        }
+      ],
+      "delay_s": 45
+    },
+    {
+      "content": "card done {turn}",
+      "delay_s": 45
+    }
+  ]
+}

@@ -1,0 +1,363 @@
+"""The run loop of a window: scheduler, record files, guard effects and teardown.
+
+`WindowRun.run(duration_s)` drives one launched test install for a window:
+
+- a `Scheduler` ticks once a second. Driver ticks, planned outages and the slow-disk
+  load are pausable jobs; the liveness probe, the disk-latency probe, the run tracker,
+  the test gateway's watchdog lines and stack samples keep observing while paused;
+- the live-health guard (`GuardSession`) runs on its own thread. Its events go to a
+  `RunControl` whose scheduler is this loop's scheduler, whose load is the running
+  `LoadGen` and whose quiet owner is the running outage, so a pause or abort stops
+  new work, stops the load and sends CONT before the event is recorded in `guard.jsonl`;
+- on every abort (guard abort, failed guard handler, an exception or interrupt in the
+  loop) the loop ends and runs `hti stop` for the run; a guard abort that asks for a
+  purge runs `hti stop --purge`. A window that ends normally also runs `hti stop`
+  without purge. The record is written before either, so a purge removes it too: that
+  is what a disk abort asks for.
+
+Record files written here (under `<root>/<run-id>/record/`): `liveness.csv`,
+`outages.jsonl` (each row gets an `id`), `slowdisk.csv`, `runs.jsonl`, `hits.json`,
+`watchdog.jsonl`, `stacks/`, `guard.jsonl`, `window.json` and `slowdisk.json`.
+`completed_turns` in `window.json` counts completed Kanban runs plus acknowledged
+API-server turns.
+"""
+from __future__ import annotations
+
+import csv
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import launcher, observer, slowdisk
+from .drivers import HitCounter
+from .guard import KILL_LINE
+from .runcontrol import RunControl
+from .runs import RunTracker
+
+LOAD_DEADLINE_SLACK_S = 60          # the load's own deadline: phase end + 60 s (plan Task 9)
+TICK_S = 1.0
+LIVENESS_EVERY_S = 1.0
+DISK_PROBE_EVERY_S = slowdisk.PROBE_EVERY_S
+RUNS_EVERY_S = 30.0
+HITS_EVERY_S = 60.0
+WATCHDOG_EVERY_S = 30.0
+STACK_EVERY_S = 60.0
+
+
+@dataclass
+class OutageSpec:
+    at_s: float                 # seconds after the window start
+    kind: str                   # quiet_owner | stop_restart
+    duration_s: float = 0.0
+
+
+@dataclass
+class _Job:
+    name: str
+    every: float
+    fn: object
+    pausable: bool
+    next_at: float = 0.0
+
+
+@dataclass
+class Scheduler:
+    """Runs periodic jobs. `stop_scheduling` holds pausable jobs until `resume_scheduling`."""
+    allowed: bool = True
+    jobs: list = field(default_factory=list)
+    errors: list = field(default_factory=list)
+
+    def every(self, name, period_s, fn, start_at=0.0, pausable=True):
+        self.jobs.append(_Job(name, float(period_s), fn, pausable, float(start_at)))
+
+    def at(self, name, at_s, fn):
+        """A one-shot pausable job; held while paused and run once scheduling resumes."""
+        self.jobs.append(_Job(name, 0.0, fn, True, float(at_s)))
+
+    def stop_scheduling(self):
+        self.allowed = False
+
+    def resume_scheduling(self):
+        self.allowed = True
+
+    def run_due(self, now):
+        for job in list(self.jobs):
+            if now < job.next_at or (job.pausable and not self.allowed):
+                continue
+            try:
+                job.fn()
+            except Exception as exc:  # one failing job is recorded; the window goes on
+                self.errors.append(f'{job.name}: {type(exc).__name__}: {exc}')
+            if job.every:
+                job.next_at = now + job.every
+            else:
+                self.jobs.remove(job)
+
+
+class _OutageRecord:
+    """Gives every outage row an id (o1, o2, …) before it is appended to outages.jsonl."""
+
+    def __init__(self, path, oid):
+        self.inner, self.oid = observer.JsonlRecord(path), oid
+
+    def write(self, row):
+        self.inner.write({'id': self.oid, **row})
+
+
+class WindowRun:
+    def __init__(self, cfg, run_id, *, docker, drivers=(), counter=None, liveness_probe=None,
+                 outages=(), make_outage=None, slow_phases=(), loadgen_factory=None, disk_probe=None,
+                 runs_source=None, side_effects=None, stack_sampler=None, stack_every_s=STACK_EVERY_S,
+                 guard_factory=None, stop_fn=launcher.stop, clock=time.time, sleep=time.sleep,
+                 tick_s=TICK_S):
+        self.cfg, self.run_id, self.docker = cfg, run_id, docker
+        self.drivers = list(drivers)                 # [(Driver, period_s)]
+        self.counter = counter or HitCounter()
+        self.liveness_probe = liveness_probe
+        self.outages = list(outages)
+        self.make_outage = make_outage               # (spec, record) -> object with run() / end_now()
+        self.slow_phases = list(slow_phases)         # [(start_s, end_s)] relative to the window start
+        self.loadgen_factory = loadgen_factory       # deadline (epoch s) -> LoadGen
+        self.disk_probe = disk_probe                 # () -> (t, fsync_ms, read_ms)
+        self.runs_source = runs_source               # () -> [run snapshot]
+        self.stack_sampler = stack_sampler           # () -> (dump text, start, end, nonblocking)
+        self.stack_every_s = stack_every_s
+        self.guard_factory = guard_factory
+        self.stop_fn = stop_fn
+        self.clock, self.sleep, self.tick_s = clock, sleep, tick_s
+        self.record = observer.record_dir(cfg.root, run_id)
+        self.data = Path(cfg.root) / run_id / 'data'
+        self.side_effects = Path(side_effects) if side_effects else self.data / 'hti-side-effects.log'
+        self.scheduler = Scheduler()
+        self.tracker = RunTracker(self.record / 'runs.jsonl', self.record / 'outages.jsonl',
+                                  side_effects=self.side_effects, clock=clock)
+        self.control = RunControl(self.scheduler, self, self, observer.JsonlRecord(self.record / 'guard.jsonl'),
+                                  purge=self._request_purge, teardown=self._request_teardown)
+        self._lock = threading.RLock()
+        self._load = None
+        self._outage = None
+        self._outage_thread = None
+        self._outage_busy_until = 0.0
+        self._outage_n = 0
+        self._skipped = []
+        self._stop_requested = False
+        self._purge_requested = False
+        self._abort_reason = None
+        self._paused_at = None
+        self._paused_s = 0.0
+        self._started = None
+        self._log_offset = 0
+        self._stack_n = 0
+        self._guard_poll = lambda rel: None          # tests deliver scripted guard events here
+
+    # ---- RunControl's load and quiet-owner sides
+    def stop(self):
+        """RunControl's loadgen.stop: stop the running slow-disk load, if any."""
+        with self._lock:
+            load, self._load = self._load, None
+        if load is not None:
+            load.stop()
+
+    def end_now(self):
+        """RunControl's quiet_owner.end_now: end the running outage (SIGCONT) at once."""
+        with self._lock:
+            outage = self._outage
+        if outage is not None:
+            outage.end_now()
+
+    def _request_teardown(self, reason):
+        self._stop_requested = True
+
+    def _request_purge(self, reason):
+        self._stop_requested = True
+        self._purge_requested = True
+
+    def on_guard_event(self, ev):
+        now = self.clock()
+        if ev.kind == 'pause' and self._paused_at is None:
+            self._paused_at = now
+        elif ev.kind == 'resume' and self._paused_at is not None:
+            self._paused_s += now - self._paused_at
+            self._paused_at = None
+        if ev.kind == 'abort':
+            self._abort_reason = self._abort_reason or ev.reason
+        self.control.apply([ev])
+
+    # ---- jobs
+    def _rel(self):
+        return self.clock() - self._started
+
+    def _liveness(self):
+        observer.LivenessProbe(self.record / 'liveness.csv', self.liveness_probe, clock=self.clock,
+                               sleep=lambda s: None).run(count=1)
+
+    def _disk(self):
+        slowdisk.ProbeLoop(self.disk_probe, self.record / 'slowdisk.csv', sleep=lambda s: None).run(count=1)
+
+    def _slow_phase(self):
+        rel = self._rel()
+        phase = next(((a, b) for a, b in self.slow_phases if a <= rel < b), None)
+        want = phase is not None and self.scheduler.allowed and not self.control.paused
+        with self._lock:
+            running = self._load is not None
+            if want and not running:
+                deadline = self._started + phase[1] + LOAD_DEADLINE_SLACK_S
+                self._load = self.loadgen_factory(int(deadline)).start()
+                return
+        if not want and running:
+            self.stop()
+
+    def _start_outage(self, spec):
+        now = self.clock()
+        alive = self._outage_thread is not None and self._outage_thread.is_alive()
+        if alive or now < self._outage_busy_until:
+            self._skipped.append({'at_s': spec.at_s, 'kind': spec.kind, 'duration_s': spec.duration_s,
+                                  'why': 'another outage was still running'})
+            return
+        self._outage_n += 1
+        inj = self.make_outage(spec, _OutageRecord(self.record / 'outages.jsonl', f'o{self._outage_n}'))
+        with self._lock:
+            self._outage = inj
+        self._outage_busy_until = now + spec.duration_s
+
+        def body():
+            try:
+                inj.run(spec.duration_s) if spec.kind == 'quiet_owner' else inj.run()
+            finally:
+                with self._lock:
+                    if self._outage is inj:
+                        self._outage = None
+        self._outage_thread = threading.Thread(target=body, name=f'hti-outage-o{self._outage_n}', daemon=True)
+        self._outage_thread.start()
+
+    def _runs(self):
+        self.tracker.update(self.runs_source())
+
+    def _hits(self):
+        observer.write_json(self.record / 'hits.json', self.counter.snapshot())
+
+    def _watchdog(self):
+        log = self.data / 'logs' / 'gateway.log'
+        if not log.exists():
+            return
+        with open(log, 'rb') as fh:
+            fh.seek(self._log_offset)
+            data = fh.read()
+        self._log_offset += len(data)
+        for line in data.decode('utf-8', 'replace').splitlines():
+            if KILL_LINE.search(line):
+                observer.append_jsonl(self.record / 'watchdog.jsonl', {'t': self.clock(), 'line': line.strip()})
+
+    def _stack(self):
+        text, start, end, nonblocking = self.stack_sampler()
+        self._stack_n += 1
+        name = f'stack-{self._stack_n:05d}.txt'
+        (self.record / 'stacks').mkdir(exist_ok=True)
+        (self.record / 'stacks' / name).write_text(text, encoding='utf-8')
+        observer.append_jsonl(self.record / 'stacks' / 'index.jsonl',
+                              {'file': name, 'start': start, 'end': end, 'nonblocking': nonblocking})
+
+    def _plan(self):
+        s = self.scheduler
+        if self.liveness_probe is not None:
+            s.every('liveness', LIVENESS_EVERY_S, self._liveness, pausable=False)
+        if self.disk_probe is not None:
+            s.every('disk-probe', DISK_PROBE_EVERY_S, self._disk, pausable=False)
+        if self.slow_phases and self.loadgen_factory is not None:
+            s.every('slow-phase', DISK_PROBE_EVERY_S, self._slow_phase, pausable=False)
+        for driver, period in self.drivers:
+            s.every(f'driver-{driver.site}', period, driver.tick)
+        for spec in self.outages:
+            s.at(f'outage-{spec.kind}-{spec.at_s:g}', spec.at_s, lambda spec=spec: self._start_outage(spec))
+        if self.runs_source is not None:
+            s.every('runs', RUNS_EVERY_S, self._runs, pausable=False)
+        s.every('hits', HITS_EVERY_S, self._hits, start_at=HITS_EVERY_S, pausable=False)
+        s.every('watchdog', WATCHDOG_EVERY_S, self._watchdog, pausable=False)
+        if self.stack_sampler is not None:
+            s.every('stacks', self.stack_every_s, self._stack, pausable=False)
+
+    # ---- the loop
+    def run(self, duration_s):
+        self.record.mkdir(parents=True, exist_ok=True)
+        self._started = self.clock()
+        self._plan()
+        guard = self.guard_factory(self.on_guard_event)
+        exc_seen = None
+        try:
+            guard.start()
+            end = self._started + duration_s
+            while self.clock() < end and not self.control.aborted and not self._stop_requested:
+                rel = self._rel()
+                self._guard_poll(rel)
+                if self.control.aborted or self._stop_requested:
+                    break
+                self.scheduler.run_due(rel)
+                self.sleep(self.tick_s)
+        except BaseException as exc:  # an interrupt or a bug: record it, tear down, re-raise
+            exc_seen = exc
+            self._abort_reason = self._abort_reason or f'window loop: {type(exc).__name__}: {exc}'
+            self._stop_requested = True
+            raise
+        finally:
+            self._finish(guard, exc_seen)
+
+    def _finish(self, guard, exc_seen):
+        errors = []
+
+        def attempt(fn):
+            try:
+                fn()
+            except Exception as exc:  # every step runs; the first failure is raised at the end
+                errors.append(exc)
+
+        attempt(guard.stop)
+        self.scheduler.stop_scheduling()
+        attempt(self.stop)
+        attempt(self.end_now)
+        if self._outage_thread is not None:
+            self._outage_thread.join(timeout=30)
+        if self._paused_at is not None:
+            self._paused_s += self.clock() - self._paused_at
+            self._paused_at = None
+        if self.runs_source is not None:
+            attempt(self._runs)
+        attempt(self.tracker.flush)
+        attempt(self._hits)
+        attempt(self._write_window)
+        attempt(self._write_slowdisk)
+        aborted = self.control.aborted or exc_seen is not None or self._stop_requested
+        attempt(lambda: self.stop_fn(self.cfg, self.run_id, docker=self.docker,
+                                     purge=bool(aborted and self._purge_requested)))
+        if errors and exc_seen is None:
+            raise errors[0]
+
+    def _write_window(self):
+        ended = self.clock()
+        elapsed = ended - self._started
+        unpaused = max(0.0, elapsed - self._paused_s)
+        aborted = self.control.aborted or self._abort_reason is not None
+        observer.write_json(self.record / 'window.json', {
+            'run_id': self.run_id, 'started': self._started, 'ended': ended, 'elapsed_s': round(elapsed, 3),
+            'paused_s': round(self._paused_s, 3), 'unpaused_hours': unpaused / 3600.0,
+            'completed_turns': self.tracker.completed + self.counter.counts.get('api_turn', 0),
+            'aborted': bool(aborted), 'abort_reason': self._abort_reason,
+            'purge_requested': self._purge_requested, 'outages_started': self._outage_n,
+            'outages_skipped': self._skipped, 'scheduler_errors': list(self.scheduler.errors),
+        })
+
+    def _write_slowdisk(self):
+        phases = [[self._started + a, self._started + b] for a, b in self.slow_phases]
+        samples = []
+        path = self.record / 'slowdisk.csv'
+        if path.exists():
+            with open(path, encoding='utf-8') as fh:
+                rows = (line for line in fh if not line.startswith('#'))
+                for row in csv.DictReader(rows):
+                    samples.append((float(row['t']), float(row['fsync_ms']), float(row['read_ms'])))
+        met, p99 = slowdisk.condition_met(samples, phases)
+        observer.write_json(self.record / 'slowdisk.json', {
+            'condition_met': bool(met), 'p99_ms': p99, 'threshold_ms': slowdisk.CONDITION_P99_MS,
+            'phases': phases, 'samples': len(samples),
+            'limit': 'run root on a rotational disk: not the live SSD latency',
+        })

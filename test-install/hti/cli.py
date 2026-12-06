@@ -47,6 +47,8 @@ def cmd_preflight(args):
 def cmd_image(args):
     from . import images
     cfg = _cfg(args)
+    if args.image_cmd == 'build-sampler':
+        return images.build_sampler(cfg)
     if args.image_cmd == 'build-pin':
         tag = images.build_pin(cfg, args.pin_clone)
     else:
@@ -99,6 +101,9 @@ def register(sub):
         if name == 'build-control':
             q.add_argument('--which', choices=('u1', 'u2'), required=True)
         q.set_defaults(func=cmd_image)
+    q = isub.add_parser('build-sampler', help='the py-spy stack sampler (observer/Dockerfile); prints its image ID')
+    q.add_argument('--config', required=True)
+    q.set_defaults(func=cmd_image)
 
     p = sub.add_parser('launch', help='start the gateway container under every guard')
     p.add_argument('--config', required=True)

@@ -288,7 +288,7 @@ def stop(cfg, run_id, *, docker=None, purge=False, purge_images=False, purge_ima
         # The folder goes first: its purge container may need the image removed below.
         purge_run_folder(cfg, run_id, docker, image=image)
         if purge_images:
-            for role in ('control', 'pin'):
+            for role in ('control', 'pin', 'sampler'):
                 docker.image_rm(docker.image_ids(f'hti.role={role}'))
             docker.builder_prune()
             docker.builder_rm()

@@ -51,3 +51,44 @@ def test_stack_sampler_works_on_pin_python(host_gate):
     """Unknown made a test: py-spy reads the pin image's Python."""
     sample = stacks.sample_running(host_gate)
     assert sample.loop_thread() is not None
+
+
+def test_sidecar_accepts_a_local_image_id_as_its_digest_pin():
+    """A locally built sampler has no registry digest; its content-addressed image ID pins it."""
+    image_id = 'sha256:' + 'b' * 64
+    assert image_id in stacks.sidecar_argv('hti-gw-R', image_id, owner_pid=70, run_id='R')
+    for bad in ('hti-pyspy:latest', 'sha256:short', 'hti-pyspy'):
+        with pytest.raises(ValueError, match='pinned by digest'):
+            stacks.sidecar_argv('hti-gw-R', bad, owner_pid=70, run_id='R')
+
+
+def test_sample_running_refuses_without_a_sampler_image(tmp_path):
+    from types import SimpleNamespace
+    gate = SimpleNamespace(config=SimpleNamespace(stacks_image=None))
+    with pytest.raises(ValueError, match='stacks_image'):
+        stacks.sample_running(gate)
+
+
+def test_sample_running_samples_the_owner_of_a_turn_in_flight():
+    from types import SimpleNamespace
+    calls = []
+
+    class Run:
+        run_id, container = 'host-x-stacks', 'hti-gw-host-x-stacks'
+        docker = SimpleNamespace(call=lambda argv, timeout=None, check=True: (
+            calls.append(argv), SimpleNamespace(returncode=0, stdout=(FIX / 'pyspy-dump.txt').read_text(),
+                                               stderr=''))[1])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            calls.append('exit')
+
+        def owner_of_turn_in_flight(self):
+            return 70
+
+    gate = SimpleNamespace(config=SimpleNamespace(stacks_image=DIGEST_IMAGE))
+    sample = stacks.sample_running(gate, pin_run=lambda gate, name: Run())
+    assert sample.loop_thread() is not None
+    assert calls[0][-2:] == ['--pid', '70'] and calls[-1] == 'exit'
