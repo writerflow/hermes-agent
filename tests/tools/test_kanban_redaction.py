@@ -22,6 +22,13 @@ def worker_env(monkeypatch, tmp_path):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
+    db_path = tmp_path / "board.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
+    assert home.resolve().is_relative_to(tmp_path.resolve())
+    assert db_path.resolve().is_relative_to(tmp_path.resolve())
+    from pathlib import Path
+    assert not tmp_path.resolve().is_relative_to((Path.home() / ".hermes").resolve())
     monkeypatch.setenv("HERMES_PROFILE", "test-worker")
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
     from pathlib import Path as _Path
@@ -30,9 +37,11 @@ def worker_env(monkeypatch, tmp_path):
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
     kb._INITIALIZED_PATHS.clear()
+    assert _Path(kb.kanban_db_path()).resolve() == db_path.resolve()
     kb.init_db()
     conn = kbc.connect()
     try:
+        assert _Path(conn.execute("PRAGMA database_list").fetchone()[2]).resolve() == db_path.resolve()
         tid = kb.create_task(conn, title="worker-test", assignee="test-worker")
         kb.claim_task(conn, tid)
         run_id = kb._current_run_id(conn, tid)
@@ -76,7 +85,7 @@ def test_kanban_block_reason_scrubbed_jwt(worker_env):
         ".eyJzdWIiOiIxMjM0NTY3ODkwIn0"
         ".dozjgNryP4J3jVmNHl0w5N_5NjP1-iXkpHgcth826Iw"
     )
-    kt._handle_block({"reason": f"Bearer {jwt}"})
+    kt._handle_block({"reason": f"Bearer {jwt}", "kind": "needs_input", "subject": "adrian/decision"})
     conn = kbc.connect()
     try:
         run = kb.latest_run(conn, worker_env)
