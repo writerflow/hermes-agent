@@ -54,12 +54,14 @@ def decide(meta, entry, pin, git) -> Decision:
         return _stop("containment-unknown", f"PR {n}: ancestry of merge commit {mc} is unknown", merge_commit=mc)
 
     if meta.state == "open":
-        return Decision("carry", source=Source("open", meta.head_sha, "upstream", f"refs/pull/{n}/head"))
+        return _adjusted_or(entry, meta) or Decision(
+            "carry", source=Source("open", meta.head_sha, "upstream", f"refs/pull/{n}/head"))
 
     if meta.state == "closed":
         kept = entry.kept_closed
         if kept is not None and kept.last_head == meta.head_sha:
-            return Decision("carry", source=Source("kept-closed", kept.last_head, "upstream", f"refs/pull/{n}/head"))
+            return _adjusted_or(entry, meta) or Decision(
+                "carry", source=Source("kept-closed", kept.last_head, "upstream", f"refs/pull/{n}/head"))
         if kept is not None:
             return _stop("closed-unmerged",
                          f"PR {n} is closed without merge and its head {meta.head_sha} is not the kept "
@@ -67,3 +69,17 @@ def decide(meta, entry, pin, git) -> Decision:
         return _stop("closed-unmerged", f"PR {n} is closed without merge and has no kept_closed record from Seth")
 
     return _stop("unknown-pr", f"PR {n} has unknown state {meta.state!r}")
+
+
+def _adjusted_or(entry, meta) -> Decision | None:
+    """With a pin_adjusted record: carry the adjusted branch if it is current, else stop stale."""
+    adj = entry.pin_adjusted
+    if adj is None:
+        return None
+    if adj.based_on_head != meta.head_sha:
+        return _stop("adjusted-stale",
+                     f"PR {entry.number}: the adjusted version was made from {adj.based_on_head}, but the PR "
+                     f"head is now {meta.head_sha}; re-adjust from the new head",
+                     based_on_head=adj.based_on_head, pr_head=meta.head_sha)
+    return Decision("carry", source=Source("pin-adjusted", adj.head, "origin", f"refs/heads/{adj.branch}"),
+                    evidence={"branch": adj.branch, "based_on_head": adj.based_on_head, "review": adj.review})

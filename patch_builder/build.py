@@ -223,6 +223,10 @@ class Run:
         tests = [p for p in added if is_test_file(p)]
         rec["non_test_files"] = [p for p in added if p.startswith("tests/") and not is_test_file(p)]
         rec["test_paths"] = tests + [p for p in entry.extra_tests if p not in tests]
+        if entry.test_image == "cumulative":
+            # S1 does not build the cumulative image; on an unreviewed head it may not be built at all.
+            rec["category"] = "cumulative-image-unreviewed" if rec["unreviewed_head"] else "cumulative-image-not-built"
+            return
         deps = [p for p in gitops.changed_files(self.cwd, before, after) if p in DEPENDENCY_FILES]
         if deps:
             rec["dependency_files"] = deps
@@ -248,6 +252,8 @@ class Run:
     def select_commits(self, n: int, meta, src) -> list[str]:
         """The PR's commits in order: complete, linear, ending at the head, matching the fetched head."""
         fetched = self.fetch_source(n, src)
+        if src.kind == "pin-adjusted":
+            return self.adjusted_commits(n, src, fetched)
         commits = list(meta.commits)
         if not commits or len(commits) != meta.commits_count:
             raise Stop("commit-list", f"PR {n}: commit list has {len(commits)} of {meta.commits_count} commits")
@@ -265,6 +271,23 @@ class Run:
         if list(reversed(local)) != [c.sha for c in commits]:
             raise Stop("commit-list", f"PR {n}: the fetched history does not match the API commit list")
         return [c.sha for c in commits]
+
+    def adjusted_commits(self, n: int, src, fetched: str) -> list[str]:
+        """A pin-adjusted branch must start exactly at the pin and be linear."""
+        if fetched != src.head:
+            raise Stop("commit-list", f"PR {n}: adjusted branch {src.refspec} is {fetched}, "
+                                      f"not the recorded head {src.head}")
+        pin = self.plist.pin.commit
+        chain = gitops.first_parent_chain(self.cwd, fetched, pin)
+        if not chain:
+            raise Stop("adjusted-not-at-pin", f"PR {n}: adjusted branch {src.refspec} does not start at the pin {pin}")
+        previous = pin
+        for sha in chain:
+            if gitops.parents(self.cwd, sha) != [previous]:
+                raise Stop("adjusted-not-at-pin", f"PR {n}: adjusted branch commit {sha} is not a single-parent "
+                                                  f"child of {previous}")
+            previous = sha
+        return chain
 
     def conflict(self, rec, n: int, sha: str, proc):
         paths = gitops.unmerged_paths(self.worktree)
@@ -381,6 +404,8 @@ class Run:
             raise Stop("tests-failed", "the final run of all carried PRs' tests did not pass",
                        exit_code=EXIT_TESTS_FAILED, status="tests-failed")
         self.update_destination(head)
+        if any(r["unreviewed_head"] for r in carried):
+            return "succeeded-unreviewed-heads", EXIT_SUCCEEDED
         return "succeeded", EXIT_SUCCEEDED
 
     # ------------------------------------------------------------ cleanup
