@@ -115,3 +115,27 @@ def test_fake_model_container_is_read_only_on_internal_network(tmp_path):
     assert '--publish' not in argv and '-p' not in argv and '-v' not in argv
     assert f'type=bind,src={root}/R/fake_model,dst=/srv/fake_model,readonly' in argv
     assert argv[argv.index('--network-alias') + 1] == 'fake-model'
+
+
+def test_slow_models_delay_their_answer_so_a_turn_stays_in_flight(monkeypatch):
+    """Host binding: `hti-slow` keeps a managed worker in flight long enough to find the owner."""
+    slept = []
+    monkeypatch.setattr(server, '_sleep', slept.append)
+    msg, finish = server.respond({'model': 'hti-slow', 'messages': _turn('hold')})
+    assert finish == 'stop' and slept == [server.load_script('slow')['steps'][0]['delay_s']]
+    slept.clear()
+    server.respond({'model': 'hti-card-slow', 'messages': _turn('hti-card c7 go')})
+    assert slept and slept[0] > 0
+
+
+def test_card_scripts_record_the_card_with_each_call_id(monkeypatch):
+    """The side-effect file maps call IDs to cards: lines are `<card> <call_id>`."""
+    monkeypatch.setattr(server, '_sleep', lambda s: None)
+    for model in ('hti-card', 'hti-card-slow'):
+        msgs = _turn('Work the card. hti-card c42-x please')
+        for _ in range(3):
+            msg, _f = server.respond({'model': model, 'messages': msgs})
+            msgs = msgs + [msg, {'role': 'tool', 'tool_call_id': msg['tool_calls'][0]['id'], 'content': 'ok'}]
+        call = msgs[-2]['tool_calls'][0]
+        cmd = json.loads(call['function']['arguments'])['command']
+        assert cmd == f"echo c42-x {call['id']} >> /opt/data/hti-side-effects.log"

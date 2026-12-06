@@ -7,6 +7,7 @@ limits load as None; the launcher refuses to start without them.
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,6 +18,14 @@ DEFAULT_GATEWAY_LOG = '/home/macpro/.hermes/logs/gateway.log'
 LIVE_DISK_DOCKER_LIMITS = {'start': 83, 'abort': 84}   # TRD r3: the Docker root on the live SSD
 CAP_KEYS = ('rbps', 'wbps', 'riops', 'wiops')
 DEVICE_ROLES = ('run_root', 'docker_root')
+
+
+_DIGEST = re.compile(r'^(?:[^@\s]+@)?sha256:[0-9a-f]{64}$')
+
+
+def pinned_by_digest(image: str) -> bool:
+    """`name@sha256:<64 hex>` or a bare content-addressed image ID `sha256:<64 hex>`."""
+    return bool(_DIGEST.match(image or ''))
 
 
 class ConfigError(Exception):
@@ -102,8 +111,9 @@ def parse(data: dict, source: Path | None = None) -> RunConfig:
     if cpus is not None and (not isinstance(cpus, (int, float)) or isinstance(cpus, bool) or cpus <= 0):
         raise ConfigError('cpus must be a positive number')
     stacks_image = data.get('stacks_image')
-    if stacks_image is not None and '@sha256:' not in stacks_image:
-        raise ConfigError('stacks_image must be pinned by digest (name@sha256:...)')
+    if stacks_image is not None and not pinned_by_digest(stacks_image):
+        raise ConfigError('stacks_image must be pinned by digest (name@sha256:<64 hex>) or be a local '
+                          'image ID (sha256:<64 hex>, printed by hti image build-sampler)')
     thresholds = data.get('thresholds_file')
 
     return RunConfig(
@@ -140,6 +150,8 @@ def check_docker_root_limits(cfg: RunConfig, stat=os.stat) -> None:
             shared = dev is None or stat(str(live)).st_dev == dev
         except FileNotFoundError:
             continue
+        except PermissionError as exc:
+            raise ConfigError(f'cannot check live root {live}: {exc}') from exc
         if shared:
             raise ConfigError(f'disk_limits.docker_root {lim["start"]}/{lim["abort"]} is above 83/84 and the '
                               f'Docker root may share a disk with live root {live}')

@@ -1,7 +1,8 @@
 """Stack samples of the owner process from a hardened py-spy sidecar (D-3, advisory A3).
 
 The sidecar shares the gateway container's PID namespace and nothing else: no network,
-every capability dropped except SYS_PTRACE, read-only root, image pinned by digest.
+every capability dropped except SYS_PTRACE, read-only root, image pinned by digest (a registry digest, or for a locally built sampler its
+content-addressed image ID).
 `py-spy dump --nonblocking` does not pause the target. If a build without that flag is
 used, probe stalls that overlap a sample are excluded from U1 stall counts and logged.
 """
@@ -67,8 +68,10 @@ def parse_dump(text: str, start: float, end: float, nonblocking: bool = True) ->
 
 
 def sidecar_argv(gateway_container, image, owner_pid, run_id, nonblocking=True):
-    if '@sha256:' not in image:
-        raise ValueError('the stack sampler image must be pinned by digest (name@sha256:...)')
+    from .config import pinned_by_digest
+    if not pinned_by_digest(image):
+        raise ValueError('the stack sampler image must be pinned by digest (name@sha256:<64 hex> or a local '
+                         'image ID sha256:<64 hex>)')
     argv = ['run', '--rm', '--network', 'none', '--cap-drop', 'ALL', '--cap-add', 'SYS_PTRACE',
             '--read-only', '--security-opt', 'no-new-privileges', '--memory', '128m',
             '--label', f'hti.run={run_id}', '--label', 'hti.container=stacks',
@@ -100,5 +103,17 @@ def exclude_sample_overlaps(stalls, samples):
     return kept, excluded
 
 
-def sample_running(gate):
-    raise NotImplementedError('needs the pin image and a running test install (Task 7 host test)')
+def sample_running(gate, pin_run=None):
+    """Host: start the pin image, put a turn in flight, sample its owner once (Task 7 host test).
+
+    Unknown made a test: whether py-spy reads the pin image's Python. Refuses without a
+    sampler image in the config (`hti image build-sampler` prints the image ID to use).
+    """
+    image = getattr(gate.config, 'stacks_image', None)
+    if not image:
+        raise ValueError('stacks_image is not set in the run config; build it with hti image build-sampler')
+    if pin_run is None:
+        from .pin import PinRun as pin_run
+    with pin_run(gate, 'stacks') as run:
+        owner_pid = run.owner_of_turn_in_flight()
+        return sample(run.docker, run.container, image, owner_pid, run.run_id)

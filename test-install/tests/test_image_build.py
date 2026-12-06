@@ -203,3 +203,23 @@ def _wrap_build(real, statvfs, rc):
         k.update(statvfs=statvfs, popen=lambda argv: FakeProc(finish_after=0, rc=rc), sleep=lambda s: None)
         return real(*a, **k)
     return wrapped
+
+
+def test_build_sampler_uses_the_observer_dockerfile_and_reports_the_image_id(tmp_path, monkeypatch):
+    """D-3: the py-spy sampler is built locally, disk-gated, and referenced by its image ID."""
+    cfg = _cfg(tmp_path)
+    seen = {}
+
+    def fake_build_image(cfg_, role, context, tag, docker=None, dockerfile=None, **kw):
+        seen.update(role=role, context=context, tag=tag, dockerfile=dockerfile)
+        return {'id': 'sha256:' + 'c' * 64, 'role': role, 'size': 1}
+    monkeypatch.setattr(images, 'build_image', fake_build_image)
+    runner = FakeRunner([(['docker', 'buildx', 'inspect'], Result(0))])
+    out = images.build_sampler(cfg, docker=DockerCLI(runner))
+    assert seen['role'] == 'sampler' and seen['tag'] == images.SAMPLER_TAG
+    assert seen['dockerfile'].name == 'Dockerfile' and seen['dockerfile'].parent.name == 'observer'
+    assert out == {'tag': images.SAMPLER_TAG, 'stacks_image': 'sha256:' + 'c' * 64}
+
+
+def test_sampler_role_is_purged_with_the_other_hti_images():
+    assert 'sampler' in images.ROLES

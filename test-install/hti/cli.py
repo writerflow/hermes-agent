@@ -47,6 +47,8 @@ def cmd_preflight(args):
 def cmd_image(args):
     from . import images
     cfg = _cfg(args)
+    if args.image_cmd == 'build-sampler':
+        return images.build_sampler(cfg)
     if args.image_cmd == 'build-pin':
         tag = images.build_pin(cfg, args.pin_clone)
     else:
@@ -72,7 +74,22 @@ def cmd_decide(args):
     return {'decision': f'{args.record}/decision.json', 'u1': out['u1']['result'], 'u2': out['u2']['result']}
 
 
+def cmd_window(args):
+    from .window import run_window
+    cfg = _cfg(args)
+    return run_window(cfg, args.run_id, args.image, args.hours, control=args.control)
+
+
 def register(sub):
+    p = sub.add_parser('window', help='launch the image and run a deciding window under the live guard')
+    p.add_argument('--config', required=True)
+    p.add_argument('--run-id', required=True)
+    p.add_argument('--image', required=True)
+    p.add_argument('--hours', type=float, required=True,
+                   help='wall-clock hours; paused time does not count toward the window (window.json)')
+    p.add_argument('--control', action='store_true', help='allow an image labelled hti.role=control')
+    p.set_defaults(func=cmd_window)
+
     p = sub.add_parser('decide', help='apply the U1 and U2 evaluators to a record; writes decision.json')
     p.add_argument('--record', required=True, help='the run record folder (<root>/<run-id>/record)')
     p.add_argument('--mode', choices=('control', 'deciding'), required=True)
@@ -99,6 +116,9 @@ def register(sub):
         if name == 'build-control':
             q.add_argument('--which', choices=('u1', 'u2'), required=True)
         q.set_defaults(func=cmd_image)
+    q = isub.add_parser('build-sampler', help='the py-spy stack sampler (observer/Dockerfile); prints its image ID')
+    q.add_argument('--config', required=True)
+    q.set_defaults(func=cmd_image)
 
     p = sub.add_parser('launch', help='start the gateway container under every guard')
     p.add_argument('--config', required=True)

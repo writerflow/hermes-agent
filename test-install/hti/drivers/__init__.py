@@ -5,8 +5,8 @@ counts only acknowledged operations. Recovery sites never count from a driver: t
 count only when the observer confirms, from the gateway log or state, that the
 recovery ran for a turn the harness expected to recover.
 
-The concrete clients for the pin's hosted-RPC, WebSocket, cron and Kanban paths are
-bound and checked on this host (Task 6 host test); this module holds the counting rules.
+The concrete clients for the pin's hosted-RPC, WebSocket, API-server, cron and Kanban
+paths are in `hti.pin`; this module holds the counting rules.
 """
 from __future__ import annotations
 
@@ -84,6 +84,12 @@ def card_rate_floor(live_median_daily_per_profile) -> int:
     return max(int(live_median_daily_per_profile or 0), MIN_CARDS_PER_PROFILE_PER_DAY)
 
 
-def check_profiles_on_one_gateway(gate):
-    """Host only: count profiles answering /p/<name>/health and gateway processes in the container."""
-    raise NotImplementedError('bound on this host when the pin image can be built (Task 6 host test)')
+def check_profiles_on_one_gateway(gate, pin_run=None):
+    """Host (Task 6): start the pin with the seeded profiles; count the profiles answering
+    /health (root) or /p/<name>/health and the gateway processes in the container."""
+    from .. import owner, pin
+    pin_run = pin_run or pin.PinRun
+    with pin_run(gate, 'profiles') as run:
+        codes = {p: run.health(p) for p in run.profiles}
+        snap = owner.snapshot_container(run.docker, run.container)
+        return pin.profiles_on_one_gateway(codes, snap)

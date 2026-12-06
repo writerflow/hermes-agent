@@ -1,0 +1,9 @@
+{
+  "description": "Slow plain turn: waits 120 s, then one fixed text answer, so a managed worker stays in flight.",
+  "steps": [
+    {
+      "delay_s": 120,
+      "content": "ok"
+    }
+  ]
+}

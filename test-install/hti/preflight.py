@@ -7,7 +7,8 @@ from . import iocontrol, launcher
 from .disk import check_start
 
 
-def preflight(cfg, statvfs=os.statvfs, devices=None, weight_state=None, thresholds_check=None):
+def preflight(cfg, statvfs=os.statvfs, devices=None, weight_state=None, thresholds_check=None,
+              docker_root_check=None):
     """(ok, reasons, readings). Each check runs even when an earlier one failed."""
     from . import images
     devices = devices or iocontrol.resolve_devices
@@ -35,6 +36,10 @@ def preflight(cfg, statvfs=os.statvfs, devices=None, weight_state=None, threshol
         if devs:
             readings['devices'] = {k: v.majmin for k, v in devs.items()}
             attempt('io weight', lambda: launcher.check_io_weight(cfg, devs, weight_state))
+    if docker_root_check is None:
+        from .docker import DockerCLI
+        docker_root_check = lambda c: launcher.check_docker_root(c, DockerCLI())  # noqa: E731
+    attempt('docker root', lambda: docker_root_check(cfg))
     if cfg.thresholds_file is None:
         reasons.append('thresholds: no thresholds_file in the config; run hti baseline first')
     elif thresholds_check is not None:

@@ -106,3 +106,42 @@ def test_stop_restart_outage_is_labelled_not_counting_for_u2():
     assert _signals(runner) == [('-TERM', '70')]
     assert out['kind'] == 'stop_restart' and out['counts_for_u2'] is False
     assert rec.rows[-1] == out
+
+
+def test_ready_turning_true_after_end_now_sends_no_stop(tmp_path):
+    """Review F1: a pause (end_now) while the outage waits for ready() cancels it for good."""
+    runner = FakeRunner()
+    calls = {'n': 0}
+    qo = None
+
+    def ready():
+        calls['n'] += 1
+        if calls['n'] == 1:
+            qo.end_now()          # the guard pauses while the outage is still waiting
+            return False
+        return True               # the run tracker refreshed in_flight during the pause
+    qo = _qo(tmp_path, runner, wait=lambda s: False, ready=ready)
+    assert qo.run(60, ready_poll_s=0.01) is None
+    assert not [c for c in runner.calls if '-STOP' in c]
+    assert qo.record.rows == [] and not (tmp_path / 'owner-stopped.json').exists()
+
+
+def test_end_now_before_run_cancels_it_even_when_ready_is_true(tmp_path):
+    """The cancel flag is checked under the lock just before STOP, and run() never clears it."""
+    runner = FakeRunner()
+    qo = _qo(tmp_path, runner, wait=lambda s: False)
+    qo.end_now()
+    assert qo.run(60) is None
+    assert not [c for c in runner.calls if '-STOP' in c]
+
+
+def test_end_now_wakes_the_ready_wait_at_once(tmp_path):
+    runner = FakeRunner()
+    qo = _qo(tmp_path, runner, wait=lambda s: False, ready=lambda: False)
+    t = threading.Thread(target=qo.run, args=(60,), kwargs={'ready_poll_s': 30.0})
+    t.start()
+    time.sleep(0.1)
+    start = time.monotonic()
+    qo.end_now()
+    t.join(5)
+    assert not t.is_alive() and time.monotonic() - start < 2.0

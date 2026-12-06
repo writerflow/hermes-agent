@@ -42,3 +42,24 @@ def test_card_rate_floor():
     assert card_rate_floor(20) == 144
     assert card_rate_floor(300) == 300
     assert card_rate_floor(None) == 144
+
+
+def test_check_profiles_on_one_gateway_reads_health_and_processes_of_a_pin_run(monkeypatch):
+    from types import SimpleNamespace
+    from hti import drivers, owner
+
+    class Run:
+        docker, container = None, 'hti-gw-x'
+        profiles = ['root'] + [f'p{i}' for i in range(14)]
+        health = staticmethod(lambda p: 200)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    snap = {3: {'cmdline': ['python', '-m', 'hermes_cli.main', 'gateway', 'run'], 'fds': {}}}
+    monkeypatch.setattr(owner, 'snapshot_container', lambda docker, cid: snap)
+    res = drivers.check_profiles_on_one_gateway(SimpleNamespace(), pin_run=lambda gate, name: Run())
+    assert res['profiles'] == 15 and res['gateway_processes'] == 1 and res['ok']

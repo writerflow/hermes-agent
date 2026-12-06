@@ -3,17 +3,24 @@
 A pause or abort, in order: stop scheduling new work, stop the slow-disk load,
 end any quiet-owner outage at once (SIGCONT), then write the record. The owner is
 sent CONT even if stopping the load failed; that failure is raised after the record.
+
+Every abort then asks for teardown (`hti stop` of the run): an abort that requests a
+purge calls `purge`, which removes the run folder as well; any other abort, such as a
+second strike or a failed event handler, calls `teardown`, which keeps the record
+(PR 53 review advisory A2). Who carries the teardown out is the caller's choice: the
+window run loop does it on its own thread, the host gate runs what host tests registered.
 """
 from __future__ import annotations
 
 
 class RunControl:
-    def __init__(self, scheduler, loadgen, quiet_owner, record, purge):
+    def __init__(self, scheduler, loadgen, quiet_owner, record, purge, teardown=None):
         self.scheduler = scheduler
         self.loadgen = loadgen
         self.quiet_owner = quiet_owner
         self.record = record
         self.purge = purge
+        self.teardown = teardown or (lambda reason: None)
         self.paused = False
         self.aborted = False
 
@@ -40,6 +47,8 @@ class RunControl:
         errors = self._halt('abort', reason, t)
         if purge:
             self.purge(reason)
+        else:
+            self.teardown(reason)
         if errors:
             raise errors[0]
 

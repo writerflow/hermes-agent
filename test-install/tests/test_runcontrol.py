@@ -52,3 +52,26 @@ def test_resume_records_then_restarts_scheduling():
     rc.apply([GuardEvent('resume', 'pressure back below', 2.0)])
     assert log.calls == ['record.write', 'scheduler.resume_scheduling']
     assert rc.paused is False
+
+
+def _rc_td(log):
+    return RunControl(scheduler=Part(log, 'scheduler'), loadgen=Part(log, 'loadgen'),
+                      quiet_owner=Part(log, 'owner'), record=Part(log, 'record'),
+                      purge=lambda reason: log.calls.append('purge'),
+                      teardown=lambda reason: log.calls.append('teardown'))
+
+
+def test_every_abort_requests_teardown_and_a_purge_abort_purges_instead():
+    """PR 53 advisory A2: an abort without purge (second strike, failed handler) still tears down."""
+    log = Log()
+    _rc_td(log).apply([GuardEvent('abort', 'pause handler failed: boom', 5.0)])
+    assert log.calls == ['scheduler.stop_scheduling', 'loadgen.stop', 'owner.end_now', 'record.write', 'teardown']
+    log2 = Log()
+    _rc_td(log2).apply([GuardEvent('abort', 'disk', 6.0, purge=True)])
+    assert log2.calls[-1] == 'purge' and 'teardown' not in log2.calls  # the purge is a teardown plus folder removal
+
+
+def test_pause_does_not_tear_down():
+    log = Log()
+    _rc_td(log).apply([GuardEvent('pause', 'pressure', 1.0)])
+    assert 'teardown' not in log.calls and 'purge' not in log.calls

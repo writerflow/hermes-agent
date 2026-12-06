@@ -2,7 +2,12 @@
 
 Copies only the wire shape of upstream's MIT-licensed `ModelPeer` test fixture. It
 needs no key and accepts any bearer. The model name picks a script from
-`scripts/`: `hti-card` (tool calls in order, then a final text) or `hti-text`.
+`scripts/`: `hti-card` (tool calls in order, then a final text), `hti-text`, and the
+slow variants `hti-slow` and `hti-card-slow`, whose steps wait `delay_s` before they
+answer so a worker turn stays in flight (owner identification, outages).
+
+A card prompt names its card as `hti-card <card>`; scripts may use `{card}`, so the
+side-effect file gets `<card> <call_id>` lines that map call IDs back to cards.
 
 Call IDs are derived from the messages up to the turn's last user message, the step
 and the call index: a retried request gets the same ID, and turns with different
@@ -13,12 +18,25 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent / 'scripts'
-MODELS = {'hti-card': 'card', 'hti-text': 'text'}
+MODELS = {'hti-card': 'card', 'hti-text': 'text', 'hti-slow': 'slow', 'hti-card-slow': 'card-slow'}
+CARD = re.compile(r'hti-card (\S+)')
+_sleep = time.sleep
+
+
+def _card(messages):
+    for m in messages:
+        content = m.get('content')
+        if m.get('role') == 'user' and isinstance(content, str):
+            found = CARD.search(content)
+            if found:
+                return found.group(1)
+    return 'none'
 
 
 def load_script(name, scripts_dir=SCRIPTS_DIR):
@@ -52,15 +70,18 @@ def respond(body, scripts_dir=SCRIPTS_DIR):
     steps = script['steps']
     spec = steps[min(step, len(steps) - 1)]
     turn = key[:12]
+    card = _card(body.get('messages') or [])
+    if spec.get('delay_s'):
+        _sleep(float(spec['delay_s']))
     if 'tool_calls' in spec:
         calls = []
         for i, call in enumerate(spec['tool_calls']):
             cid = 'call_' + hashlib.sha256(f'{key}:{step}:{i}'.encode()).hexdigest()[:24]
-            args = _subst(call['arguments'], {'turn': turn, 'call_id': cid})
+            args = _subst(call['arguments'], {'turn': turn, 'call_id': cid, 'card': card})
             calls.append({'id': cid, 'type': 'function',
                           'function': {'name': call['name'], 'arguments': json.dumps(args)}})
         return {'role': 'assistant', 'content': None, 'tool_calls': calls}, 'tool_calls'
-    return {'role': 'assistant', 'content': _subst(spec['content'], {'turn': turn})}, 'stop'
+    return {'role': 'assistant', 'content': _subst(spec['content'], {'turn': turn, 'card': card})}, 'stop'
 
 
 class Handler(BaseHTTPRequestHandler):

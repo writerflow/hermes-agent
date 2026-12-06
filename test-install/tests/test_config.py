@@ -54,3 +54,28 @@ def test_docker_root_limits_capped_at_83_84_when_docker_root_shares_the_live_dis
         assert hti_config.load(path, stat=differ).limit('docker_root', 'start') == lim[0]
     ok = write_config(tmp_path, tmp_path / 'root', live_roots=[str(live)], docker_root_limits=(80, 82))
     assert hti_config.load(ok, stat=same).limit('docker_root', 'abort') == 82
+
+
+def test_permission_error_on_a_live_root_is_a_config_error(tmp_path):
+    """PR 53 advisory A3: an unreadable live root is reported as a config problem, not a traceback."""
+    live = tmp_path / 'live'
+
+    def stat(p):
+        if str(p) == '/var/lib/docker':
+            return SimpleNamespace(st_dev=9)
+        raise PermissionError(13, 'Permission denied', str(p))
+    path = write_config(tmp_path, tmp_path / 'root', live_roots=[str(live)], docker_root_limits=(90, 95))
+    with pytest.raises(ConfigError, match='cannot check live root .*Permission denied'):
+        hti_config.load(path, stat=stat)
+
+
+def test_stacks_image_may_be_a_digest_reference_or_a_local_image_id(tmp_path):
+    for ok in ('hti-pyspy@sha256:' + 'a' * 64, 'sha256:' + 'b' * 64):
+        path = write_config(tmp_path, tmp_path / 'root', live_roots=[str(tmp_path / 'x')],
+                            extra=f'stacks_image = "{ok}"')
+        assert hti_config.load(path).stacks_image == ok
+    for bad in ('hti-pyspy:latest', 'sha256:abc'):
+        path = write_config(tmp_path, tmp_path / 'root', live_roots=[str(tmp_path / 'x')],
+                            extra=f'stacks_image = "{bad}"')
+        with pytest.raises(ConfigError, match='stacks_image'):
+            hti_config.load(path)

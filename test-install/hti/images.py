@@ -22,7 +22,9 @@ from .observer import append_jsonl, write_json
 
 PIN_TAG = 'v0.23.6'
 PIN_COMMIT = 'a6d60eda2aa6d0bf59189a79647ca8e35600a141'
-ROLES = ('pin', 'control')
+ROLES = ('pin', 'control', 'sampler')
+SAMPLER_TAG = f'hti-sampler:{PIN_TAG}'
+OBSERVER = Path(__file__).resolve().parent.parent / 'observer'
 
 
 class DiskAbort(Exception):
@@ -157,3 +159,15 @@ def build_control(cfg, pin_clone, which, docker=None):
         return tag
     finally:
         shutil.rmtree(dest, ignore_errors=True)
+
+
+def build_sampler(cfg, docker=None):
+    """Build the py-spy sampler (observer/Dockerfile, base image and py-spy pinned there), disk-gated.
+
+    A local build has no registry digest, so its image ID (content-addressed) is the pin to put
+    in the run config as `stacks_image`.
+    """
+    docker = docker or DockerCLI()
+    ensure_builder(docker)
+    entry = build_image(cfg, 'sampler', OBSERVER, SAMPLER_TAG, docker=docker, dockerfile=OBSERVER / 'Dockerfile')
+    return {'tag': SAMPLER_TAG, 'stacks_image': entry['id']}

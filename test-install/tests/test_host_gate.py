@@ -178,3 +178,82 @@ def test_session_guard_is_built_with_the_gate_on_event(pytester, monkeypatch, tm
     cfg = write_config(tmp_path, tmp_path, live_roots=[str(tmp_path / 'x')])
     res = _run(pytester, monkeypatch, {'HTI_HOST_TESTS': '1', 'HTI_RUN_CONFIG': str(cfg)})
     assert len(made) == 1 and getattr(made[0], '__self__', None).__class__.__name__ == 'GateControl'
+
+
+def test_gate_register_refuses_once_paused_or_aborted():
+    """PR 53 advisory A2: nothing new may start under a paused or aborted guard."""
+    from hti.guard import GuardEvent
+    ctl = pytest_hostgate.GateControl()
+    ctl.on_event(GuardEvent('pause', 'pressure', 1.0))
+    with pytest.raises(pytest_hostgate.GateClosed, match='paused'):
+        ctl.register(loadgen=FakeLoad())
+    ctl.on_event(GuardEvent('resume', 'cleared', 2.0))
+    ctl.register(loadgen=FakeLoad())
+    ctl.on_event(GuardEvent('abort', 'second strike', 3.0))
+    with pytest.raises(pytest_hostgate.GateClosed, match='aborted'):
+        ctl.register(quiet_owner=FakeOwner())
+
+
+def test_gate_abort_runs_registered_teardowns():
+    """PR 53 advisory A2: on any abort the gate runs `hti stop` for every run a host test registered.
+    PR 54 review F3: a disk abort (purge=True) passes purge=True, so each run gets `hti stop --purge`."""
+    from hti.guard import GuardEvent
+    ctl = pytest_hostgate.GateControl()
+    stopped = []
+    ctl.register(teardown=lambda purge: stopped.append(('run-a', purge)))
+    ctl.register(teardown=lambda purge: (_ for _ in ()).throw(RuntimeError('stop failed')))
+    ctl.register(teardown=lambda purge: stopped.append(('run-c', purge)))
+    ctl.on_event(GuardEvent('pause', 'pressure', 1.0))
+    assert stopped == []
+    with pytest.raises(RuntimeError, match='stop failed'):
+        ctl.on_event(GuardEvent('abort', 'pause handler failed: x', 2.0))
+    assert stopped == [('run-a', False), ('run-c', False)], 'one failing teardown does not skip the others'
+
+
+def test_gate_purge_abort_asks_each_teardown_to_purge():
+    from hti.guard import GuardEvent
+    ctl = pytest_hostgate.GateControl()
+    stopped = []
+    ctl.register(teardown=lambda purge: stopped.append(purge))
+    ctl.on_event(GuardEvent('abort', 'disk', 2.0, purge=True))
+    assert stopped == [True]
+
+
+def test_gate_register_rechecks_after_an_abort_lands_mid_register():
+    """PR 54 review F5: an abort between the check and the append does not leave a live registration."""
+    from hti.guard import GuardEvent
+    ctl = pytest_hostgate.GateControl()
+    real = ctl.run
+
+    class Racy:
+        fired = False
+
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        @property
+        def paused(self):
+            if not Racy.fired:      # the guard thread aborts right after register's first check
+                Racy.fired = True
+                ctl.on_event(GuardEvent('abort', 'second strike', 1.0))
+                return False
+            return real.paused
+
+        @property
+        def aborted(self):
+            return real.aborted
+    ctl.run = Racy()
+    stops = []
+    load = type('L', (), {'stop': lambda s: stops.append(1)})()
+    with pytest.raises(pytest_hostgate.GateClosed):
+        ctl.register(loadgen=load)
+    assert load not in ctl._loads.items
+
+
+def test_gate_check_refuses_while_paused():
+    from hti.guard import GuardEvent
+    ctl = pytest_hostgate.GateControl()
+    ctl.check()
+    ctl.on_event(GuardEvent('pause', 'pressure', 1.0))
+    with pytest.raises(pytest_hostgate.GateClosed):
+        ctl.check()

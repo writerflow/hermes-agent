@@ -168,3 +168,49 @@ def test_loadgen_stops_at_its_deadline_while_the_heartbeat_stays_fresh(tmp_path,
         if gen:
             gen.stop()
         subprocess.run(['docker', 'rm', '-f', cid], capture_output=True)
+
+
+def test_host_reachability_runs_a_window_with_one_slow_phase_and_reports_both_series(tmp_path):
+    from types import SimpleNamespace
+    from hti import slowdisk as sd
+    record = tmp_path / 'record'
+    record.mkdir()
+    made = {}
+
+    class Run:
+        run_id, docker, container = 'host-1-slowdisk', None, 'hti-gw-host-1-slowdisk'
+        data = tmp_path / 'data'
+        cfg = SimpleNamespace(root=tmp_path)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            made['exited'] = True
+
+    Run.record = record
+
+    class FakeWindow:
+        def __init__(self, cfg, run_id, **kw):
+            made.update(kw)
+            made['run_id'] = run_id
+
+        def run(self, duration_s):
+            made['duration'] = duration_s
+            for job in made['extra_jobs']:
+                job[2]()
+            (record / 'slowdisk.csv').write_text('t,fsync_ms,read_ms\n100,5,6\n700,150,160\n')
+            (record / 'slowdisk.json').write_text('{"condition_met": true, "p99_ms": 160.0, '
+                                                  '"phases": [[600, 4200]]}')
+
+    pressure = iter([1.0, 2.0, 9.0])
+    reader = SimpleNamespace(sample=lambda t: SimpleNamespace(gw_some_avg60=next(pressure), host_some_avg60=0,
+                                                              host_full_avg60=0))
+    gate = SimpleNamespace(config=SimpleNamespace(root=tmp_path))
+    res = sd.host_reachability(gate, pin_run=lambda g, n: Run(), window_factory=FakeWindow,
+                               pressure_reader=reader, threshold=5.0, baseline_s=600, phase_s=3600)
+    assert made['slow_phases'] == [(600, 4200)] and made['duration'] == 600 + 3600 + 60
+    assert made['duration'] <= 2 * 3600, 'the host test is bounded at 2 h'
+    assert res['condition_met'] is True and res['p99_ms'] == 160.0 and res['baseline_p99_ms'] == 6.0
+    assert res['gateway_some_avg60_max'] == 1.0 and res['gateway_pressure_ok'] is True
+    assert made['exited']
