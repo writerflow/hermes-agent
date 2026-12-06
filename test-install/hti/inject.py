@@ -3,7 +3,9 @@
 Quiet owner (counts for U2): SIGSTOP to the owner process only, wait, SIGCONT. It does
 not use `docker pause`, which would freeze the workers too. A marker file records the
 stopped owner so `hti stop` can send CONT after a harness crash; `end_now` sends CONT
-at once (guard pause or abort).
+at once (guard pause or abort). `end_now` also cancels the outage for good: an outage
+still waiting for `ready()` returns without sending STOP, even if `ready()` turns true
+later (PR 54 review F1). One QuietOwner runs one outage.
 
 Stop and restart (does not count for U2): SIGTERM to the owner; the supervisor restarts it.
 """
@@ -32,6 +34,7 @@ class QuietOwner:
         self.marker = Path(marker)
         self.ready = ready
         self._ended = threading.Event()
+        self._cancelled = threading.Event()     # set by end_now; never cleared
         self.wait = wait or self._ended.wait
         self.clock = clock
         self._lock = threading.Lock()
@@ -55,21 +58,25 @@ class QuietOwner:
             return True
 
     def end_now(self):
-        """Send CONT now if an outage is running; a no-op otherwise. Safe to call twice."""
+        """Cancel the outage and send CONT now if it is running. Safe to call twice."""
+        self._cancelled.set()
         if self._cont():
             self._ended_early = True
         self._ended.set()
 
     def run(self, duration_s, ready_poll_s=5.0, ready_timeout_s=600.0):
         deadline = self.clock() + ready_timeout_s
-        while not self.ready():
+        while not self._cancelled.is_set() and not self.ready():
             if self.clock() >= deadline:
                 return None
-            time.sleep(ready_poll_s)
+            self._cancelled.wait(ready_poll_s)
+        if self._cancelled.is_set():
+            return None
         pid = self.owner_pid()
-        self._ended.clear()
         self._ended_early = False
         with self._lock:
+            if self._cancelled.is_set():
+                return None
             self.marker.write_text(json.dumps({'container': self.container, 'pid': pid}))
             self._stopped_pid = pid
             res = self._signal('-STOP', pid)

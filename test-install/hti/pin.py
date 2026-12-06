@@ -107,7 +107,8 @@ def driver_run_argv(cfg, run_id, image):
     return ['-d', '--name', driver_name(run_id),
             '--label', f'hti.run={run_id}', '--label', 'hti.container=driver',
             '--read-only', '--tmpfs', '/tmp', '--network', f'hti-{run_id}',
-            '--user', '65534:65534', '--memory', '256m', '--cpus', '0.5',
+            '--user', '65534:65534', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+            '--memory', '256m', '--cpus', '0.5',
             '--entrypoint', '', image, 'sleep', 'infinity']
 
 
@@ -401,6 +402,9 @@ class StandaloneGate:
     def run_id(self, name):
         return self._run_id
 
+    def check(self):
+        pass
+
     def register(self, **kw):
         pass
 
@@ -411,7 +415,8 @@ class StandaloneGate:
 class PinRun:
     """Context manager: a guarded launch of the pin (or a control) image with its side containers.
 
-    On entry it registers its `hti stop` with the host gate, so a guard abort stops it. On exit
+    On entry it checks the host gate before it launches anything, then registers its `hti stop`
+    with the gate, so a guard abort stops it (`hti stop --purge` when the abort asks for a purge). On exit
     it copies the record to `<root>/evidence/<run-id>/` and runs `hti stop --purge`
     (`hti stop` without purge when `purge_on_exit` is false, as `hti window` uses it).
     """
@@ -438,10 +443,11 @@ class PinRun:
     def record(self) -> Path:
         return Path(self.cfg.root) / self.run_id / 'record'
 
-    def _teardown(self):
-        launcher.stop(self.cfg, self.run_id, docker=self.docker, purge=False)
+    def _teardown(self, purge=False):
+        launcher.stop(self.cfg, self.run_id, docker=self.docker, purge=purge)
 
     def __enter__(self):
+        self.gate.check()
         seeded = self.seeded if self.seeded is not None else profiles.seed(self.live_root)
         self.profiles = profile_names(seeded)
         self.api_key = new_api_key()

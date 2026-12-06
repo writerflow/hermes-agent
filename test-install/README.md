@@ -98,12 +98,13 @@ The guard reads the live gateway log, `systemctl --user show hermes-gateway.serv
 - a watched mount at its abort limit aborts and purges;
 - any read failure pauses; 10 minutes after the last failed read it may resume (starting value).
 
-`RunControl` turns a pause or abort into: stop scheduling, stop the slow-disk load, send CONT to a stopped owner, then write the record. Paused time does not count toward the window.
+`RunControl` turns a pause or abort into: stop scheduling, stop the slow-disk load, send CONT to a stopped owner, then write the record. Paused time does not count toward the window. A quiet-owner outage that is still waiting for a turn in flight is cancelled by the pause or abort and sends no STOP later; the window also reports "not ready" while paused.
 
 Who tears down after an abort: every abort asks for `hti stop` of the run. A guard abort that asks for a purge (a disk at its abort limit) runs `hti stop --purge`; any other abort (a second strike, a failed event handler, an error or interrupt in the loop) runs `hti stop` and keeps the record.
 
-- In `hti window`, `hti.window.WindowRun` does it: the guard runs on its own thread, its events drive the window's `RunControl`, and the loop ends and runs `hti stop` once the guard has aborted.
-- In host tests, the session guard drives a `RunControl` through the host gate. Host tests register their `LoadGen`, `QuietOwner` and the `hti stop` of each run (`PinRun` does this) with `host_gate.register(...)`; on any abort the gate runs every registered stop. The gate refuses new registrations while the guard is paused or after it aborted, and any pause or abort during a test fails that test.
+- In `hti window`, `hti.window.WindowRun` does it: the guard runs on its own thread, its events drive the window's `RunControl`, and the loop ends and runs `hti stop` once the guard has aborted. `hti window` runs `hti preflight` and builds the guard before it launches anything.
+- The liveness probe and each driver tick run on their own threads, so a blocking driver does not delay liveness samples. Limit: each liveness sample is one `docker exec` round trip; its own cost on the host is not measured yet (to measure in the WRI-2748 host run).
+- In host tests, the session guard drives a `RunControl` through the host gate. Host tests register their `LoadGen`, `QuietOwner` and the `hti stop` of each run (`PinRun` does this) with `host_gate.register(...)`; on any abort the gate runs every registered stop, with `--purge` when the abort asks for a purge. `PinRun` checks the gate before it launches. The gate refuses new registrations while the guard is paused or after it aborted, and any pause or abort during a test fails that test.
 
 If an event handler raises, the guard records the error and aborts instead of stopping.
 
@@ -143,7 +144,7 @@ Open points the host tests decide:
 - whether the `hosted_rpc` site (`session.create` over the WebSocket) reaches the hosted-RPC create path the u1 control delays (`test_u1_positive_control_fires`);
 - whether an API-server turn on the pin runs in a managed worker whose control-pipe holder is the owner (`test_owner_found_in_live_container`).
 
-Not built: the `api_turn_recovery` site counts only when the observer confirms a recovery, and no code in `hti` calls `HitCounter.confirm` yet, so a deciding window misses that U1 floor. `runs.jsonl` cannot yet tell an intended park or an adoptable run; both are recorded as false.
+Not built: the `api_turn_recovery` site counts only when the observer confirms a recovery, and no code in `hti` calls `HitCounter.confirm` yet, so a deciding window misses that U1 floor. `runs.jsonl` cannot yet tell an intended park or an adoptable run; both are recorded as false. Tracked separately in WRI-2753, which blocks WRI-2748.
 
 ## U2 per budget (D-2)
 

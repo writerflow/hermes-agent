@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -61,12 +62,21 @@ class GateClosed(Exception):
     """Raised by GateControl.register while the guard is paused or after it aborted."""
 
 
-class _Call:
-    def __init__(self, fn):
-        self.fn = fn
+class _Teardowns:
+    """Calls every registered teardown with `purge`; keeps going past errors and raises the first."""
 
-    def run(self):
-        self.fn()
+    def __init__(self):
+        self.items = []
+
+    def __call__(self, purge):
+        errors = []
+        for fn in list(self.items):
+            try:
+                fn(purge=purge)
+            except Exception as exc:
+                errors.append(exc)
+        if errors:
+            raise errors[0]
 
 
 class GateControl:
@@ -74,47 +84,67 @@ class GateControl:
 
     On any abort it also runs every registered teardown (each host test registers the
     `hti stop` of the runs it launched), so an abort stops every run a host test registered.
-    Registration is refused while the guard is paused or after it aborted.
+    A teardown is called as `teardown(purge=...)`: an abort that asks for a purge (a disk
+    abort) passes `purge=True`, and the run's teardown then runs `hti stop --purge`.
+    Registration is refused while the guard is paused or after it aborted. One lock covers
+    `register`, `check` and `on_event`, so an event and a registration never interleave.
     """
 
     def __init__(self):
         from .runcontrol import RunControl
         self.events: list[dict] = []
         self._loads, self._owners = _Fanout('stop'), _Fanout('end_now')
-        self._teardowns = _Fanout('run')
+        self._teardowns = _Teardowns()
         self._listeners: list = []
+        self._lock = threading.RLock()
         record = type('Record', (), {'write': lambda _self, entry: self.events.append(entry)})()
         self.run = RunControl(_NoScheduler(), type('L', (), {'stop': lambda _s: self._loads()})(),
                               type('O', (), {'end_now': lambda _s: self._owners()})(), record,
-                              purge=lambda reason: self._teardowns(),
-                              teardown=lambda reason: self._teardowns())
+                              purge=lambda reason: self._teardowns(purge=True),
+                              teardown=lambda reason: self._teardowns(purge=False))
+
+    def check(self):
+        """Raise GateClosed while the guard is paused or after it aborted."""
+        with self._lock:
+            if self.run.aborted:
+                raise GateClosed('the live-health guard aborted; nothing new may start')
+            if self.run.paused:
+                raise GateClosed('the live-health guard is paused; nothing new may start')
 
     def register(self, loadgen=None, quiet_owner=None, teardown=None, listener=None):
-        if self.run.aborted:
-            raise GateClosed('the live-health guard aborted; nothing new may start')
-        if self.run.paused:
-            raise GateClosed('the live-health guard is paused; nothing new may start')
-        if loadgen is not None:
-            self._loads.items.append(loadgen)
-        if quiet_owner is not None:
-            self._owners.items.append(quiet_owner)
-        if teardown is not None:
-            self._teardowns.items.append(_Call(teardown))
-        if listener is not None:
-            self._listeners.append(listener)
+        with self._lock:
+            self.check()
+            if loadgen is not None:
+                self._loads.items.append(loadgen)
+            if quiet_owner is not None:
+                self._owners.items.append(quiet_owner)
+            if teardown is not None:
+                self._teardowns.items.append(teardown)
+            if listener is not None:
+                self._listeners.append(listener)
+            try:
+                self.check()        # an event that landed during the append undoes it
+            except GateClosed:
+                self.unregister(loadgen, quiet_owner, teardown, listener)
+                raise
 
     def unregister(self, loadgen=None, quiet_owner=None, teardown=None, listener=None):
-        if loadgen in self._loads.items:
-            self._loads.items.remove(loadgen)
-        if quiet_owner in self._owners.items:
-            self._owners.items.remove(quiet_owner)
-        if teardown is not None:
-            self._teardowns.items = [c for c in self._teardowns.items if c.fn is not teardown]
-        if listener in self._listeners:
-            self._listeners.remove(listener)
+        with self._lock:
+            if loadgen in self._loads.items:
+                self._loads.items.remove(loadgen)
+            if quiet_owner in self._owners.items:
+                self._owners.items.remove(quiet_owner)
+            if teardown is not None:
+                self._teardowns.items = [fn for fn in self._teardowns.items if fn is not teardown]
+            if listener in self._listeners:
+                self._listeners.remove(listener)
 
     def on_event(self, ev):
         """Apply the event, then pass it to every registered listener (a window run under the gate)."""
+        with self._lock:
+            self._on_event(ev)
+
+    def _on_event(self, ev):
         try:
             if ev.kind == 'resume' and self.run.aborted:
                 self.events.append({'event': 'resume', 'reason': ev.reason, 't': ev.t})
@@ -142,6 +172,9 @@ class HostGate:
     pin_clone: Path = Path(os.environ.get('HTI_PIN_CLONE', str(Path.home() / 'code' / 'hermes-agent-upstream')))
     pin_image: str = os.environ.get('HTI_PIN_IMAGE', 'hti-pin:v0.23.6')
     session_id: str = field(default_factory=lambda: 'host-' + os.urandom(3).hex())
+
+    def check(self):
+        self.control.check()
 
     def register(self, **kw):
         self.control.register(**kw)

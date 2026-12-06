@@ -101,7 +101,7 @@ def _window(tmp_path, clock, *, script=None, stops=None, drivers=None, outages=(
                   disk_probe=lambda: (clock(), 3.0, 4.0), runs_source=runs_source,
                   guard_factory=guard_factory,
                   stop_fn=lambda cfg, run_id, docker=None, purge=False: stops.append((run_id, purge)),
-                  clock=clock, sleep=clock.sleep, **kw)
+                  clock=clock, sleep=clock.sleep, threads=kw.pop('threads', False), **kw)
     w._guard_poll = lambda rel: guards[0].poll(rel)   # test hook: deliver scripted events each tick
     return w, cfg, guards, stops
 
@@ -348,3 +348,141 @@ def test_window_cli_is_registered():
     here = Path(__file__).resolve().parents[1]
     out = subprocess.run([sys.executable, '-m', 'hti', 'window', '--help'], cwd=here, capture_output=True, text=True)
     assert out.returncode == 0 and '--hours' in out.stdout and '--run-id' in out.stdout
+
+
+# ---------- review round 1 ----------
+
+def _quiet_owner(clock, record, ready, runner, marker):
+    from hti import inject
+    from hti.docker import DockerCLI
+    return inject.QuietOwner(DockerCLI(runner), 'gw', owner_pid=lambda: 70, record=record,
+                             marker=marker, ready=ready,
+                             wait=lambda s: False)
+
+
+def test_pause_while_an_outage_waits_for_ready_sends_no_stop(tmp_path):
+    """Review F1: ready() turning true during a pause must not stop the owner."""
+    from helpers import FakeRunner
+    clock, runner = Clock(), FakeRunner()
+    became_ready = threading.Event()
+    script = {8.0: [GuardEvent('pause', 'pressure', 0.0)]}
+    w, cfg, _g, _s = _window(tmp_path, clock, script=script, outages=[OutageSpec(5.0, 'quiet_owner', 30.0)])
+
+    def ready():
+        return became_ready.is_set()
+    w.make_outage = lambda spec, record: _quiet_owner(clock, record, ready, runner, tmp_path / 'marker.json')
+    orig_poll = w._guard_poll
+
+    def poll(rel):
+        orig_poll(rel)
+        if rel >= 10:
+            became_ready.set()     # in_flight refreshed by the runs job during the pause
+    w._guard_poll = poll
+    w.run(40.0)
+    assert not [c for c in runner.calls if '-STOP' in c]
+    assert not (_record(cfg) / 'outages.jsonl').exists()
+
+
+def test_window_gates_ready_on_the_pause(tmp_path):
+    """Review F1: the window wraps ready() so a paused window never reports ready."""
+    clock = Clock()
+    seen = []
+    script = {3.0: [GuardEvent('pause', 'pressure', 0.0)]}
+
+    class Probe:
+        def __init__(self, record):
+            self.ready = lambda: True
+
+        def run(self, duration_s):
+            seen.append(self.ready())
+
+        def end_now(self):
+            pass
+    w, cfg, _g, _s = _window(tmp_path, clock, script=script, outages=[OutageSpec(1.0, 'quiet_owner', 1.0)])
+    w.make_outage = lambda spec, record: Probe(record)
+    w.control.paused = True
+    w.run(5.0)
+    assert seen == [False]
+
+
+def test_abort_while_an_outage_waits_for_ready_stops_at_once(tmp_path):
+    """Review F1: an abort during the ready wait ends the outage thread at once, not after a 30 s join."""
+    import time as _time
+    from helpers import FakeRunner
+    clock, runner = Clock(), FakeRunner()
+    script = {8.0: [GuardEvent('abort', 'second strike', 0.0)]}
+    w, cfg, _g, stops = _window(tmp_path, clock, script=script, outages=[OutageSpec(5.0, 'quiet_owner', 30.0)])
+    w.make_outage = lambda spec, record: _quiet_owner(clock, record, lambda: False, runner,
+                                                      tmp_path / 'marker.json')
+    start = _time.monotonic()
+    w.run(3600.0)
+    assert _time.monotonic() - start < 5.0
+    assert stops == [('R', False)] and not [c for c in runner.calls if '-STOP' in c]
+
+
+def test_liveness_keeps_its_rate_while_drivers_block(tmp_path):
+    """Review F2: a blocking driver does not starve the liveness probe (real clock, about 3 s)."""
+    import csv
+    import time as _time
+    cfg = _cfg(tmp_path)
+    counter = HitCounter()
+    driver = Driver('hosted_rpc', lambda p: (_time.sleep(2.5), True)[1], ['a'], counter)
+    w = WindowRun(cfg, 'R', docker=None, drivers=[(driver, 0.5)], counter=counter, liveness_probe=lambda: True,
+                  guard_factory=lambda on_event: FakeGuard(on_event),
+                  stop_fn=lambda *a, **k: None, tick_s=0.05, liveness_every_s=0.25)
+    w.run(3.0)
+    with open(_record(cfg) / 'liveness.csv') as fh:
+        ts = [float(r['t']) for r in csv.DictReader(fh)]
+    gaps = [b - a for a, b in zip(ts, ts[1:])]
+    assert len(ts) >= 8 and max(gaps) <= 2.0, gaps
+
+
+def test_guard_factory_failure_still_runs_hti_stop(tmp_path):
+    """Review F4: building the guard happens inside the try, so its failure tears down."""
+    clock = Clock()
+    w, cfg, _g, stops = _window(tmp_path, clock)
+
+    def bad(on_event):
+        raise OSError('thresholds file missing')
+    w.guard_factory = bad
+    with pytest.raises(OSError):
+        w.run(10.0)
+    assert stops == [('R', False)]
+
+
+def test_run_window_refuses_before_any_launch_when_preflight_fails(tmp_path):
+    """Review F4: `hti window` runs preflight and builds the guard before PinRun launches anything."""
+    from hti.launcher import Refused
+    cfg = _cfg(tmp_path)
+    launched = []
+    with pytest.raises(Refused, match='thresholds'):
+        window.run_window(cfg, 'R2', 'img', 1.0, preflight_fn=lambda c: (False, ['thresholds: missing'], {}),
+                          pin_run=lambda *a, **k: launched.append(1))
+    assert launched == []
+    with pytest.raises(OSError, match='guard'):
+        window.run_window(cfg, 'R3', 'img', 1.0, preflight_fn=lambda c: (True, [], {}),
+                          guard_builder=lambda c, on_event: (_ for _ in ()).throw(OSError('guard: no thresholds')),
+                          pin_run=lambda *a, **k: launched.append(1))
+    assert launched == []
+
+
+def test_slow_phase_decides_under_the_same_lock_as_stop(tmp_path):
+    """Review F6: a pause that lands while the phase job runs stops the load it started."""
+    clock, loads = Clock(), []
+    w, cfg, _g, _s = _window(tmp_path, clock, phases=[(0.0, 100.0)], loads=loads)
+    w._started = clock()
+    entered = []
+    real_factory = w.loadgen_factory
+
+    def factory(deadline):
+        entered.append(1)
+        t = threading.Thread(target=lambda: (w.control.pause('pressure', 0.0)))
+        t.start()
+        t.join(0.2)               # the pause must wait for the lock the phase job holds
+        assert t.is_alive(), 'the pause path did not wait for the phase lock'
+        w._pending = t
+        return real_factory(deadline)
+    w.loadgen_factory = factory
+    w._slow_phase()
+    w._pending.join(5)
+    assert [k for k, _ in loads] == ['start', 'stop']

@@ -95,7 +95,7 @@ def run_positive_control(gate, which, kind, *, window_s=None, threshold_s=5.0, p
         common = dict(
             docker=run.docker, counter=counter, liveness_probe=lambda: run.health('root') == 200,
             guard_factory=lambda on_event: pin.GateGuard(
-                gate, on_event, teardown=lambda: holder['w']._request_teardown('host gate abort')))
+                gate, on_event, teardown=lambda purge: holder['w'].request_stop('host gate abort', purge=purge)))
         if which == 'u1':
             rpc = pin.WsRpc(run.docker, run.run_id, 'session.create', params=pin.hosted_rpc_params)
             kw = dict(drivers=[(Driver('hosted_rpc', rpc, _profiles(run), counter), U1_DRIVE_EVERY_S)],

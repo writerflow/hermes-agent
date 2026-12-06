@@ -72,6 +72,9 @@ def test_driver_container_is_read_only_internal_and_unprivileged(tmp_path):
     assert '--mount' not in argv and '-v' not in argv and '--publish' not in argv
     assert 'hti.container=driver' in argv and 'hti.run=R' in argv
     assert argv[-3:] == ['hti-pin:v0.23.6', 'sleep', 'infinity']
+    # PR 54 review F7
+    assert argv[argv.index('--cap-drop') + 1] == 'ALL'
+    assert argv[argv.index('--security-opt') + 1] == 'no-new-privileges'
 
 
 def test_docker_exec_passes_env_flags():
@@ -238,6 +241,7 @@ def test_pin_run_registers_its_teardown_with_the_gate_and_purges_on_exit(tmp_pat
     cfg = _cfg(tmp_path)
     events = []
     gate = SimpleNamespace(config=cfg, pin_image='hti-pin:v0.23.6', run_id=lambda n: f'host-1-{n}',
+                           check=lambda: events.append(('check',)),
                            register=lambda **kw: events.append(('register', sorted(kw))),
                            unregister=lambda **kw: events.append(('unregister', sorted(kw))))
 
@@ -257,9 +261,37 @@ def test_pin_run_registers_its_teardown_with_the_gate_and_purges_on_exit(tmp_pat
         assert (Path(cfg.root) / 'host-1-x' / 'data' / '.env').exists()
         assert KEY not in json.dumps(events)
     kinds = [e[0] for e in events]
-    assert kinds == ['launch', 'register', 'sidecars', 'unregister', 'stop']
+    assert kinds == ['check', 'launch', 'register', 'sidecars', 'unregister', 'stop']
     assert events[-1] == ('stop', 'host-1-x', True)
-    assert events[1] == ('register', ['teardown'])
+    assert events[2] == ('register', ['teardown'])
+
+
+def test_pin_run_checks_the_gate_before_it_launches(tmp_path, monkeypatch):
+    """PR 54 review F5: a paused or aborted gate refuses before any container starts."""
+    from hti.pytest_hostgate import GateClosed
+    cfg = _cfg(tmp_path)
+    launched = []
+
+    def closed():
+        raise GateClosed('paused')
+    gate = SimpleNamespace(config=cfg, pin_image='img', run_id=lambda n: f'h-{n}', check=closed,
+                           register=lambda **k: None, unregister=lambda **k: None)
+    monkeypatch.setattr(pin.launcher, 'launch', lambda *a, **k: launched.append(1))
+    from hti.profiles import Seeded
+    with pytest.raises(GateClosed):
+        pin.PinRun(gate, 'z', docker=DockerCLI(FakeRunner()), seeded=Seeded(configs={'root': {}})).__enter__()
+    assert launched == []
+
+
+def test_pin_run_teardown_purges_when_the_gate_asks(tmp_path, monkeypatch):
+    """PR 54 review F3: the registered teardown runs `hti stop --purge` on a purge abort."""
+    run = pin.PinRun.__new__(pin.PinRun)
+    run.cfg, run.run_id, run.docker = _cfg(tmp_path), 'R', None
+    seen = []
+    monkeypatch.setattr(pin.launcher, 'stop', lambda cfg_, run_id, docker=None, purge=False: seen.append(purge))
+    run._teardown(purge=True)
+    run._teardown(purge=False)
+    assert seen == [True, False]
 
 
 def test_pin_run_never_puts_the_api_key_in_launch_env(tmp_path, monkeypatch):
@@ -276,7 +308,7 @@ def test_pin_run_never_puts_the_api_key_in_launch_env(tmp_path, monkeypatch):
     monkeypatch.setattr(pin.launcher, 'stop', lambda *a, **k: None)
     monkeypatch.setattr(pin, 'start_sidecars', lambda run: None)
     gate = SimpleNamespace(config=cfg, pin_image='img', run_id=lambda n: f'h-{n}', register=lambda **k: None,
-                           unregister=lambda **k: None)
+                           unregister=lambda **k: None, check=lambda: None)
     from hti.profiles import Seeded
     with pin.PinRun(gate, 'y', docker=DockerCLI(FakeRunner()), extra_env={'HTI_U1_DELAY_S': '10.0'},
                     seeded=Seeded(configs={'root': {}})) as run:
@@ -291,10 +323,10 @@ def test_gate_guard_forwards_gate_events_to_the_window_and_registers_teardown():
     gate = SimpleNamespace(control=ctl, register=ctl.register, unregister=ctl.unregister,
                            guard=SimpleNamespace(pause_reason=lambda: None))
     got, torn = [], []
-    shim = pin.GateGuard(gate, on_event=got.append, teardown=lambda: torn.append(1))
+    shim = pin.GateGuard(gate, on_event=got.append, teardown=lambda purge: torn.append(purge))
     shim.start()
     ctl.on_event(GuardEvent('pause', 'pressure', 1.0))
     ctl.on_event(GuardEvent('abort', 'second strike', 2.0))
-    assert [e.kind for e in got] == ['pause', 'abort'] and torn == [1]
+    assert [e.kind for e in got] == ['pause', 'abort'] and torn == [False]
     shim.stop()
     assert ctl._listeners == [] and ctl._teardowns.items == []

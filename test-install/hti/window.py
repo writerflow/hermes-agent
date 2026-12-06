@@ -2,9 +2,16 @@
 
 `WindowRun.run(duration_s)` drives one launched test install for a window:
 
-- a `Scheduler` ticks once a second. Driver ticks, planned outages and the slow-disk
-  load are pausable jobs; the liveness probe, the disk-latency probe, the run tracker,
-  the test gateway's watchdog lines and stack samples keep observing while paused;
+- a `Scheduler` runs due jobs about once a second: the loop sleeps `tick_s` (1 s) after
+  each pass, so a slow job delays the next pass. Driver ticks, planned outages and the
+  slow-disk load are pausable jobs; the disk-latency probe, the run tracker, the test
+  gateway's watchdog lines and stack samples are observation jobs that the scheduler
+  still runs while paused;
+- the liveness probe runs on its own thread, one sample per `liveness_every_s`, and each
+  driver tick runs on its own thread (one at a time per driver; a tick due while the last
+  one still runs is skipped and counted in `window.json`), so a driver that blocks does
+  not hold up the liveness samples or the loop (PR 54 review F2). A probe that itself
+  blocks still leaves a gap: each sample is one `docker exec` round trip;
 - the live-health guard (`GuardSession`) runs on its own thread. Its events go to a
   `RunControl` whose scheduler is this loop's scheduler, whose load is the running
   `LoadGen` and whose quiet owner is the running outage, so a pause or abort stops
@@ -43,6 +50,7 @@ RUNS_EVERY_S = 30.0
 HITS_EVERY_S = 60.0
 WATCHDOG_EVERY_S = 30.0
 STACK_EVERY_S = 60.0
+DRIVER_JOIN_S = 10.0                # at the end, wait this long for a running driver tick or liveness sample
 
 
 @dataclass
@@ -110,7 +118,7 @@ class WindowRun:
                  outages=(), make_outage=None, slow_phases=(), loadgen_factory=None, disk_probe=None,
                  runs_source=None, side_effects=None, stack_sampler=None, stack_every_s=STACK_EVERY_S,
                  guard_factory=None, stop_fn=launcher.stop, clock=time.time, sleep=time.sleep,
-                 tick_s=TICK_S, extra_jobs=()):
+                 tick_s=TICK_S, extra_jobs=(), liveness_every_s=LIVENESS_EVERY_S, threads=True):
         self.cfg, self.run_id, self.docker = cfg, run_id, docker
         self.drivers = list(drivers)                 # [(Driver, period_s)]
         self.counter = counter or HitCounter()
@@ -127,6 +135,12 @@ class WindowRun:
         self.extra_jobs = list(extra_jobs)          # [(name, period_s, fn)], observation jobs (not paused)
         self.stop_fn = stop_fn
         self.clock, self.sleep, self.tick_s = clock, sleep, tick_s
+        self.liveness_every_s = liveness_every_s
+        self.threads = threads                       # False: liveness and driver ticks on the loop (tests)
+        self._halt = threading.Event()
+        self._liveness_thread = None
+        self._driver_threads = {}
+        self._driver_skips = {}
         self.record = observer.record_dir(cfg.root, run_id)
         self.data = Path(cfg.root) / run_id / 'data'
         self.side_effects = Path(side_effects) if side_effects else self.data / 'hti-side-effects.log'
@@ -153,6 +167,8 @@ class WindowRun:
         self._guard_poll = lambda rel: None          # tests deliver scripted guard events here
 
     # ---- RunControl's load and quiet-owner sides
+    # `stop` and `_slow_phase` share self._lock: a pause that lands while the phase job
+    # decides waits for it, then stops the load it started (PR 54 review F6).
     def stop(self):
         """RunControl's loadgen.stop: stop the running slow-disk load, if any."""
         with self._lock:
@@ -173,6 +189,10 @@ class WindowRun:
     def _request_purge(self, reason):
         self._stop_requested = True
         self._purge_requested = True
+
+    def request_stop(self, reason, purge=False):
+        """End the window from outside (a host-gate abort): `hti stop`, with purge if asked."""
+        (self._request_purge if purge else self._request_teardown)(reason)
 
     def on_guard_event(self, ev):
         now = self.clock()
@@ -196,18 +216,43 @@ class WindowRun:
     def _disk(self):
         slowdisk.ProbeLoop(self.disk_probe, self.record / 'slowdisk.csv', sleep=lambda s: None).run(count=1)
 
+    def _liveness_loop(self):
+        probe = observer.LivenessProbe(self.record / 'liveness.csv', self.liveness_probe, clock=self.clock,
+                                       sleep=lambda s: None)
+        while not self._halt.is_set():
+            t0 = time.monotonic()
+            probe.run(count=1)
+            self._halt.wait(max(0.0, self.liveness_every_s - (time.monotonic() - t0)))
+
+    def _driver_tick(self, driver):
+        if not self.threads:
+            driver.tick()
+            return
+        t = self._driver_threads.get(driver.site)
+        if t is not None and t.is_alive():
+            self._driver_skips[driver.site] = self._driver_skips.get(driver.site, 0) + 1
+            return
+
+        def body():
+            try:
+                driver.tick()
+            except Exception as exc:  # recorded like a scheduler job error; the window goes on
+                self.scheduler.errors.append(f'driver-{driver.site}: {type(exc).__name__}: {exc}')
+        t = threading.Thread(target=body, name=f'hti-driver-{driver.site}', daemon=True)
+        self._driver_threads[driver.site] = t
+        t.start()
+
     def _slow_phase(self):
-        rel = self._rel()
-        phase = next(((a, b) for a, b in self.slow_phases if a <= rel < b), None)
-        want = phase is not None and self.scheduler.allowed and not self.control.paused
         with self._lock:
+            rel = self._rel()
+            phase = next(((a, b) for a, b in self.slow_phases if a <= rel < b), None)
+            want = phase is not None and self.scheduler.allowed and not self.control.paused
             running = self._load is not None
             if want and not running:
                 deadline = self._started + phase[1] + LOAD_DEADLINE_SLACK_S
                 self._load = self.loadgen_factory(int(deadline)).start()
-                return
-        if not want and running:
-            self.stop()
+            elif not want and running:
+                self.stop()
 
     def _start_outage(self, spec):
         now = self.clock()
@@ -218,6 +263,9 @@ class WindowRun:
             return
         self._outage_n += 1
         inj = self.make_outage(spec, _OutageRecord(self.record / 'outages.jsonl', f'o{self._outage_n}'))
+        inner_ready = getattr(inj, 'ready', None)
+        if inner_ready is not None:      # a paused window never reports ready (PR 54 review F1)
+            inj.ready = lambda: not self.control.paused and not self.control.aborted and inner_ready()
         with self._lock:
             self._outage = inj
         self._outage_busy_until = now + spec.duration_s
@@ -261,14 +309,14 @@ class WindowRun:
 
     def _plan(self):
         s = self.scheduler
-        if self.liveness_probe is not None:
-            s.every('liveness', LIVENESS_EVERY_S, self._liveness, pausable=False)
+        if self.liveness_probe is not None and not self.threads:
+            s.every('liveness', self.liveness_every_s, self._liveness, pausable=False)
         if self.disk_probe is not None:
             s.every('disk-probe', DISK_PROBE_EVERY_S, self._disk, pausable=False)
         if self.slow_phases and self.loadgen_factory is not None:
             s.every('slow-phase', DISK_PROBE_EVERY_S, self._slow_phase, pausable=False)
         for driver, period in self.drivers:
-            s.every(f'driver-{driver.site}', period, driver.tick)
+            s.every(f'driver-{driver.site}', period, lambda d=driver: self._driver_tick(d))
         for spec in self.outages:
             s.at(f'outage-{spec.kind}-{spec.at_s:g}', spec.at_s, lambda spec=spec: self._start_outage(spec))
         if self.runs_source is not None:
@@ -284,11 +332,15 @@ class WindowRun:
     def run(self, duration_s):
         self.record.mkdir(parents=True, exist_ok=True)
         self._started = self.clock()
-        self._plan()
-        guard = self.guard_factory(self.on_guard_event)
-        exc_seen = None
+        guard, exc_seen = None, None
         try:
+            self._plan()
+            guard = self.guard_factory(self.on_guard_event)
             guard.start()
+            if self.threads and self.liveness_probe is not None:
+                self._liveness_thread = threading.Thread(target=self._liveness_loop, name='hti-liveness',
+                                                         daemon=True)
+                self._liveness_thread.start()
             end = self._started + duration_s
             while self.clock() < end and not self.control.aborted and not self._stop_requested:
                 rel = self._rel()
@@ -314,12 +366,17 @@ class WindowRun:
             except Exception as exc:  # every step runs; the first failure is raised at the end
                 errors.append(exc)
 
-        attempt(guard.stop)
+        if guard is not None:
+            attempt(guard.stop)
         self.scheduler.stop_scheduling()
         attempt(self.stop)
         attempt(self.end_now)
+        self._halt.set()
         if self._outage_thread is not None:
-            self._outage_thread.join(timeout=30)
+            self._outage_thread.join(timeout=30)    # end_now cancels a waiting outage; this is a backstop
+        for t in [self._liveness_thread, *self._driver_threads.values()]:
+            if t is not None:
+                t.join(timeout=DRIVER_JOIN_S)
         if self._paused_at is not None:
             self._paused_s += self.clock() - self._paused_at
             self._paused_at = None
@@ -346,6 +403,7 @@ class WindowRun:
             'completed_turns': self.tracker.completed + self.counter.counts.get('api_turn', 0),
             'aborted': bool(aborted), 'abort_reason': self._abort_reason,
             'purge_requested': self._purge_requested, 'outages_started': self._outage_n,
+            'driver_ticks_skipped': dict(self._driver_skips),
             'outages_skipped': self._skipped, 'scheduler_errors': list(self.scheduler.errors),
         })
 
@@ -437,18 +495,36 @@ def deciding_plan(run, window_s, stacks=True) -> dict:
     )
 
 
-def run_window(cfg, run_id, image, hours, control=False, docker=None):
+def _default_guard(cfg, on_event):
+    from .guard import GuardSession
+    return GuardSession.for_config(cfg, on_event=on_event)
+
+
+def _default_preflight(cfg):
+    from .preflight import preflight
+    return preflight(cfg)
+
+
+def run_window(cfg, run_id, image, hours, control=False, docker=None, *, preflight_fn=None,
+               guard_builder=None, pin_run=None):
     """`hti window`: launch the image, run a deciding window under the live guard, keep the record.
 
-    Every abort the loop sees runs `hti stop` (purge only when the guard asks for it); a normal end runs
-    `hti stop` and keeps `<root>/<run-id>/record/` for `hti decide`.
+    Before anything is launched it runs `hti preflight` (thresholds, io weight, docker root,
+    disk budgets) and builds the live guard, so a missing thresholds file
+    refuses with no container started (PR 54 review F4). Every abort the loop sees runs
+    `hti stop` (purge only when the guard asks for it); a normal end runs `hti stop` and
+    keeps `<root>/<run-id>/record/` for `hti decide`.
     """
     from . import pin
-    from .guard import GuardSession
+    ok, reasons, _ = (preflight_fn or _default_preflight)(cfg)
+    if not ok:
+        raise launcher.Refused('preflight refused: ' + '; '.join(reasons))
+    holder = {}
+    guard = (guard_builder or _default_guard)(cfg, lambda ev: holder['w'].on_guard_event(ev))
     gate = pin.StandaloneGate(cfg, image, run_id)
-    with pin.PinRun(gate, run_id, image=image, control=control, docker=docker, purge_on_exit=False) as run:
-        w = WindowRun(cfg, run.run_id, docker=run.docker,
-                      guard_factory=lambda on_event: GuardSession.for_config(cfg, on_event=on_event),
-                      **deciding_plan(run, hours * 3600.0, stacks=bool(cfg.stacks_image)))
+    with (pin_run or pin.PinRun)(gate, run_id, image=image, control=control, docker=docker,
+                                 purge_on_exit=False) as run:
+        w = holder['w'] = WindowRun(cfg, run.run_id, docker=run.docker, guard_factory=lambda on_event: guard,
+                                    **deciding_plan(run, hours * 3600.0, stacks=bool(cfg.stacks_image)))
         w.run(hours * 3600.0)
     return {'run_id': run_id, 'record': str(observer.record_dir(cfg.root, run_id))}

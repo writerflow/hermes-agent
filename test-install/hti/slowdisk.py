@@ -236,7 +236,7 @@ def host_reachability(gate, pin_run=None, window_factory=None, pressure_reader=N
             loadgen_factory=lambda deadline: LoadGen(run.docker, run.container, deadline, run.data),
             disk_probe=lambda: run_probe_in(run.docker, run.container),
             guard_factory=lambda on_event: pin.GateGuard(
-                gate, on_event, teardown=lambda: holder['w']._request_teardown('host gate abort')),
+                gate, on_event, teardown=lambda purge: holder['w'].request_stop('host gate abort', purge=purge)),
             extra_jobs=[('gateway-pressure', PROBE_EVERY_S, sample_pressure)])
         holder['w'] = w
         w.run(baseline_s + phase_s + W.LOAD_DEADLINE_SLACK_S)
