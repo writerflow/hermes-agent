@@ -1326,7 +1326,15 @@ def _handle_unblock(args: dict, **kw) -> str:
     tid = str(tid)
     _enforce_worker_task_ownership(tid)
     with _board(args.get("board")) as (kb, conn):
-        _check(kb.unblock_task(conn, tid), f"could not unblock {tid} (not blocked or unknown)")
+        from uuid import uuid4
+        from hermes_cli.kanban_db_task_state import unblock_task_transition
+
+        outcome = unblock_task_transition(
+            conn, tid, actor_scope="kanban-tool", operation_id=f"kanban-tool:unblock:{uuid4().hex}"
+        )
+        if outcome.refusal == "block_identity_unknown":
+            _check(False, f"cannot unblock {tid}: block_identity_unknown; contact the coordinator")
+        _check(outcome.committed, f"could not unblock {tid}: {outcome.refusal}")
         return _ok(task_id=tid, **_fields(kb.get_task(conn, tid), ("status",)))
 
 

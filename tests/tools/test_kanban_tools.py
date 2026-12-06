@@ -968,6 +968,23 @@ def test_unblock_happy_path(monkeypatch, worker_env):
         conn.close()
 
 
+def test_unblock_unknown_identity_reports_specific_refusal(worker_env, monkeypatch):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    with kbc.connect() as conn:
+        assert kb.block_task(conn, worker_env, reason="legacy", kind="capability")
+        before = list(conn.iterdump())
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
+    result = json.loads(kt._handle_unblock({"task_id": worker_env}))
+    assert "block_identity_unknown" in result.get("error", ""), result
+    assert "coordinator" in result["error"].lower()
+    with kbc.connect() as conn:
+        assert list(conn.iterdump()) == before
+
+
 def test_unblock_with_pending_parents_returns_todo(monkeypatch, tmp_path):
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     home = tmp_path / ".hermes"
