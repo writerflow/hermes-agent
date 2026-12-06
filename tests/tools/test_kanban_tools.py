@@ -520,14 +520,22 @@ def _make_goal_mode_worker_env(monkeypatch, tmp_path):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
+    db_path = tmp_path / "goal-board.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
+    assert home.resolve().is_relative_to(tmp_path.resolve())
+    assert db_path.resolve().is_relative_to(tmp_path.resolve())
+    assert not tmp_path.resolve().is_relative_to((_Path.home() / ".hermes").resolve())
     monkeypatch.setenv("HERMES_PROFILE", "test-worker")
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
     monkeypatch.setattr(_Path, "home", lambda: tmp_path)
 
     kb._INITIALIZED_PATHS.clear()
+    assert _Path(kb.kanban_db_path()).resolve() == db_path.resolve()
     kb.init_db()
     conn = kbc.connect()
     try:
+        assert _Path(conn.execute("PRAGMA database_list").fetchone()[2]).resolve() == db_path.resolve()
         goal_task_id = kb.create_task(
             conn, title="goal-mode-block-test", assignee="test-worker",
             body="Must achieve X.", goal_mode=True,
@@ -553,7 +561,7 @@ def test_block_goal_mode_rejects_missing_kind(monkeypatch, tmp_path):
     out = kt._handle_block({"reason": "giving up"})
     d = json.loads(out)
     assert "error" in d
-    assert "goal_mode" in d["error"]
+    assert "kind and subject" in d["error"]
 
     conn = kbc.connect()
     try:
@@ -571,9 +579,9 @@ def test_block_goal_mode_rejects_disallowed_kind(monkeypatch, tmp_path):
 
     tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
     for kind in ("capability", "transient"):
-        out = kt._handle_block({"reason": "blocked", "kind": kind})
+        out = kt._handle_block({"reason": "blocked", "kind": kind, "subject": "build-system"})
         d = json.loads(out)
-        assert "error" in d, f"kind={kind} should be rejected for goal_mode"
+        assert "goal_mode" in d.get("error", ""), f"kind={kind}: {d}"
 
     conn = kbc.connect()
     try:
