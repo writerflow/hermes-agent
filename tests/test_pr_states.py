@@ -100,6 +100,7 @@ def test_kept_closed_with_matching_last_head_is_carried(fx, executor):
     assert pr["source_kind"] == "kept-closed"
     assert pr["source_head"] == head
     assert f"Patch-Source: kept-closed 106 {head}" in git(fx.clone, "log", "-1", "--format=%B", fx.dest())
+    assert fx.verify(provider=FakeProvider({106: fx.meta(106, head, state="closed")})) == 0
 
 
 def test_kept_closed_with_mismatched_last_head_stops(fx, executor):

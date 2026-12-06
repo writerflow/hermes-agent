@@ -40,6 +40,7 @@ def test_clean_open_pr_applies_and_reports_tests(fx, executor):
     assert report["destination"]["new"] == dest
     assert report["tree"] == git(fx.clone, "rev-parse", f"{dest}^{{tree}}")
     assert executor.calls and executor.calls[0][1] == ["tests/test_feature.py"]
+    assert fx.verify(provider=FakeProvider({101: fx.meta(101, head)})) == 0
 
     run_dir = fx.reports()[-1]
     for name in ("initial.json", "about-to-update.json", "report.json", "report.md"):

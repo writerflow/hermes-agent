@@ -38,6 +38,7 @@ def test_pin_adjusted_branch_is_carried(fx, executor):
     dest = fx.dest()
     assert git(fx.clone, "rev-parse", f"{dest}^") == fx.pin
     assert f"Patch-Source: pin-adjusted 601 {adj}" in git(fx.clone, "log", "-1", "--format=%B", dest)
+    assert fx.verify(provider=FakeProvider({601: fx.meta(601, pr_head, base=fx.base)})) == 0
 
 
 def test_pin_adjusted_stale_when_pr_head_moved(fx, executor):

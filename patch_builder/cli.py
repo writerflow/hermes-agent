@@ -56,4 +56,7 @@ def main(argv=None, *, provider=None, executor=None) -> int:
             test_timeout=ns.test_timeout, cwd=Path.cwd(),
         )
         return buildmod.run_build(args, provider, executor)
-    raise NotImplementedError("verify")
+    from . import verify as verifymod
+    vargs = verifymod.VerifyArgs(list_path=ns.list.absolute(), ref=ns.ref, live_install=ns.live_install,
+                                 live_root=ns.live_root, cwd=Path.cwd())
+    return verifymod.run_verify(vargs, provider)
