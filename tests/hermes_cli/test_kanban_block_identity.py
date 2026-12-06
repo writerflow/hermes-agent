@@ -15,9 +15,18 @@ from hermes_cli.kanban_db_task_state import block_task_transition
 def home(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
     home.mkdir()
+    db_path = tmp_path / "board.db"
     monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
+    assert home.resolve().is_relative_to(tmp_path.resolve())
+    assert db_path.resolve().is_relative_to(tmp_path.resolve())
+    assert not tmp_path.resolve().is_relative_to((Path.home() / ".hermes").resolve())
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert Path(kb.kanban_db_path()).resolve() == db_path.resolve()
     kb.init_db()
+    with kbc.connect_closing() as conn:
+        assert Path(conn.execute("PRAGMA database_list").fetchone()[2]).resolve() == db_path.resolve()
 
 
 def test_subject_interface(home):
