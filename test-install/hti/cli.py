@@ -61,7 +61,21 @@ def cmd_baseline(args):
     return {'thresholds': str(out), 'samples': len(samples), 'rule': rule}
 
 
+def cmd_decide(args):
+    import json
+    from .evaluate import decide
+    controls = json.loads(open(args.controls, encoding='utf-8').read()) if args.controls else {}
+    out = decide(args.record, args.mode, controls)
+    return {'decision': f'{args.record}/decision.json', 'u1': out['u1']['result'], 'u2': out['u2']['result']}
+
+
 def register(sub):
+    p = sub.add_parser('decide', help='apply the U1 and U2 evaluators to a record; writes decision.json')
+    p.add_argument('--record', required=True, help='the run record folder (<root>/<run-id>/record)')
+    p.add_argument('--mode', choices=('control', 'deciding'), required=True)
+    p.add_argument('--controls', help='JSON: u1_control_fired, u2_control_fired, diagnostic_failed')
+    p.set_defaults(func=cmd_decide)
+
     p = sub.add_parser('baseline', help='sample live gateway I/O pressure (read only) and write thresholds')
     p.add_argument('--config', required=True)
     p.add_argument('--duration', type=int, required=True, help='seconds; 600 for an interim host-test baseline')
