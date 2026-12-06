@@ -177,3 +177,69 @@ def test_reader_failure_is_reported_not_raised(tmp_path):
                      proc_pressure=live / 'proc' / 'io', mounts={},
                      runner=lambda argv: Result(1, '', 'Failed to connect to bus'))
     assert 'systemctl' in bad.observe(0).read_error
+
+
+class SeqReader:
+    def __init__(self, seq):
+        self.seq = list(seq)
+
+    def observe(self, t):
+        return self.seq.pop(0) if len(self.seq) > 1 else self.seq[0]
+
+
+def test_raising_handler_escalates_to_abort_and_the_guard_keeps_observing():
+    """Review M2: a pause handler that raises (say loadgen.stop) must not end the guard thread."""
+    got = []
+
+    def on_event(ev):
+        got.append(ev)
+        if ev.kind == 'pause':
+            raise RuntimeError('loadgen.stop failed')
+
+    reader = SeqReader([obs(0, read_error='EIO'), obs(10, mounts={'docker_root': 84, 'run_root': 10})])
+    session = g.GuardSession(reader, _guard(), on_event=on_event, clock=iter(range(0, 1000, 10)).__next__)
+    session.tick()
+    session.tick()
+    assert [e.kind for e in got][:1] == ['pause']
+    assert 'abort' in [e.kind for e in got], 'a later 84 % reading (or the handler failure) still aborts'
+    assert session.handler_errors and 'loadgen.stop failed' in session.handler_errors[0]
+    assert session.guard.state == 'aborted'
+
+
+def test_guard_thread_survives_a_raising_handler():
+    got = []
+
+    def on_event(ev):
+        got.append(ev.kind)
+        if ev.kind == 'pause':
+            raise RuntimeError('boom')
+
+    reader = SeqReader([obs(0, read_error='EIO'), obs(10, read_error='EIO'),
+                        obs(20, mounts={'docker_root': 84, 'run_root': 10})])
+    session = g.GuardSession(reader, _guard(), on_event=on_event, interval=0.01)
+    session.start()
+    try:
+        import time
+        end = time.monotonic() + 5
+        while 'abort' not in got and time.monotonic() < end:
+            time.sleep(0.02)
+    finally:
+        session.stop()
+    assert 'abort' in got
+
+
+def test_guard_session_reads_the_configured_gateway_log(tmp_path, monkeypatch):
+    """Review m4: the log path comes from cfg.gateway_log, not live_roots[0]."""
+    from hti import baseline
+    from hti import config as hti_config
+    from helpers import write_config
+    seen = {}
+    monkeypatch.setattr(baseline, 'check_thresholds_file',
+                        lambda cfg: type('T', (), {'threshold': 5.0, 'rule': 'interim'})())
+    monkeypatch.setattr(g, 'LiveReader', lambda log, mounts, **k: seen.setdefault('log', log))
+    root = tmp_path / 'root'
+    root.mkdir()
+    cfg = hti_config.load(write_config(tmp_path, root, live_roots=[str(tmp_path / 'x')],
+                                       extra=f'gateway_log = "{tmp_path}/gw.log"'))
+    g.GuardSession.for_config(cfg)
+    assert Path(seen['log']) == tmp_path / 'gw.log'

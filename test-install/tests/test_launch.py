@@ -120,14 +120,6 @@ def test_launch_cli_exit_codes(tmp_path):
 
 # ---------- T-L2: real Docker with the stand-in image ----------
 
-@pytest.fixture(scope='session')
-def standin_image():
-    tag = 'hti-standin:test'
-    subprocess.run(['docker', 'build', '-q', '-t', tag, str(HERE / 'standin')], check=True,
-                   capture_output=True, text=True)
-    return tag
-
-
 def _docker_leftovers(run_id):
     ps = subprocess.run(['docker', 'ps', '-aq', '--filter', f'label=hti.run={run_id}'],
                         capture_output=True, text=True, check=True).stdout.split()
@@ -205,3 +197,21 @@ def test_purge_removes_files_owned_by_container_uid(tmp_path, standin_image):
     assert (data / 'a').stat().st_uid == 10000
     launcher.stop(cfg, run_id, docker=DockerCLI(), purge=True, purge_image=standin_image)
     assert not (cfg.root / run_id).exists()
+
+
+def test_purge_raises_when_the_purge_container_fails(tmp_path):
+    """Review m2: a non-zero purge container is a PurgeError, and the run folder is left in place."""
+    root = tmp_path / 'root'
+    root.mkdir()
+    cfg = hti_config.load(write_config(tmp_path, root, live_roots=[str(tmp_path / 'x')]))
+    locked = root / 'R' / 'data' / 'locked'
+    locked.mkdir(parents=True)
+    (locked / 'f').write_text('x')
+    os.chmod(locked, 0o500)
+    runner = FakeRunner(answers=[(['docker', 'run'], Result(1, '', 'permission denied'))])
+    try:
+        with pytest.raises(launcher.PurgeError, match='exited 1'):
+            launcher.purge_run_folder(cfg, 'R', DockerCLI(runner), image='img@sha256:x')
+        assert runner.find('docker', 'run') and (locked / 'f').exists()
+    finally:
+        os.chmod(locked, 0o700)

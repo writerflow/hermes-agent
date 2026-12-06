@@ -5,7 +5,7 @@
 ## What it is not
 
 - It does not install, switch or change anything in the live install (`~/.hermes`, `/mnt/ssd/hermes`, systemd units, boards, Hermes Office). It has no code path that writes Linear, cards or reports.
-- It reads live state in three places only, all read-only: the live-health guard, `hti baseline` and profile seeding (allowlisted keys from `config.yaml`; never `.env` or `auth.json`).
+- It reads live state in four places, all read-only: the live-health guard, `hti baseline`, profile seeding (allowlisted keys from `config.yaml`; never `.env` or `auth.json`) and the board-copy check, which copies a live board only when called with `live_source_ok="WRI-2748"` (there is no CLI command for it yet).
 - It does not use real models. The fake model server needs no key.
 
 ## Run root
@@ -25,7 +25,8 @@ Images and the `hti-builder` cache still live under `/var/lib/docker` on the liv
 ```toml
 schema = 1
 root = "/mnt/scratch/hermes-test-install"
-live_roots = ["/home/macpro/.hermes", "/mnt/ssd/hermes"]
+live_roots = []                     # added to /home/macpro/.hermes and /mnt/ssd/hermes, which are always kept
+gateway_log = "/home/macpro/.hermes/logs/gateway.log"   # read by the guard (this is the default)
 memory_limit = "6g"
 cpus = 4.0
 require_io_weight = true            # stays true until Adrian records D-1
@@ -49,7 +50,7 @@ images = 8589934592      # estimate until the first build is measured (image-siz
 root = 53687091200
 copies = 1073741824
 
-[disk_limits.docker_root]
+[disk_limits.docker_root]   # 83/84 is the default and the ceiling while the Docker root shares a disk with a live root
 start = 83
 abort = 84
 [disk_limits.run_root]
@@ -67,7 +68,7 @@ Run from `test-install/` (or with `test-install` on `PYTHONPATH`). Exit codes: 0
 |---|---|
 | Check every start guard at once | `python -m hti preflight --config run.toml` |
 | Sample live gateway I/O pressure, write thresholds | `python -m hti baseline --config run.toml --duration 600 --rule interim` |
-| Build the pin image (disk-gated) | `python -m hti image build-pin --config run.toml --pin-clone <read-only clone with v0.23.6>` |
+| Build the pin image (run-root guard, then disk-gated; the build context under `<root>/build` is removed afterwards) | `python -m hti image build-pin --config run.toml --pin-clone <read-only clone with v0.23.6>` |
 | Build a control image | `python -m hti image build-control --config run.toml --pin-clone <clone> --which u1` |
 | Start the gateway container | `python -m hti launch --config run.toml --run-id R --image hti-pin:v0.23.6` |
 | List anything the harness made | `python -m hti status` |
@@ -95,7 +96,11 @@ The guard reads the live gateway log, `systemctl --user show hermes-gateway.serv
 - a watched mount at its abort limit aborts and purges;
 - any read failure pauses; 10 minutes after the last failed read it may resume (starting value).
 
-A pause or abort stops scheduling, stops the slow-disk load, sends CONT to a stopped owner, then writes the record. Paused time does not count toward the window. Limit: a watchdog strike that does not kill leaves no log line and no unit change, so the guard cannot see it.
+`RunControl` turns a pause or abort into: stop scheduling, stop the slow-disk load, send CONT to a stopped owner, then write the record. Paused time does not count toward the window.
+
+What is wired in this PR: during host tests the session guard drives a `RunControl` through the host gate. Host tests register their `LoadGen` and `QuietOwner` with `host_gate.register(...)`, and any pause or abort during a test fails that test. If an event handler raises, the guard records the error and aborts instead of stopping. The run loop of a deciding window is not built yet (see the PR's deferred list), so nothing schedules work there to stop.
+
+Limit: a watchdog strike that does not kill leaves no log line and no unit change, so the guard cannot see it.
 
 ### Controls and `--control`
 

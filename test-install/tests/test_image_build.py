@@ -20,6 +20,7 @@ class FakeProc:
 
     def poll(self):
         self.polls += 1
+        assert self.polls < 1000, 'poll ceiling: the build loop never ended'
         if self.killed:
             return -9
         if self.finish_after is not None and self.polls > self.finish_after:
@@ -132,3 +133,73 @@ def test_build_pin_on_host_under_watcher(host_gate):
     tag = images.build_pin(host_gate.config, pin_clone=host_gate.pin_clone)
     sizes = json.loads((host_gate.config.root / 'image-sizes.json').read_text())
     assert sizes[tag]['size'] > 0
+
+
+def _refusing_cli(tmp_path, root, live):
+    from hti.__main__ import main
+    cfg = write_config(tmp_path, root, live_roots=[str(live)])
+    return main(['image', 'build-pin', '--config', str(cfg), '--pin-clone', str(tmp_path / 'clone')])
+
+
+def test_image_build_refuses_missing_root_and_creates_nothing(tmp_path, monkeypatch, capsys):
+    """Review M1: hti image goes through the run-root guard first; a missing root is never created."""
+    calls = []
+    monkeypatch.setattr(images, 'DockerCLI', lambda *a, **k: DockerCLI(FakeRunner(calls=calls)))
+    root = tmp_path / 'absent-root'
+    assert _refusing_cli(tmp_path, root, tmp_path / 'x') == 2
+    assert not root.exists() and calls == []
+    assert 'does not exist' in capsys.readouterr().err
+
+
+def test_image_build_refuses_root_under_a_live_root(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(images, 'DockerCLI', lambda *a, **k: DockerCLI(FakeRunner(calls=calls)))
+    live = tmp_path / 'live'
+    live.mkdir()
+    before = sorted(p.relative_to(live) for p in live.rglob('*'))
+    assert _refusing_cli(tmp_path, live / 'run', live) == 2
+    assert sorted(p.relative_to(live) for p in live.rglob('*')) == before and calls == []
+    (live / 'run').mkdir()
+    assert _refusing_cli(tmp_path, live / 'run', live) == 2
+    assert list((live / 'run').iterdir()) == [] and calls == []
+
+
+def test_build_image_refuses_bad_root_before_any_docker_call(tmp_path):
+    cfg = hti_config.load(write_config(tmp_path, tmp_path / 'absent', live_roots=[str(tmp_path / 'x')]))
+    runner = FakeRunner()
+    with pytest.raises(Refused, match='does not exist'):
+        images.build_image(cfg, 'pin', tmp_path, 'hti-pin:v0.23.6', docker=DockerCLI(runner),
+                           popen=lambda a: FakeProc(finish_after=0), sleep=lambda s: None)
+    assert runner.calls == [] and not (tmp_path / 'absent').exists()
+
+
+@pytest.mark.parametrize('rc', [0, 1])
+def test_build_context_created_under_root_build_and_removed_afterwards(tmp_path, monkeypatch, rc):
+    cfg = _cfg(tmp_path)
+    made = []
+
+    def fake_export(cfg_, clone, dest):
+        assert dest.parent == cfg.root / 'build'
+        assert dest.parent.is_dir() and not dest.exists()
+        dest.mkdir()
+        (dest / 'Dockerfile').write_text('FROM scratch\n')
+        made.append(dest)
+        return dest
+
+    monkeypatch.setattr(images, 'export_pin', fake_export)
+    runner = FakeRunner(answers=[(['docker', 'image', 'inspect'], _inspect_answer(100))])
+    statvfs = SeqStatvfs('/var/lib/docker', [FakeStatvfs(used=10 * GiB, avail=90 * GiB)])
+    monkeypatch.setattr(images, 'build_image', _wrap_build(images.build_image, statvfs, rc))
+    if rc == 0:
+        images.build_pin(cfg, tmp_path / 'clone', docker=DockerCLI(runner))
+    else:
+        with pytest.raises(images.BuildFailed):
+            images.build_pin(cfg, tmp_path / 'clone', docker=DockerCLI(runner))
+    assert made and not made[0].exists(), 'the build context is removed after the build'
+
+
+def _wrap_build(real, statvfs, rc):
+    def wrapped(*a, **k):
+        k.update(statvfs=statvfs, popen=lambda argv: FakeProc(finish_after=0, rc=rc), sleep=lambda s: None)
+        return real(*a, **k)
+    return wrapped

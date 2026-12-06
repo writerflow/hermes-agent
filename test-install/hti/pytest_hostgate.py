@@ -2,8 +2,10 @@
 
 Without the variable every `host` test is skipped (the report lists them). With it,
 a session fixture runs `hti preflight` on HTI_RUN_CONFIG and fails every host test
-if preflight does not pass; the live-health guard runs for the whole session and a
-pause during a host test fails that test.
+if preflight does not pass. The live-health guard runs for the whole session. Its events
+go to a GateControl: a pause or abort stops every LoadGen and ends every quiet-owner
+outage that host tests registered, and any pause or abort during a test fails that
+test, even when the guard resumed before the test ended.
 """
 from __future__ import annotations
 
@@ -21,22 +23,88 @@ def _default_preflight(cfg):
     return ok, reasons
 
 
-def _default_guard(cfg):
+def _default_guard(cfg, on_event):
     from .guard import GuardSession
-    return GuardSession.for_config(cfg)
+    return GuardSession.for_config(cfg, on_event=on_event)
 
 
 PREFLIGHT = _default_preflight
 GUARD_FACTORY = _default_guard
 
 
+class _Fanout:
+    """Calls `method` on every registered object; keeps going past errors and raises the first."""
+
+    def __init__(self, method):
+        self.method, self.items = method, []
+
+    def __call__(self):
+        errors = []
+        for obj in list(self.items):
+            try:
+                getattr(obj, self.method)()
+            except Exception as exc:
+                errors.append(exc)
+        if errors:
+            raise errors[0]
+
+
+class _NoScheduler:
+    def stop_scheduling(self):
+        pass
+
+    def resume_scheduling(self):
+        pass
+
+
+class GateControl:
+    """Drives a RunControl from the session guard: pause and abort stop registered load and outages."""
+
+    def __init__(self):
+        from .runcontrol import RunControl
+        self.events: list[dict] = []
+        self._loads, self._owners = _Fanout('stop'), _Fanout('end_now')
+        record = type('Record', (), {'write': lambda _self, entry: self.events.append(entry)})()
+        self.run = RunControl(_NoScheduler(), type('L', (), {'stop': lambda _s: self._loads()})(),
+                              type('O', (), {'end_now': lambda _s: self._owners()})(), record,
+                              purge=lambda reason: None)
+
+    def register(self, loadgen=None, quiet_owner=None):
+        if loadgen is not None:
+            self._loads.items.append(loadgen)
+        if quiet_owner is not None:
+            self._owners.items.append(quiet_owner)
+
+    def unregister(self, loadgen=None, quiet_owner=None):
+        if loadgen in self._loads.items:
+            self._loads.items.remove(loadgen)
+        if quiet_owner in self._owners.items:
+            self._owners.items.remove(quiet_owner)
+
+    def on_event(self, ev):
+        if ev.kind == 'resume' and self.run.aborted:
+            self.events.append({'event': 'resume', 'reason': ev.reason, 't': ev.t})
+            return
+        self.run.apply([ev])
+
+    def bad_events_since(self, index):
+        return [e for e in self.events[index:] if e['event'] in ('pause', 'abort')]
+
+
 @dataclass
 class HostGate:
     config: object
     guard: object
+    control: GateControl = field(default_factory=GateControl)
     pin_clone: Path = Path(os.environ.get('HTI_PIN_CLONE', str(Path.home() / 'code' / 'hermes-agent-upstream')))
     pin_image: str = os.environ.get('HTI_PIN_IMAGE', 'hti-pin:v0.23.6')
     session_id: str = field(default_factory=lambda: 'host-' + os.urandom(3).hex())
+
+    def register(self, **kw):
+        self.control.register(**kw)
+
+    def unregister(self, **kw):
+        self.control.unregister(**kw)
 
     def run_id(self, name):
         return f'{self.session_id}-{re.sub(r"[^A-Za-z0-9_.-]", "-", name)}'
@@ -64,10 +132,11 @@ def host_gate():
     ok, reasons = PREFLIGHT(cfg)
     if not ok:
         pytest.fail('host gate: preflight refused: ' + '; '.join(reasons), pytrace=False)
-    guard = GUARD_FACTORY(cfg)
+    control = GateControl()
+    guard = GUARD_FACTORY(cfg, control.on_event)
     guard.start()
     try:
-        yield HostGate(cfg, guard)
+        yield HostGate(cfg, guard, control)
     finally:
         guard.stop()
 
@@ -82,6 +151,7 @@ def _host_gate_for_host_tests(request):
     if before:
         pytest.fail(f'host gate: guard paused before the test: {before}', pytrace=False)
     request.node._hti_gate = gate
+    request.node._hti_events_from = len(gate.control.events)
     yield
 
 
@@ -92,7 +162,8 @@ def pytest_runtest_makereport(item, call):
     gate = getattr(item, '_hti_gate', None)
     if gate is None or report.when != 'call' or report.failed:
         return
-    reason = gate.guard.pause_reason()
+    seen = gate.control.bad_events_since(getattr(item, '_hti_events_from', 0))
+    reason = '; '.join(f"{e['event']}: {e['reason']}" for e in seen) or gate.guard.pause_reason()
     if reason:
         report.outcome = 'failed'
         report.longrepr = f'host gate: live-health guard paused during the test: {reason}'

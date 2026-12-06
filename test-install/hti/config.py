@@ -6,12 +6,15 @@ limits load as None; the launcher refuses to start without them.
 """
 from __future__ import annotations
 
+import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_LIVE_ROOTS = ('/home/macpro/.hermes', '/mnt/ssd/hermes')
 DEFAULT_DOCKER_ROOT = '/var/lib/docker'
+DEFAULT_GATEWAY_LOG = '/home/macpro/.hermes/logs/gateway.log'
+LIVE_DISK_DOCKER_LIMITS = {'start': 83, 'abort': 84}   # TRD r3: the Docker root on the live SSD
 CAP_KEYS = ('rbps', 'wbps', 'riops', 'wiops')
 DEVICE_ROLES = ('run_root', 'docker_root')
 
@@ -34,6 +37,7 @@ class RunConfig:
     require_io_weight: bool = True
     io_weight_decision: str | None = None
     thresholds_file: Path | None = None
+    gateway_log: Path = Path(DEFAULT_GATEWAY_LOG)
     stacks_image: str | None = None
     purge_image: str | None = None
     source: Path | None = None
@@ -64,9 +68,13 @@ def parse(data: dict, source: Path | None = None) -> RunConfig:
     root = Path(data['root'])
     if not root.is_absolute():
         raise ConfigError('root must be an absolute path')
-    live_roots = [Path(p) for p in data.get('live_roots', DEFAULT_LIVE_ROOTS)]
-    if not live_roots:
-        raise ConfigError('live_roots must not be empty')
+    live_roots = []
+    for p in (*DEFAULT_LIVE_ROOTS, *(data.get('live_roots') or [])):
+        if Path(p) not in live_roots:   # the defaults are always kept; a config only adds roots
+            live_roots.append(Path(p))
+    gateway_log = Path(data.get('gateway_log', DEFAULT_GATEWAY_LOG))
+    if not gateway_log.is_absolute():
+        raise ConfigError('gateway_log must be an absolute path')
 
     io_caps = {}
     for role, raw in (data.get('io_caps') or {}).items():
@@ -111,13 +119,33 @@ def parse(data: dict, source: Path | None = None) -> RunConfig:
         require_io_weight=require,
         io_weight_decision=data.get('io_weight_decision') or None,
         thresholds_file=Path(thresholds) if thresholds else None,
+        gateway_log=gateway_log,
         stacks_image=stacks_image,
         purge_image=data.get('purge_image'),
         source=source,
     )
 
 
-def load(path) -> RunConfig:
+def check_docker_root_limits(cfg: RunConfig, stat=os.stat) -> None:
+    """Refuse Docker-root limits above 83/84 when the Docker root shares a disk with an existing live root."""
+    lim = cfg.disk_limits['docker_root']
+    if all(lim[k] <= v for k, v in LIVE_DISK_DOCKER_LIMITS.items()):
+        return
+    try:
+        dev = stat(str(cfg.docker_root)).st_dev
+    except OSError:
+        dev = None
+    for live in cfg.live_roots:
+        try:
+            shared = dev is None or stat(str(live)).st_dev == dev
+        except FileNotFoundError:
+            continue
+        if shared:
+            raise ConfigError(f'disk_limits.docker_root {lim["start"]}/{lim["abort"]} is above 83/84 and the '
+                              f'Docker root may share a disk with live root {live}')
+
+
+def load(path, stat=os.stat) -> RunConfig:
     path = Path(path)
     try:
         data = tomllib.loads(path.read_text(encoding='utf-8'))
@@ -125,4 +153,6 @@ def load(path) -> RunConfig:
         raise ConfigError(f'config not found: {path}') from exc
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f'config is not valid TOML: {exc}') from exc
-    return parse(data, source=path)
+    cfg = parse(data, source=path)
+    check_docker_root_limits(cfg, stat=stat)
+    return cfg

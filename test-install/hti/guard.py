@@ -177,6 +177,13 @@ class Guard:
             self._emit(events, 'resume', 'all pause reasons cleared', t)
         return events
 
+    def abort(self, reason: str, t: float, purge: bool = False) -> list[GuardEvent]:
+        """Abort from outside the readings (a failed event handler). No-op once aborted."""
+        events: list[GuardEvent] = []
+        if self.state != 'aborted':
+            self._abort(events, reason, t, purge)
+        return events
+
     def window_seconds(self, now: float) -> float:
         if self.start_t is None:
             return 0.0
@@ -293,6 +300,7 @@ class GuardSession:
         self.reader, self.guard = reader, guard
         self.on_event = on_event or (lambda ev: None)
         self.interval, self.clock = interval, clock
+        self.handler_errors: list[str] = []
         self._stop = threading.Event()
         self._thread = None
 
@@ -301,18 +309,34 @@ class GuardSession:
         from .baseline import check_thresholds_file
         th = check_thresholds_file(cfg)
         mounts = {'docker_root': str(cfg.docker_root), 'run_root': str(cfg.root)}
-        reader = LiveReader(Path(cfg.live_roots[0]) / 'logs' / 'gateway.log', mounts)
+        reader = LiveReader(Path(cfg.gateway_log), mounts)
         guard = Guard(GuardConfig({k: cfg.limit(k, 'abort') for k in mounts}),
                       Thresholds(th.threshold, th.rule))
         return cls(reader, guard, on_event)
 
-    def tick(self):
-        for ev in self.guard.step(self.reader.observe(self.clock())):
+    def _deliver(self, ev) -> bool:
+        try:
             self.on_event(ev)
+            return True
+        except Exception as exc:  # a failed handler must not end the guard; record it and abort
+            self.handler_errors.append(f'{ev.kind} handler: {type(exc).__name__}: {exc}')
+            return False
+
+    def tick(self):
+        t = self.clock()
+        for ev in self.guard.step(self.reader.observe(t)):
+            if not self._deliver(ev) and ev.kind != 'abort':
+                for ab in self.guard.abort(f'{ev.kind} handler failed: {self.handler_errors[-1]}', t):
+                    self._deliver(ab)
 
     def _loop(self):
         while not self._stop.is_set() and self.guard.state != 'aborted':
-            self.tick()
+            try:
+                self.tick()
+            except Exception as exc:  # an unexpected reader error: record it and abort, never die silently
+                self.handler_errors.append(f'guard tick: {type(exc).__name__}: {exc}')
+                for ab in self.guard.abort(f'guard tick failed: {exc}', self.clock()):
+                    self._deliver(ab)
             self._stop.wait(self.interval)
 
     def start(self):

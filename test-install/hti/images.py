@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -16,7 +17,7 @@ from pathlib import Path
 
 from .disk import DiskWatcher, MountBudget, check_start
 from .docker import BUILDER, DockerCLI
-from .launcher import Refused
+from .launcher import Refused, check_root
 from .observer import append_jsonl, write_json
 
 PIN_TAG = 'v0.23.6'
@@ -68,6 +69,7 @@ def build_image(cfg, role, context, tag, *, docker=None, statvfs=os.statvfs, pop
                 dockerfile=None, interval=5.0, build_args=()):
     if role not in ROLES:
         raise Refused(f'unknown image role {role!r}')
+    check_root(cfg)
     docker = docker or DockerCLI()
     verdict = check_start([MountBudget('docker_root', str(cfg.docker_root), planned_bytes(cfg, role),
                                        cfg.limit('docker_root', 'start'))], statvfs=statvfs)
@@ -107,9 +109,17 @@ def ensure_builder(docker):
         docker.call(['buildx', 'create', '--name', BUILDER, '--driver', 'docker-container'])
 
 
+def _context_dir(cfg, name) -> Path:
+    """A fresh build-context path under <root>/build. Only `build` may be created; the root never is."""
+    check_root(cfg)
+    build = Path(cfg.root) / 'build'
+    build.mkdir(mode=0o700, exist_ok=True)
+    return build / f'{name}-{int(time.time())}-{os.urandom(3).hex()}'
+
+
 def export_pin(cfg, pin_clone, dest: Path):
-    """`git archive` of the pin from a read-only clone, unpacked under the run root."""
-    dest.mkdir(parents=True, exist_ok=False)
+    """`git archive` of the pin from a read-only clone, unpacked into a new folder under <root>/build."""
+    dest.mkdir(exist_ok=False)
     commit = subprocess.run(['git', '-C', str(pin_clone), 'rev-parse', f'{PIN_TAG}^{{commit}}'],
                             check=True, capture_output=True, text=True).stdout.strip()
     if commit != PIN_COMMIT:
@@ -122,20 +132,28 @@ def export_pin(cfg, pin_clone, dest: Path):
 
 
 def build_pin(cfg, pin_clone, docker=None):
+    dest = _context_dir(cfg, 'pin')
     docker = docker or DockerCLI()
-    ensure_builder(docker)
-    src = export_pin(cfg, pin_clone, Path(cfg.root) / 'build' / f'pin-{int(time.time())}')
-    tag = f'hti-pin:{PIN_TAG}'
-    build_image(cfg, 'pin', src, tag, docker=docker)
-    return tag
+    try:
+        ensure_builder(docker)
+        src = export_pin(cfg, pin_clone, dest)
+        tag = f'hti-pin:{PIN_TAG}'
+        build_image(cfg, 'pin', src, tag, docker=docker)
+        return tag
+    finally:
+        shutil.rmtree(dest, ignore_errors=True)
 
 
 def build_control(cfg, pin_clone, which, docker=None):
     from . import controls
+    dest = _context_dir(cfg, f'control-{which}')
     docker = docker or DockerCLI()
-    ensure_builder(docker)
-    src = export_pin(cfg, pin_clone, Path(cfg.root) / 'build' / f'control-{which}-{int(time.time())}')
-    controls.apply_patch(which, src)
-    tag = controls.control_tag(which)
-    build_image(cfg, 'control', src, tag, docker=docker)
-    return tag
+    try:
+        ensure_builder(docker)
+        src = export_pin(cfg, pin_clone, dest)
+        controls.apply_patch(which, src)
+        tag = controls.control_tag(which)
+        build_image(cfg, 'control', src, tag, docker=docker)
+        return tag
+    finally:
+        shutil.rmtree(dest, ignore_errors=True)

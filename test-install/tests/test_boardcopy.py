@@ -98,10 +98,8 @@ def test_copies_deleted_after_check(tmp_path):
 
 
 @pytest.mark.docker
-def test_inspect_copy_records_unknown_tables_migrations_and_ops(tmp_path):
-    tag = 'hti-standin:test'
-    subprocess.run(['docker', 'build', '-q', '-t', tag, str(TI / 'tests' / 'standin')], check=True,
-                   capture_output=True)
+def test_inspect_copy_records_unknown_tables_migrations_and_ops(tmp_path, standin_image):
+    tag = standin_image
     cfg = _cfg(tmp_path)
     src = _db(tmp_path / 'synthetic' / 'kanban.db', extra_table='future_feature')
     copy = boardcopy.backup(src, cfg.root / 'copies', cfg)

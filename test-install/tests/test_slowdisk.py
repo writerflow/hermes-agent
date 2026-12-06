@@ -94,10 +94,8 @@ def test_condition_met_only_on_measured_p99():
 
 
 @pytest.mark.docker
-def test_loadgen_self_terminates_without_heartbeat(tmp_path):
-    tag = 'hti-standin:test'
-    subprocess.run(['docker', 'build', '-q', '-t', tag, str(TI / 'tests' / 'standin')], check=True,
-                   capture_output=True)
+def test_loadgen_self_terminates_without_heartbeat(tmp_path, standin_image):
+    tag = standin_image
     run_id = 'l2-' + uuid.uuid4().hex[:8]
     data = tmp_path / 'data'
     data.mkdir()
@@ -138,3 +136,35 @@ def test_slow_disk_condition_reachable_on_host(host_gate):
     while the live gateway's io.pressure stays under the interim threshold. Limit: rotational disk."""
     res = slowdisk.host_reachability(host_gate)
     assert res['condition_met'] and res['gateway_pressure_ok'], res
+
+
+@pytest.mark.docker
+def test_loadgen_stops_at_its_deadline_while_the_heartbeat_stays_fresh(tmp_path, standin_image):
+    """Review m1: the DEADLINE check alone ends the load; the heartbeat keeps beating throughout."""
+    run_id = 'l2-' + uuid.uuid4().hex[:8]
+    data = tmp_path / 'data'
+    data.mkdir()
+    os.chmod(data, 0o777)
+    cid = subprocess.run(['docker', 'run', '-d', '--rm', '--network', 'none', '--read-only', '--tmpfs', '/tmp',
+                          '--label', f'hti.run={run_id}', '--mount', f'type=bind,src={data},dst=/opt/data',
+                          standin_image], check=True, capture_output=True, text=True).stdout.strip()
+    gen = None
+    try:
+        start = time.time()
+        gen = LoadGen(DockerCLI(), cid, deadline=start + 5, data_dir=data, heartbeat_every=1.0, block_mib=1)
+        gen.start()
+        while not slowdisk.load_running(DockerCLI(), cid):
+            assert time.time() - start < 4, 'load did not start before its deadline'
+            time.sleep(0.2)
+        while slowdisk.load_running(DockerCLI(), cid):
+            assert time.time() - start < 25, 'load still running 20 s after its 5 s deadline'
+            time.sleep(0.5)
+        stopped = time.time()
+        age = stopped - gen.heartbeat.stat().st_mtime
+        assert age < 5, f'heartbeat was {age:.1f} s old: the load stopped for a stale heartbeat, not the deadline'
+        assert not (gen.dir / 'stop').exists(), 'the stop file was not used'
+        assert stopped - start >= 4, 'the load stopped before its deadline'
+    finally:
+        if gen:
+            gen.stop()
+        subprocess.run(['docker', 'rm', '-f', cid], capture_output=True)

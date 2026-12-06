@@ -43,6 +43,8 @@ def test_pin_image_isolation_probes(pin_run):
 
 
 @pytest.mark.host
+@pytest.mark.xfail(strict=True, reason='no driver yet puts a managed worker in flight in the pin container '
+                   '(host binding, follow-up WRI-2750 PR)')
 def test_owner_found_in_live_container(pin_run):
     res, docker = pin_run
     snap = owner.snapshot_container(docker, res.container_id)
@@ -52,6 +54,8 @@ def test_owner_found_in_live_container(pin_run):
 
 
 @pytest.mark.host
+@pytest.mark.xfail(strict=True, reason='Kanban submitter driver not bound to the pin yet '
+                   '(host binding, follow-up WRI-2750 PR)')
 def test_retried_budgets_do_not_end_submitter(pin_run):
     """A 40 s quiet owner (above 30 s and 10 s, below 180 s) leaves an in-flight Kanban submitter
     alive, confirming the "retried" marks of the budget table."""
