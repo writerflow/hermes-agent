@@ -818,6 +818,11 @@ def _apply_block(
     identity = _dependency_identity(
         private, request.task_id, request.kind, request.identity
     )
+    if request.actor_scope == "kanban-tool" and identity.state != "known":
+        return _AppliedTransition(TransitionOutcome(
+            False, request.operation_id, identity_state=identity.state,
+            refusal="block_identity_invalid",
+        ))
     previous = effective_block_identity(row)
     classify_in_place = (
         row[0] == "blocked"
