@@ -47,6 +47,35 @@ def test_cli_unblock_unknown_identity_reports_refusal_without_comment(home, caps
         assert list(conn.iterdump()) == before
 
 
+def test_cli_unblock_bulk_reports_each_result_and_comments_only_success(home, capsys, monkeypatch):
+    import argparse
+    from hermes_cli import kanban
+
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    with kbc.connect_closing() as conn:
+        known = _ready_task(conn, "known")
+        unknown = _ready_task(conn, "unknown")
+        wrong = _ready_task(conn, "wrong status")
+        assert _typed_block(conn, known, kind="needs_input", subject="adrian/decision", reason="wait")
+        assert kb.block_task(conn, unknown, reason="legacy", kind="capability")
+    rc = kanban._cmd_unblock(argparse.Namespace(task_ids=[known, unknown, wrong], reason="operator note"))
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert f"Unblocked {known}" in captured.out
+    assert f"cannot unblock {unknown}: block_identity_unknown" in captured.err
+    assert f"cannot unblock {wrong}:" in captured.err
+    with kbc.connect_closing() as conn:
+        known_task = kb.get_task(conn, known)
+        unknown_task = kb.get_task(conn, unknown)
+        wrong_task = kb.get_task(conn, wrong)
+        assert known_task is not None and known_task.status == "ready"
+        assert unknown_task is not None and unknown_task.status == "blocked"
+        assert wrong_task is not None and wrong_task.status == "ready"
+        assert [c.body for c in kb.list_comments(conn, known)] == ["UNBLOCK: operator note"]
+        assert not kb.list_comments(conn, unknown)
+        assert not kb.list_comments(conn, wrong)
+
+
 def test_subject_interface(home):
     with kbc.connect_closing() as conn:
         tid = kb.create_task(conn, title="identity interface", assignee="worker")
