@@ -1,0 +1,11 @@
+# The patched Hermes branch: the pinned upstream release plus the upstream PRs we carry.
+# Schema 1. See README.md for every field and for raising the pin.
+schema: 1
+upstream: NousResearch/hermes-agent
+pin:
+  tag: v0.23.6
+  commit: a6d60eda2aa6d0bf59189a79647ca8e35600a141
+  decided_by: Seth
+  decided_on: 2026-12-05
+  reference: "Hermes card t_a75c4e7d, comment 2026-12-05 16:19 (Seth: 'yes, send Adrian the pin answer')"
+prs: []
