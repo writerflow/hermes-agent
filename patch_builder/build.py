@@ -162,7 +162,11 @@ class Run:
         for i, entry in enumerate(entries):
             try:
                 self.process(i, entry)
-            except Stop:
+            except Stop as stop:
+                rec = self.data["prs"][-1] if self.data["prs"] else None
+                if rec is not None and rec["number"] == entry.number:
+                    rec["decision"] = "stopped"
+                    rec["category"] = rec["category"] or stop.category
                 self.data["not_reached"] = [e.number for e in entries[i + 1:]]
                 raise
 
@@ -201,14 +205,14 @@ class Run:
         rec["decision"] = "carried"
         rec["source_kind"] = src.kind
         rec["source_head"] = src.head
-        local_ref = f"refs/patch-build-src/{self.run_id}/pr-{entry.number}"
-        gitops.fetch(self.cwd, src.remote, f"+{src.refspec}:{local_ref}")
-        self.src_refs.append(local_ref)
-        commits = [c.sha for c in meta.commits]
+        rec["unreviewed_head"] = src.head != entry.reviewed_head
+        commits = self.select_commits(n, meta, src)
         before = gitops.out(self.worktree, "rev-parse", "HEAD")
         for sha in commits:
-            gitops.cherry_pick_x(self.worktree, sha)
-            new = gitops.add_trailer(self.worktree, f"Patch-Source: {src.kind} {entry.number} {src.head}")
+            proc = gitops.cherry_pick_x(self.worktree, sha)
+            if proc.returncode != 0:
+                self.conflict(rec, n, sha, proc)
+            new = gitops.add_trailer(self.worktree, f"Patch-Source: {src.kind} {n} {src.head}")
             rec["applied_commits"].append({"source": sha, "new": new})
         after = gitops.out(self.worktree, "rev-parse", "HEAD")
         added = gitops.changed_files(self.cwd, before, after, "AM")
@@ -217,6 +221,61 @@ class Run:
         result, duration = self.run_tests(rec["test_paths"], after, f"export-{index + 1}", log_name,
                                           f"patch-build-{self.run_id}-{index + 1}")
         self.record_result(rec, result, duration, log_name)
+
+    def fetch_source(self, n: int, src) -> str:
+        local_ref = f"refs/patch-build-src/{self.run_id}/pr-{n}"
+        self.src_refs.append(local_ref)
+        try:
+            gitops.fetch(self.cwd, src.remote, f"+{src.refspec}:{local_ref}")
+        except gitops.GitError as exc:
+            raise Stop("lookup-failed", f"PR {n}: fetching {src.refspec} from {src.remote} failed: {exc}") from exc
+        return gitops.ref_value(self.cwd, local_ref)
+
+    def select_commits(self, n: int, meta, src) -> list[str]:
+        """The PR's commits in order: complete, linear, ending at the head, matching the fetched head."""
+        fetched = self.fetch_source(n, src)
+        commits = list(meta.commits)
+        if not commits or len(commits) != meta.commits_count:
+            raise Stop("commit-list", f"PR {n}: commit list has {len(commits)} of {meta.commits_count} commits")
+        for i, c in enumerate(commits):
+            if len(c.parents) != 1:
+                raise Stop("commit-list", f"PR {n}: commit {c.sha} has {len(c.parents)} parents; "
+                                          "a carried PR must be linear")
+            if i and c.parents[0] != commits[i - 1].sha:
+                raise Stop("commit-list", f"PR {n}: commit {c.sha} does not follow {commits[i - 1].sha}")
+        if commits[-1].sha != src.head:
+            raise Stop("commit-list", f"PR {n}: the commit list ends at {commits[-1].sha}, not the head {src.head}")
+        if fetched != src.head:
+            raise Stop("commit-list", f"PR {n}: fetched {src.refspec} is {fetched}, not the head {src.head}")
+        local = gitops.out(self.cwd, "rev-list", "--first-parent", f"-n{len(commits)}", fetched).split()
+        if list(reversed(local)) != [c.sha for c in commits]:
+            raise Stop("commit-list", f"PR {n}: the fetched history does not match the API commit list")
+        return [c.sha for c in commits]
+
+    def conflict(self, rec, n: int, sha: str, proc):
+        paths = gitops.unmerged_paths(self.worktree)
+        log_name = f"logs/pr-{n}.log"
+        (self.run_dir / log_name).write_text(
+            f"cherry-pick -x {sha} exited {proc.returncode}\n{proc.stdout}{proc.stderr}", encoding="utf-8")
+        gitops.cherry_pick_abort(self.worktree)
+        rec["log"] = log_name
+        if not paths:
+            rec["category"] = "cherry-pick-failed"
+            raise Stop("cherry-pick-failed", f"PR {n}: cherry-pick of {sha} failed without conflicting paths")
+        with_ = self.last_toucher(paths, exclude=n) or "pin"
+        rec.update(category="conflict", conflict_paths=paths, conflict_with=with_)
+        raise Stop("conflict", f"PR {n} conflicts with {with_} on {', '.join(paths)}")
+
+    def last_toucher(self, paths, exclude: int) -> str | None:
+        for prior in reversed(self.data["prs"]):
+            if prior["number"] == exclude:
+                continue
+            for applied in reversed(prior["applied_commits"]):
+                touched = gitops.out(self.cwd, "diff-tree", "--no-commit-id", "--name-only", "-r",
+                                     "--no-renames", applied["new"]).splitlines()
+                if set(touched) & set(paths):
+                    return f"PR {prior['number']}"
+        return None
 
     def equivalence(self, number: int, merge_commit: str) -> dict:
         """Information only: the content check of a merged PR's diff against the pin, from a local diff."""
