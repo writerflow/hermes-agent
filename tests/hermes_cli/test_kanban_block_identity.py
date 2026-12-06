@@ -76,6 +76,33 @@ def test_cli_unblock_bulk_reports_each_result_and_comments_only_success(home, ca
         assert not kb.list_comments(conn, wrong)
 
 
+def test_cli_parser_unblock_unknown_on_isolated_board(home, tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    with kbc.connect_closing() as conn:
+        tid = _ready_task(conn, "subprocess unknown")
+        assert kb.block_task(conn, tid, reason="legacy", kind="capability")
+        before = list(conn.iterdump())
+    env = os.environ.copy()
+    env.pop("HERMES_KANBAN_TASK", None)
+    env.pop("HERMES_KANBAN_RUN_ID", None)
+    env["HOME"] = str(tmp_path)
+    env["HERMES_HOME"] = str(tmp_path / ".hermes")
+    env["HERMES_KANBAN_DB"] = str(tmp_path / "board.db")
+    env["HERMES_KANBAN_BOARD"] = "default"
+    assert Path(env["HERMES_KANBAN_DB"]).resolve().is_relative_to(tmp_path.resolve())
+    result = subprocess.run(
+        [sys.executable, "-m", "hermes_cli.main", "kanban", "unblock", tid],
+        env=env, capture_output=True, text=True, timeout=90,
+    )
+    assert result.returncode != 0
+    assert "block_identity_unknown" in result.stderr
+    with kbc.connect_closing() as conn:
+        assert sorted(conn.iterdump()) == sorted(before)
+
+
 def test_subject_interface(home):
     with kbc.connect_closing() as conn:
         tid = kb.create_task(conn, title="identity interface", assignee="worker")
