@@ -687,6 +687,7 @@ def test_block_dependency_without_open_parent_is_refused(worker_env):
         "subject": "t_deadbeef",
     }))
     assert d.get("error"), d
+    assert "needs_input" in d["error"]
     with kbc.connect() as conn:
         assert list(conn.iterdump()) == before
 

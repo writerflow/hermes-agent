@@ -872,6 +872,9 @@ def _handle_block(args: dict, **kw) -> str:
                 subject=subject,
                 expected_run_id=run_id,
             )
+            if outcome.refusal == "block_identity_invalid" and kind == "dependency":
+                _check(False, "dependency subject must name an open direct parent; "
+                       "otherwise submit a valid needs_input owner/decision identity")
             ok = outcome.committed
         else:
             ok = kb.block_task(
