@@ -87,11 +87,13 @@ def release(lock: Lock) -> None:
         pass
 
 
-def break_stale(git_dir: Path, run_id: str):
+def break_stale(git_dir: Path, run_id: str, prior: dict):
     """Rename the stale lock to `patch-build.lock.stale-<run-id>`, then take a new lock with O_EXCL.
 
-    Returns (Lock, renamed path) or (Busy, None) when another run got there first. Call only
-    after the prior outcome is recorded.
+    `prior` is the stale holder read by acquire(). If the renamed file holds anything else,
+    another run broke the stale lock first and the file is its live lock: put it back and
+    report Busy. Returns (Lock, renamed path) or (Busy, None). Call only after the prior
+    outcome is recorded.
     """
     path = Path(git_dir) / LOCK_NAME
     renamed = path.with_name(f"{LOCK_NAME}.stale-{run_id}")
@@ -99,6 +101,14 @@ def break_stale(git_dir: Path, run_id: str):
         os.rename(path, renamed)
     except FileNotFoundError:
         return Busy(read_holder(path)), None
+    taken = read_holder(renamed)
+    if taken != prior:
+        try:
+            os.link(renamed, path)  # restore, unless yet another run has created a lock meanwhile
+            renamed.unlink()
+        except FileExistsError:
+            pass  # keep the renamed file as evidence rather than delete a live holder's lock
+        return Busy(taken), None
     if not _create(path, run_id):
         return Busy(read_holder(path)), renamed
     return Lock(path, run_id), renamed

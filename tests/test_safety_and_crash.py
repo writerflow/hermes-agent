@@ -219,10 +219,10 @@ def test_stale_lock_reconciles_prior_outcome(fx, executor, monkeypatch, case):
     seen = {}
     real_break = lockmod.break_stale
 
-    def checking_break(git_dir, run_id):
+    def checking_break(git_dir, run_id, prior):
         files = list(fx.report_root.glob(f"*/prior-outcome.json"))
         seen["prior_written_first"] = len(files) == 1
-        return real_break(git_dir, run_id)
+        return real_break(git_dir, run_id, prior)
 
     monkeypatch.setattr(lockmod, "break_stale", checking_break)
     fx.write_list([])
@@ -279,3 +279,19 @@ def test_symlink_then_dotdot_into_live_root_is_refused(fx, executor, tmp_path, c
     assert tree_hash(sentinel.live_root) == before
     assert not (sentinel.live_root / "reports").exists()
     assert not (elsewhere / "reports").exists()
+
+
+def test_second_breaker_does_not_take_a_fresh_lock(tmp_path):
+    # Both runs saw the same stale holder; A broke it first and holds a live lock.
+    path = tmp_path / "patch-build.lock"
+    path.write_text(json.dumps({"run_id": "dead", "pid": os.getpid(), "start_time": "1"}))
+    a = lockmod.acquire(tmp_path, "run-a")
+    b = lockmod.acquire(tmp_path, "run-b")
+    assert isinstance(a, lockmod.Stale) and isinstance(b, lockmod.Stale)
+    lock_a, _ = lockmod.break_stale(tmp_path, "run-a", a.prior)
+    assert isinstance(lock_a, lockmod.Lock)
+    result, renamed = lockmod.break_stale(tmp_path, "run-b", b.prior)
+    assert isinstance(result, lockmod.Busy)
+    assert json.loads(path.read_text())["run_id"] == "run-a"
+    assert renamed is None
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["patch-build.lock", "patch-build.lock.stale-run-a"]

@@ -533,7 +533,7 @@ def run_build(args: BuildArgs, provider, executor) -> int:
         except OSError as exc:
             return run.finish("error", EXIT_USAGE, "report-unwritable",
                               f"cannot record the prior run outcome, so the stale lock stays: {exc}")
-        lk, renamed = lockmod.break_stale(run.common_dir, run_id)
+        lk, renamed = lockmod.break_stale(run.common_dir, run_id, lk.prior)
         if renamed is not None:
             try:
                 shutil.move(str(renamed), str(run_dir / "stale-lock.json"))
