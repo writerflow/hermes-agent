@@ -26,6 +26,9 @@ from patch_builder import cli  # noqa: E402
 from patch_builder.executor import TestResult  # noqa: E402
 from patch_builder.provider import CommitInfo, LookupFailed, PRMeta  # noqa: E402
 
+# The probe files are copied into an export and run inside the container; never collect them here.
+collect_ignore = ["docker/probe"]
+
 UPSTREAM_REPO = "NousResearch/hermes-agent"
 GIT_ID = ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid"]
 TAG = "v1.0"
@@ -324,7 +327,12 @@ class Fixture:
         return out or None
 
     def reports(self) -> list[Path]:
-        return sorted(p for p in self.report_root.iterdir() if p.is_dir())
+        """Run folders, oldest first. Two runs in the same second have unordered run IDs, so order
+        by when each folder's final report was written."""
+        def key(p: Path):
+            report = p / "report.json"
+            return (report.stat().st_mtime_ns if report.exists() else 0, p.name)
+        return sorted((p for p in self.report_root.iterdir() if p.is_dir()), key=key)
 
     def last_report(self) -> dict:
         runs = self.reports()
