@@ -5,6 +5,7 @@ import dataclasses
 import datetime as dt
 import secrets
 import shutil
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from pathlib import Path
 from . import gitops, lock as lockmod
 from .decide import decide
 from .listfile import ListError, load_list
+from .provider import LookupFailed
 from .report import Report, create_run_dir
 
 TOOL_ROOT = Path(__file__).resolve().parents[1]
@@ -65,6 +67,16 @@ class Git:
 
     def is_ancestor(self, ancestor: str, descendant: str) -> bool | None:
         return gitops.is_ancestor(self.cwd, ancestor, descendant)
+
+    def ensure_commit(self, sha: str) -> bool:
+        """True when the commit object is local, fetching it from upstream by ID if needed."""
+        if gitops.has_commit(self.cwd, sha):
+            return True
+        try:
+            gitops.fetch(self.cwd, "upstream", sha)
+        except gitops.GitError:
+            return False
+        return gitops.has_commit(self.cwd, sha)
 
 
 class Run:
@@ -162,10 +174,29 @@ class Run:
             "timed_out": False, "duration_s": None, "category": None, "log": None, "evidence": {},
         }
         self.data["prs"].append(rec)
-        meta = self.provider.read(entry.number)
-        self.first_reads[entry.number] = meta
-        rec["state"] = meta.state + (" (merged)" if meta.merged else "")
+        n = entry.number
+        try:
+            meta = self.provider.read(n)
+        except LookupFailed as exc:
+            rec["decision"] = "stopped"
+            rec["category"] = "lookup-failed"
+            raise Stop("lookup-failed", f"PR {n}: lookup failed: {exc}") from exc
+        self.first_reads[n] = meta
+        if meta is not None:
+            rec["state"] = "merged" if meta.merged else meta.state
         d = decide(meta, entry, self.plist.pin, Git(self.cwd))
+        rec["evidence"] = dict(d.evidence)
+        if d.kind == "skip":
+            rec["decision"] = "skipped-contained"
+            if d.reason:
+                rec["evidence"]["note"] = d.reason
+            return
+        if d.kind == "stop":
+            rec["decision"] = "stopped"
+            rec["category"] = d.category
+            if d.category == "merged-not-in-pin":
+                rec["equivalence"] = self.equivalence(n, d.evidence["merge_commit"])
+            raise Stop(d.category, d.reason)
         src = d.source
         rec["decision"] = "carried"
         rec["source_kind"] = src.kind
@@ -186,6 +217,26 @@ class Run:
         result, duration = self.run_tests(rec["test_paths"], after, f"export-{index + 1}", log_name,
                                           f"patch-build-{self.run_id}-{index + 1}")
         self.record_result(rec, result, duration, log_name)
+
+    def equivalence(self, number: int, merge_commit: str) -> dict:
+        """Information only: the content check of a merged PR's diff against the pin, from a local diff."""
+        result = {"ran": False, "argv": None, "exit": None, "output": None}
+        proc = gitops.run(self.cwd, "diff", f"{merge_commit}^1", merge_commit, check=False)
+        if proc.returncode != 0:
+            result["output"] = "not run: the merge commit's diff is not available locally"
+            return result
+        diff_file = self.run_dir / f"pr-{number}-merged.diff"
+        diff_file.write_text(proc.stdout, encoding="utf-8")
+        argv = [sys.executable, str(TOOL_ROOT / "scripts" / "pr_patch_equivalence.py"), str(number),
+                self.plist.pin.commit, "--source-repo", "NousResearch/hermes-agent", "--diff-file", str(diff_file)]
+        try:
+            run = subprocess.run(argv, cwd=self.cwd, capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            result.update(ran=True, argv=argv[1:], output="timed out after 300 s")
+            return result
+        result.update(ran=True, argv=argv[1:], exit=run.returncode,
+                      output=(run.stdout + run.stderr)[-4000:])
+        return result
 
     def run_tests(self, paths, rev, export_name, log_name, container_name):
         export = self.run_dir / export_name
