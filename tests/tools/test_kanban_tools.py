@@ -489,6 +489,24 @@ def test_block_invalid_identity_never_mutates(worker_env, kind, subject):
         assert list(conn.iterdump()) == before
 
 
+@pytest.mark.parametrize("kind,subject,canonical_subject", [
+    ("needs_input", "  ADRIAN/Decision  ", "adrian/decision"),
+    ("needs_input", "a" * 64 + "/" + "b" * 64, "a" * 64 + "/" + "b" * 64),
+    ("capability", "  MISSING-TOOL  ", "missing-tool"),
+    ("transient", "  RETRY  ", "retry"),
+])
+def test_block_valid_identity_is_canonical(worker_env, kind, subject, canonical_subject):
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    result = json.loads(kt._handle_block({"reason": "waiting", "kind": kind, "subject": subject}))
+    assert result.get("ok"), result
+    with kbc.connect() as conn:
+        row = conn.execute("SELECT block_identity_state, block_identity FROM tasks WHERE id=?", (worker_env,)).fetchone()
+    assert row[0] == "known"
+    assert json.loads(row[1])["subject"] == canonical_subject
+
+
 def test_block_happy_path(worker_env):
     from tools import kanban_tools as kt
     out = kt._handle_block({"reason": "need clarification", "kind": "needs_input", "subject": "adrian/decision"})
