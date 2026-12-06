@@ -317,3 +317,18 @@ def test_unexpected_error_still_writes_the_report(fx):
     assert not (run_dir / "worktree").exists()
     assert not list(run_dir.glob("export-*"))
     assert not (fx.clone / ".git" / "patch-build.lock").exists()
+
+
+def test_update_ref_failure_is_not_called_a_moved_destination(fx, executor):
+    _seed(fx)
+    [h] = fx.make_pr(805, [{"src/x.txt": "x\n", "tests/test_x.py": PASSING_TEST}])
+    fx.write_list([fx.entry(805, h)])
+    # A leftover ref lock makes `git update-ref` fail while the destination still holds old.
+    ref_lock = fx.clone / ".git" / "refs" / "heads" / "patched" / "v1.0.lock"
+    provider = FakeProvider({805: fx.meta(805, h)}, on_reread=lambda: ref_lock.write_text(""))
+    code = fx.run(provider=provider, executor=executor)
+    assert code == 1
+    report = fx.last_report()
+    assert report["category"] == "update-failed"
+    assert report["destination"]["readback"] == fx.base
+    assert fx.dest() == fx.base

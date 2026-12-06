@@ -395,12 +395,17 @@ class Run:
             self.report.write_about_to_update(dest["old"], new)
         except OSError as exc:
             raise Stop("report-unwritable", f"cannot record the update before making it: {exc}") from exc
-        readback = gitops.update_ref_cas(self.cwd, self.args.destination, new, dest["old"])
+        ok, readback, stderr = gitops.update_ref_cas(self.cwd, self.args.destination, new, dest["old"])
         dest["readback"] = readback
-        if readback != new:
-            raise Stop("destination-moved",
-                       f"destination {self.args.destination} holds {readback}, not old {dest['old']}; not updated")
-        dest["new"] = new
+        if readback == new and ok:
+            dest["new"] = new
+            return
+        if readback == dest["old"]:
+            raise Stop("update-failed", f"git update-ref of {self.args.destination} failed and the "
+                                        f"destination still holds {readback}: {stderr}")
+        raise Stop("destination-moved",
+                   f"destination {self.args.destination} holds {readback}, not old {dest['old']} "
+                   f"or new {new}; not updated by this run")
 
     def build(self) -> tuple[str, int]:
         self.load()

@@ -144,10 +144,13 @@ def export_tree(cwd, rev: str, dest: Path) -> None:
             raise GitError(["archive", rev], proc.returncode, "")
 
 
-def update_ref_cas(cwd, ref: str, new: str, old: str | None) -> str | None:
-    """Move ref to new only if it still holds old (None: must not exist). Returns the readback."""
-    run(cwd, "update-ref", "-m", "patch-build", ref, new, old or ZERO, check=False)
-    return ref_value(cwd, ref)
+def update_ref_cas(cwd, ref: str, new: str, old: str | None) -> tuple[bool, str | None, str]:
+    """Move ref to new only if it still holds old (None: must not exist).
+
+    Returns (update-ref succeeded, readback, update-ref's stderr).
+    """
+    proc = run(cwd, "update-ref", "-m", "patch-build", ref, new, old or ZERO, check=False)
+    return proc.returncode == 0, ref_value(cwd, ref), proc.stderr.strip()
 
 
 def checked_out_refs(cwd) -> set[str]:
