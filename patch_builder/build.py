@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import datetime as dt
 import secrets
 import shutil
@@ -509,7 +510,9 @@ def run_build(args: BuildArgs, provider, executor) -> int:
     except gitops.GitError as exc:
         print(f"patch-build: not inside a git clone: {exc}", file=sys.stderr)
         return EXIT_USAGE
-    report_root = Path(args.report_root)
+    # Every later write uses the resolved report root, the same path the guard checks.
+    report_root = Path(os.path.realpath(args.report_root))
+    args.report_root = report_root
     candidates = [Path(paths["toplevel"]), Path(paths["git_dir"]), Path(paths["common_dir"]),
                   report_root, report_root / "run" / "worktree"]
     hit, guard_record = guard.run_guard(candidates, args.live_install, args.live_root)

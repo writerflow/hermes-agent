@@ -260,3 +260,22 @@ def test_report_unwritable_before_update_means_no_update(fx, executor, monkeypat
     assert code == 1
     assert fx.last_report()["category"] == "report-unwritable"
     assert fx.dest() == fx.base
+
+
+def test_symlink_then_dotdot_into_live_root_is_refused(fx, executor, tmp_path, capsys):
+    # `link/..` is the link target's parent for the kernel, but text-level `..` collapsing
+    # would read it as `elsewhere`. The guard must follow the kernel.
+    sentinel = _local_sentinel(tmp_path / "local")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "link").symlink_to(sentinel.live_install)
+    fx.write_list([])
+    before = tree_hash(sentinel.live_root)
+    argv = ["build", "--list", str(fx.list_path), "--destination", REF,
+            "--report-root", f"{elsewhere}/link/../reports"]
+    code = run_builder(argv, sentinel, provider=FakeProvider(), executor=executor, cwd=fx.clone)
+    assert code == 3
+    assert "live-path" in capsys.readouterr().out
+    assert tree_hash(sentinel.live_root) == before
+    assert not (sentinel.live_root / "reports").exists()
+    assert not (elsewhere / "reports").exists()

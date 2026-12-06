@@ -53,15 +53,17 @@ def check_write_roots(candidates, live_paths, *, stat=os.stat) -> LivePathHit | 
     if not ids:
         return None
     for cand in candidates:
-        path = Path(os.path.abspath(cand))
-        for anc in (path, *path.parents):
-            try:
-                st = stat(anc)
-            except (FileNotFoundError, NotADirectoryError):
-                continue
-            live = ids.get((st.st_dev, st.st_ino))
-            if live is not None:
-                return LivePathHit(Path(cand), anc, live)
+        # realpath follows symlinks before resolving `..`, as the kernel does; abspath
+        # collapses `..` as text. Both chains are walked, so neither reading slips past.
+        for path in (Path(os.path.realpath(cand)), Path(os.path.abspath(cand))):
+            for anc in (path, *path.parents):
+                try:
+                    st = stat(anc)
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                live = ids.get((st.st_dev, st.st_ino))
+                if live is not None:
+                    return LivePathHit(Path(cand), anc, live)
     return None
 
 
