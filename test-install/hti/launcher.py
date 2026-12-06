@@ -110,6 +110,24 @@ def gateway_run_argv(cfg, run_id, image, devices, env=None):
     return argv
 
 
+def fake_model_run_argv(cfg, run_id, image):
+    """The fake model server: read-only, internal network, code mounted read-only from the run folder.
+
+    The caller copies `fake_model/` to <root>/<run-id>/fake_model first.
+    """
+    root = str(cfg.root)
+    return [
+        '-d', '--name', f'hti-model-{run_id}',
+        '--label', f'hti.run={run_id}', '--label', 'hti.container=fake-model',
+        '--read-only', '--tmpfs', '/tmp',
+        '--mount', f'type=bind,src={root}/{run_id}/fake_model,dst=/srv/fake_model,readonly',
+        '--network', f'hti-{run_id}', '--network-alias', 'fake-model',
+        '--memory', '256m', '--cpus', '0.5',
+        '--workdir', '/srv', '--entrypoint', 'python3',
+        image, '-m', 'fake_model.server', '--port', '8000',
+    ]
+
+
 def image_role_check(docker, image, control):
     info = docker.image_inspect(image)
     if info is None:

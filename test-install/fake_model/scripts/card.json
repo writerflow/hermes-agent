@@ -1,0 +1,9 @@
+{
+  "description": "Kanban card turn: read and write a file, run a short command, append the call ID to the side-effect counter file.",
+  "steps": [
+    {"tool_calls": [{"name": "write_file", "arguments": {"path": "hti-work/{turn}.txt", "content": "card work {turn}\n"}}]},
+    {"tool_calls": [{"name": "read_file", "arguments": {"path": "hti-work/{turn}.txt"}}]},
+    {"tool_calls": [{"name": "terminal", "arguments": {"command": "echo {call_id} >> /opt/data/hti-side-effects.log"}}]},
+    {"content": "card done {turn}"}
+  ]
+}
