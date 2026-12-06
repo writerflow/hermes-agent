@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import datetime as dt
 import secrets
 import shutil
@@ -11,11 +12,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import gitops, lock as lockmod
+from . import gitops, guard, lock as lockmod
 from .decide import decide
 from .listfile import ListError, load_list
 from .provider import LookupFailed
-from .report import Report, create_run_dir
+from .report import Report, create_run_dir, write_json
 
 TOOL_ROOT = Path(__file__).resolve().parents[1]
 
@@ -135,6 +136,9 @@ class Run:
         dest = self.args.destination
         if gitops.run(self.cwd, "check-ref-format", dest, check=False).returncode != 0 or not dest.startswith("refs/"):
             raise usage("bad-destination", f"destination {dest!r} is not a full ref name")
+        if dest in gitops.checked_out_refs(self.cwd):
+            raise Stop("destination-checked-out", f"destination {dest} is checked out in a worktree; "
+                                                  "the builder does not move a checked-out branch")
         self.data["destination"]["old"] = gitops.ref_value(self.cwd, dest)
 
     def check_pin(self):
@@ -367,6 +371,19 @@ class Run:
                                    f"patch-build-{self.run_id}-final")
         ft.update(exit=result.exit, timed_out=result.timed_out, category=result.category, log="final-tests.log")
 
+    def recheck(self):
+        """Re-read every PR; a changed state or head stops the run."""
+        for number, first in self.first_reads.items():
+            try:
+                again = self.provider.read(number)
+            except LookupFailed as exc:
+                raise Stop("lookup-failed", f"PR {number}: re-read failed: {exc}") from exc
+            before = _identity(first)
+            after = _identity(again)
+            if before != after:
+                raise Stop("head-drift", f"PR {number} changed during the run: state/head was {before}, "
+                                         f"now {after}; rerun")
+
     def update_destination(self, new: str):
         dest = self.data["destination"]
         try:
@@ -396,10 +413,13 @@ class Run:
         if not_pass:
             self.data["final_tests"] = {"test_paths": [], "exit": None, "timed_out": False,
                                         "category": "not-run", "log": None}
+        else:
+            self.final_tests(head)
+        self.recheck()
+        if not_pass:
             raise Stop("tests-failed", f"PR tests did not pass for PR {', '.join(map(str, not_pass))}; "
                                        "the destination does not move", exit_code=EXIT_TESTS_FAILED,
                        status="tests-failed")
-        self.final_tests(head)
         if self.data["final_tests"]["category"] not in ("pass", "none"):
             raise Stop("tests-failed", "the final run of all carried PRs' tests did not pass",
                        exit_code=EXIT_TESTS_FAILED, status="tests-failed")
@@ -434,9 +454,49 @@ class Run:
 DEPENDENCY_FILES = {"pyproject.toml", "setup.py", "uv.lock", "pm/lock.json", "pm/uv.lock"}
 
 
+def _identity(meta):
+    if meta is None:
+        return None
+    return (meta.state, meta.merged, meta.head_sha)
+
+
 def is_test_file(path: str) -> bool:
     parts = path.split("/")
     return parts[0] == "tests" and parts[-1].startswith("test_") and parts[-1].endswith(".py")
+
+
+def reconcile(report_root: Path, prior: dict, cwd: Path, destination: str) -> dict:
+    """The prior run's outcome (TRD "Unknown outcome after a crash"). Never resets anything."""
+    prior_id = prior.get("run_id")
+    rec = {"run_id": prior_id, "pid": prior.get("pid"), "ref": destination, "old": None, "new": None,
+           "current": None, "outcome": None}
+    initial = None
+    if isinstance(prior_id, str) and prior_id and "/" not in prior_id and prior_id not in (".", ".."):
+        try:
+            initial = json.loads((report_root / prior_id / "initial.json").read_text())
+        except (OSError, ValueError):
+            initial = None
+    if initial is None:
+        rec["current"] = gitops.ref_value(cwd, destination)
+        rec["outcome"] = "unknown-no-initial-report"
+        return rec
+    ref = (initial.get("destination") or {}).get("ref") or destination
+    rec["ref"] = ref
+    rec["old"] = (initial.get("destination") or {}).get("old")
+    try:
+        about = json.loads((report_root / prior_id / "about-to-update.json").read_text())
+        rec["new"] = about.get("new")
+    except (OSError, ValueError):
+        pass
+    current = gitops.ref_value(cwd, ref)
+    rec["current"] = current
+    if current == rec["old"]:
+        rec["outcome"] = "not-updated"
+    elif rec["new"] is not None and current == rec["new"]:
+        rec["outcome"] = "updated-report-missing"
+    else:
+        rec["outcome"] = "moved-by-someone-else"
+    return rec
 
 
 def run_build(args: BuildArgs, provider, executor) -> int:
@@ -445,16 +505,41 @@ def run_build(args: BuildArgs, provider, executor) -> int:
     except gitops.GitError as exc:
         print(f"patch-build: not inside a git clone: {exc}", file=sys.stderr)
         return EXIT_USAGE
-    Path(args.report_root).mkdir(parents=True, exist_ok=True)
+    report_root = Path(args.report_root)
+    candidates = [Path(paths["toplevel"]), Path(paths["git_dir"]), Path(paths["common_dir"]),
+                  report_root, report_root / "run" / "worktree"]
+    hit, guard_record = guard.run_guard(candidates, args.live_install, args.live_root)
+    if hit is not None:
+        print(f"patch-build: exit {EXIT_USAGE} {hit.message()}")
+        return EXIT_USAGE
+    report_root.mkdir(parents=True, exist_ok=True)
     run_id = new_run_id()
-    run_dir = create_run_dir(Path(args.report_root), run_id)
+    run_dir = create_run_dir(report_root, run_id)
     run = Run(args, provider, executor, paths, run_id, run_dir)
+    run.data["guard"] = guard_record
     lk = lockmod.acquire(run.common_dir, run_id)
+    if isinstance(lk, lockmod.Stale):
+        prior = reconcile(report_root, lk.prior, run.cwd, args.destination)
+        run.data["prior_run"] = prior
+        try:
+            write_json(run_dir / "prior-outcome.json", prior)
+        except OSError as exc:
+            return run.finish("error", EXIT_USAGE, "report-unwritable",
+                              f"cannot record the prior run outcome, so the stale lock stays: {exc}")
+        lk, renamed = lockmod.break_stale(run.common_dir, run_id)
+        if renamed is not None:
+            try:
+                shutil.move(str(renamed), str(run_dir / "stale-lock.json"))
+            except OSError:
+                pass
     if isinstance(lk, lockmod.Busy):
         return run.finish("busy", EXIT_BUSY, "busy", f"lock held by run {lk.holder.get('run_id')}")
     try:
         try:
             status, code = run.build()
+            prior = run.data.get("prior_run")
+            if prior and prior["outcome"] != "not-updated":
+                code = EXIT_UNKNOWN  # decision 1: make the operator read the prior outcome
             return run.finish(status, code)
         except Stop as stop:
             return run.finish(stop.status, stop.exit_code, stop.category, stop.message)

@@ -31,6 +31,12 @@ class Busy:
     holder: dict
 
 
+@dataclass
+class Stale:
+    """The lock names a process that is gone (or a reused PID with another start time)."""
+    prior: dict
+
+
 def lock_body(run_id: str) -> dict:
     pid = os.getpid()
     return {"run_id": run_id, "pid": pid, "start_time": process_start_time(pid)}
@@ -53,11 +59,23 @@ def read_holder(path: Path) -> dict:
         return {}
 
 
+def holder_alive(holder: dict) -> bool:
+    pid = holder.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    started = process_start_time(pid)
+    return started is not None and started == holder.get("start_time")
+
+
 def acquire(git_dir: Path, run_id: str):
+    """Lock, Busy (live holder, or a lock we cannot read yet) or Stale (holder gone)."""
     path = Path(git_dir) / LOCK_NAME
     if _create(path, run_id):
         return Lock(path, run_id)
-    return Busy(read_holder(path))
+    holder = read_holder(path)
+    if not holder or holder_alive(holder):
+        return Busy(holder)
+    return Stale(holder)
 
 
 def release(lock: Lock) -> None:
@@ -67,3 +85,20 @@ def release(lock: Lock) -> None:
             lock.path.unlink()
     except FileNotFoundError:
         pass
+
+
+def break_stale(git_dir: Path, run_id: str):
+    """Rename the stale lock to `patch-build.lock.stale-<run-id>`, then take a new lock with O_EXCL.
+
+    Returns (Lock, renamed path) or (Busy, None) when another run got there first. Call only
+    after the prior outcome is recorded.
+    """
+    path = Path(git_dir) / LOCK_NAME
+    renamed = path.with_name(f"{LOCK_NAME}.stale-{run_id}")
+    try:
+        os.rename(path, renamed)
+    except FileNotFoundError:
+        return Busy(read_holder(path)), None
+    if not _create(path, run_id):
+        return Busy(read_holder(path)), renamed
+    return Lock(path, run_id), renamed

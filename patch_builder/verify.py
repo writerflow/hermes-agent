@@ -12,7 +12,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import gitops
+from . import gitops, guard
 from .listfile import ListError, load_list
 from .provider import LookupFailed
 
@@ -189,6 +189,12 @@ def run_verify(args: VerifyArgs, provider) -> int:
         paths = gitops.rev_parse_paths(args.cwd)
     except gitops.GitError as exc:
         print(f"verify: not inside a git clone: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    common = Path(paths["common_dir"])
+    candidates = [Path(paths["toplevel"]), Path(paths["git_dir"]), common, common / "patch-verify"]
+    hit, _record = guard.run_guard(candidates, args.live_install, args.live_root)
+    if hit is not None:
+        print(f"verify: exit {EXIT_USAGE} {hit.message()}")
         return EXIT_USAGE
     try:
         plist = load_list(args.list_path)
