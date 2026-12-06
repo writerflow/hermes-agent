@@ -29,6 +29,24 @@ def home(tmp_path, monkeypatch):
         assert Path(conn.execute("PRAGMA database_list").fetchone()[2]).resolve() == db_path.resolve()
 
 
+def test_cli_unblock_unknown_identity_reports_refusal_without_comment(home, capsys, monkeypatch):
+    import argparse
+    from hermes_cli import kanban
+
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    with kbc.connect_closing() as conn:
+        tid = _ready_task(conn, "legacy unknown")
+        assert kb.block_task(conn, tid, reason="legacy", kind="capability")
+        before = list(conn.iterdump())
+    rc = kanban._cmd_unblock(argparse.Namespace(task_ids=[tid], reason="operator note"))
+    captured = capsys.readouterr()
+    assert rc != 0
+    assert "block_identity_unknown" in captured.err
+    assert "coordinator" in captured.err.lower()
+    with kbc.connect_closing() as conn:
+        assert list(conn.iterdump()) == before
+
+
 def test_subject_interface(home):
     with kbc.connect_closing() as conn:
         tid = kb.create_task(conn, title="identity interface", assignee="worker")
