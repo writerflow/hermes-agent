@@ -14,6 +14,7 @@ from pathlib import Path
 
 from . import gitops, guard, lock as lockmod
 from .decide import decide
+from .executor import DockerExecutor
 from .listfile import ListError, load_list
 from .provider import LookupFailed
 from .report import Report, create_run_dir, write_json
@@ -131,6 +132,9 @@ class Run:
             raise usage("bad-list", f"cannot read the list: {exc}") from exc
         self.data["list_sha256"] = self.plist.sha256
         self.data["pin"] = dataclasses.asdict(self.plist.pin)
+        if self.executor is None:
+            self.executor = DockerExecutor(f"hermes-pin-test:{self.plist.pin.commit}")
+        self.data["test_image"] = getattr(self.executor, "image", None)
 
     def check_destination(self):
         dest = self.args.destination

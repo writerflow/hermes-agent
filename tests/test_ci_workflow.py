@@ -54,3 +54,13 @@ def test_ci_workflow_stays_minimal():
     assert len(run_steps) == 1
     assert "requirements-dev.txt" in run_steps[0]
     assert '-m "not docker"' in run_steps[0]
+
+
+def test_executor_docker_job_builds_the_pin_image_and_runs_docker_tests():
+    text, data, _ = _load()
+    job = data["jobs"]["executor-docker"]
+    runs = "\n".join(s["run"] for s in job["steps"] if "run" in s)
+    assert "scripts/build_pin_test_image.sh" in runs
+    assert "-m docker tests/docker" in runs
+    assert "NousResearch/hermes-agent" in runs
+    assert "docker push" not in runs and "docker login" not in runs
