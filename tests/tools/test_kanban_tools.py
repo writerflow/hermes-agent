@@ -710,6 +710,35 @@ def test_block_dependency_accepts_open_direct_parent(worker_env):
     assert json.loads(row[2])["subject"] == parent
 
 
+def test_dependency_validation_holds_write_lock(worker_env, monkeypatch):
+    """A concurrent closer cannot acquire the write lock during validation."""
+    import sqlite3
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_task_state as state
+    from tools import kanban_tools as kt
+
+    with kbc.connect() as conn:
+        parent = kb.create_task(conn, title="open parent", assignee="other")
+        conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", (parent, worker_env))
+        conn.commit()
+    db_path = kb.kanban_db_path()
+    original = state._dependency_identity
+    checked = []
+
+    def inspect_lock(private, task_id, kind, identity):
+        with sqlite3.connect(db_path, timeout=0) as contender:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                contender.execute("BEGIN IMMEDIATE")
+        checked.append(True)
+        return original(private, task_id, kind, identity)
+
+    monkeypatch.setattr(state, "_dependency_identity", inspect_lock)
+    result = json.loads(kt._handle_block({"reason": "wait", "kind": "dependency", "subject": parent}))
+    assert result.get("ok"), result
+    assert checked == [True]
+
+
 def test_block_dependency_parent_closes_before_transition(worker_env, monkeypatch):
     """The transaction must refuse a parent closed after worker admission."""
     import threading
