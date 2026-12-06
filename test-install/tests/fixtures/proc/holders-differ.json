@@ -1,0 +1,6 @@
+{
+  "70": {"cmdline": ["/opt/hermes/.venv/bin/python", "-m", "hermes_cli.main", "gateway", "run"], "fds": {"9": "pipe:[1001]"}},
+  "71": {"cmdline": ["/opt/hermes/.venv/bin/python", "-m", "hermes_cli.main", "gateway", "run"], "fds": {"9": "pipe:[1002]"}},
+  "80": {"cmdline": ["/opt/hermes/.venv/bin/python", "-m", "agent.managed_worker"], "fds": {"0": "pipe:[1001]"}},
+  "81": {"cmdline": ["/opt/hermes/.venv/bin/python", "-m", "agent.managed_worker"], "fds": {"0": "pipe:[1002]"}}
+}

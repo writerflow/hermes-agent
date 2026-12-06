@@ -1,0 +1,90 @@
+# Owner-silence, submitter-wait and lease budgets at the pin, read from source (not measured).
+# Each source entry is re-checked against the pin by tests/test_budgets.py.
+# mark: worker-ending | retried | not-reached | first-answer | owner-side | dispatcher-side
+pin = "v0.23.6"
+pin_commit = "a6d60eda2aa6d0bf59189a79647ca8e35600a141"
+
+[[budget]]
+name = "managed_finish_wait"
+seconds = 30.0
+mark = "worker-ending"
+sources = [{ file = "agent/managed_worker.py", line = 499, text = "if not controls.finish.wait(30):" }]
+
+[[budget]]
+name = "rpc_reply"
+seconds = 75.0
+mark = "worker-ending"
+note = "_TRANSCRIPT_WRITE_PATIENCE_S 60.0 + _RPC_REPLY_MARGIN_S 15.0; non-journal calls"
+sources = [
+  { file = "persistence/sqlite/_holder.py", line = 243, text = "_WRITE_PATIENCE_S, _TRANSCRIPT_WRITE_PATIENCE_S, _ACTIVITY_WRITE_PATIENCE_S = 20.0, 60.0, 0.5" },
+  { file = "agent/runtime_session_store.py", line = 54, text = "_RPC_REPLY_MARGIN_S = 15.0" },
+]
+
+[[budget]]
+name = "receipt_recovery"
+seconds = 180.0
+mark = "worker-ending"
+note = "journal entries are resent on a new connection until this runs out"
+sources = [{ file = "agent/runtime_session_store.py", line = 28, text = "RECEIPT_RECOVERY_S = 180.0" }]
+
+[[budget]]
+name = "owner_silence"
+seconds = 180.0
+mark = "worker-ending"
+sources = [{ file = "hermes_cli/kanban_worker_client.py", line = 24, text = "OWNER_WAIT_S = 180.0" }]
+
+[[budget]]
+name = "rpc_timeout"
+seconds = 30.0
+mark = "retried"
+note = "retried by the submitter loop until OWNER_WAIT_S when restartable() accepts the error (host test confirms)"
+sources = [{ file = "hermes_cli/gateway_client.py", line = 19, text = "DEFAULT_RPC_TIMEOUT = 30" }]
+
+[[budget]]
+name = "event_stall"
+seconds = 30.0
+mark = "retried"
+sources = [{ file = "hermes_cli/gateway_client.py", line = 31, text = "EVENT_STALL_TIMEOUT = 30" }]
+
+[[budget]]
+name = "websocket_open"
+seconds = 10.0
+mark = "retried"
+sources = [{ file = "hermes_cli/gateway_client.py", line = 390, text = "open_timeout=10" }]
+
+[[budget]]
+name = "orphan_grace"
+seconds = 10.0
+mark = "not-reached"
+note = "runs only after the control pipe closes (stop-and-restart)"
+sources = [{ file = "agent/managed_worker.py", line = 199, text = "ORPHAN_GRACE_SECONDS = 10" }]
+
+[[budget]]
+name = "admission_answer"
+seconds = 780.0
+mark = "first-answer"
+note = "(_BUSY_MAX_RETRIES 5 + 1) x busy timeout 120 s + ADMISSION_ANSWER_MARGIN_S 60"
+sources = [
+  { file = "hermes_cli/kanban_worker_client.py", line = 34, text = "lock_wait = (kanban_db_connect._BUSY_MAX_RETRIES + 1)" },
+  { file = "hermes_cli/kanban_worker_client.py", line = 26, text = "ADMISSION_ANSWER_MARGIN_S = 60.0" },
+  { file = "hermes_cli/kanban_db_connect.py", line = 1205, text = "_BUSY_MAX_RETRIES = 5" },
+  { file = "hermes_cli/kanban_db_connect.py", line = 35, text = "DEFAULT_BUSY_TIMEOUT_MS = 120_000" },
+]
+
+[[budget]]
+name = "turn_lease"
+seconds = 300.0
+mark = "owner-side"
+sources = [{ file = "agent/runtime_session_store.py", line = 480, text = "turn_lease_ttl_seconds=300.0" }]
+
+[[budget]]
+name = "claim_ttl"
+seconds = 900.0
+mark = "dispatcher-side"
+sources = [{ file = "hermes_cli/kanban_db.py", line = 281, text = "DEFAULT_CLAIM_TTL_SECONDS = 15 * 60" }]
+
+[[budget]]
+name = "owner_wedge"
+seconds = 1800.0
+mark = "owner-side"
+sources = [{ file = "gateway/run_shutdown.py", line = 1515, text = "_float_env(\"HERMES_AGENT_TIMEOUT\", 1800)" }]

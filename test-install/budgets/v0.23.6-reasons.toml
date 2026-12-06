@@ -1,0 +1,27 @@
+# Worker exit reasons at the pin and the budget each one is attributed to.
+# Any other reason is "unattributed": reported, never counted for or against U2.
+pin = "v0.23.6"
+
+[[reason]]
+match = "managed_finish_timeout"
+budget = "managed_finish_wait"
+source = { file = "agent/managed_worker.py", line = 500, text = "raise ValueError('managed_finish_timeout')" }
+
+[[reason]]
+match = "worker_receipt_timeout"
+budget = "rpc_reply"
+budget_after_resend = "receipt_recovery"
+resend_marker = "resending on a new connection"
+source = { file = "agent/runtime_session_store.py", line = 158, text = "raise WorkerReceiptTimeout('worker_receipt_timeout')" }
+resend_source = { file = "agent/runtime_session_store.py", line = 458, text = "resending on a new connection" }
+
+[[reason]]
+match = "Kanban owner silent for"
+budget = "owner_silence"
+source = { file = "hermes_cli/kanban_worker_client.py", line = 88, text = "Kanban owner silent for" }
+
+[[reason]]
+match = "managed_worker_pipe_closed"
+budget = "pipe_close"
+note = "the intended exit after stop-and-restart; excluded from U2"
+source = { file = "agent/managed_worker.py", line = 95, text = "raise EOFError('managed_worker_pipe_closed')" }

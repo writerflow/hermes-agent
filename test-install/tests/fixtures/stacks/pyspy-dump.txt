@@ -1,0 +1,20 @@
+Process 70: /opt/hermes/.venv/bin/python -m hermes_cli.main gateway run
+Python v3.12.8 (/opt/hermes/.venv/bin/python3.12)
+
+Thread 70 (active): "MainThread"
+    sleep (time.py)
+    _hti_u1_delayed_profile_read (gateway/session_hosted_rpc.py:20)
+    _create (gateway/session_hosted_rpc.py:91)
+    _dispatch_owned (gateway/session_hosted_rpc.py:66)
+    _run (asyncio/events.py:88)
+    _run_once (asyncio/base_events.py:1987)
+    run_forever (asyncio/base_events.py:641)
+    run_until_complete (asyncio/base_events.py:674)
+    main (hermes_cli/main.py:812)
+Thread 91 (idle): "shutdown-watchdog"
+    wait (threading.py:359)
+    _probe_loop (gateway/shutdown_watchdog.py:144)
+    run (threading.py:1012)
+Thread 92 (idle): "asyncio_0"
+    _worker (concurrent/futures/thread.py:89)
+    run (threading.py:1012)

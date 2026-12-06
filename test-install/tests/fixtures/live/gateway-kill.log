@@ -1,0 +1,2 @@
+2026-11-27 03:14:07,512 INFO gateway.run: hosted room watcher tick
+2026-11-27 03:14:09,880 CRITICAL gateway.shutdown_watchdog: Gateway event loop missed 3 consecutive liveness probes; dumping forensics and exiting

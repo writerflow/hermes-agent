@@ -1,0 +1,9 @@
+{
+  "1":  {"cmdline": ["/package/admin/s6/command/s6-svscan", "-d4", "--", "/run/service"], "fds": {}},
+  "50": {"cmdline": ["s6-supervise", "profile-gateways"], "fds": {"0": "/dev/null"}},
+  "60": {"cmdline": ["/bin/sh", "/opt/hermes/docker/main-wrapper.sh"], "fds": {"0": "/dev/null"}},
+  "70": {"cmdline": ["/opt/hermes/.venv/bin/python", "-m", "hermes_cli.main", "gateway", "run"],
+         "fds": {"0": "/dev/null", "9": "pipe:[1001]", "10": "pipe:[1002]", "11": "socket:[5]"}},
+  "80": {"cmdline": ["/opt/hermes/.venv/bin/python", "-m", "agent.managed_worker"], "fds": {"0": "pipe:[1001]"}},
+  "81": {"cmdline": ["/opt/hermes/.venv/bin/python", "-m", "agent.managed_worker"], "fds": {"0": "pipe:[1002]"}}
+}
