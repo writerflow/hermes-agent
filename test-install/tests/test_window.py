@@ -246,6 +246,12 @@ def test_outages_get_ids_and_never_overlap(tmp_path):
 
     w, cfg, _g, _s = _window(tmp_path, clock, outages=specs)
     w.make_outage = lambda spec, record: SlowOwner(clock, record)
+
+    def sleep(s):     # fake time moves on only after a started outage thread has finished (no CI race)
+        if w._outage_thread is not None:
+            w._outage_thread.join(5)
+        clock.sleep(s)
+    w.sleep = sleep
     w.run(80.0)
     rows = [json.loads(x) for x in (_record(cfg) / 'outages.jsonl').read_text().splitlines()]
     assert [r['id'] for r in rows] == ['o1', 'o2']
