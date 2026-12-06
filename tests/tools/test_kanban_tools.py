@@ -52,11 +52,9 @@ def worker_env(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
     monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
     from pathlib import Path
-    base = Path('/home/macpro/wf-test-roots').resolve()
-    assert tmp_path.resolve().is_relative_to(base)
-    assert not tmp_path.resolve().is_relative_to(Path('/home/macpro/.hermes').resolve())
     assert home.resolve().is_relative_to(tmp_path.resolve())
     assert db_path.resolve().is_relative_to(tmp_path.resolve())
+    assert not tmp_path.resolve().is_relative_to((Path.home() / '.hermes').resolve())
     monkeypatch.setenv("HERMES_PROFILE", "test-worker")
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
     from pathlib import Path as _Path
@@ -451,7 +449,7 @@ def test_block_rejects_malformed_subject_without_effects(worker_env):
 
 def test_block_happy_path(worker_env):
     from tools import kanban_tools as kt
-    out = kt._handle_block({"reason": "need clarification"})
+    out = kt._handle_block({"reason": "need clarification", "kind": "needs_input", "subject": "adrian/decision"})
     d = json.loads(out)
     assert d["ok"] is True
     from hermes_cli import kanban_db as kb
