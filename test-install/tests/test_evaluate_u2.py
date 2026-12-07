@@ -159,14 +159,109 @@ def test_u2_rule3_lost_after_15_minutes_unless_adoptable(tmp_path):
     assert d.result == 'shows' and [e['run_id'] for e in d.evidence['rule3_lost']] == ['r3']
 
 
-def test_u2_excludes_booked_failures_intended_parks_and_pipe_close_exits(tmp_path):
+def test_u2_excludes_booked_failures_and_pipe_close_exits_and_judges_later_restart_parks(tmp_path):
+    """WRI-2753 review advisory A1: every park comes from a stop_restart, and a run whose own outage is a
+    stop_restart is dropped as not_quiet_owner first, so U2 never excludes a run as an intended park in a
+    real record. A quiet-owner run parked by a later restart is judged with its park unobserved."""
     kit = RecordKit(tmp_path)
     ids = _rotated(kit, 60)
     sr = kit.outage(90_000, 5, kind='stop_restart')
     kit.run(ids[4], outcome='failed', exit_reason='Kanban owner silent for 70s', booked_to_failures=True)
-    kit.run(ids[4], outcome='parked', intended_park=True, lost_after_15m=True)
+    kit.run(ids[4], outcome='parked', intended_park=True, park_kind='boot', park_outage_id=sr, lost_after_15m=True)
     kit.run(ids[4], outcome='failed', exit_reason="EOFError: managed_worker_pipe_closed")
     kit.run(sr, outcome='failed', exit_reason='Kanban owner silent for 70s', call_ids=['c', 'c'])
     d = evaluate.u2(Record.load(kit.save()), _cfg())
-    assert d.result == 'does_not_show'
-    assert d.evidence['excluded'] == {'u3_evidence': 1, 'intended_park': 1, 'pipe_close': 1, 'not_quiet_owner': 1}
+    assert d.result == 'not_decided', 'the parked run would count under rule 3, so its unobserved park blocks'
+    assert [u['run_id'] for u in d.evidence['unobserved']] == ['r2']
+    assert d.evidence['excluded'] == {'u3_evidence': 1, 'intended_park': 0, 'pipe_close': 1, 'not_quiet_owner': 1}
+    assert [p['run_id'] for p in d.evidence['parks']] == ['r2']
+
+
+# ---------- WRI-2753: observed parks and adoptability ----------
+
+def test_u2_not_decided_on_a_record_without_park_and_adopt_observation(tmp_path):
+    kit = RecordKit(tmp_path)
+    _rotated(kit, 60)
+    del kit.window['runs_schema']                     # every record written before WRI-2753
+    d = evaluate.u2(Record.load(kit.save()), _cfg())
+    assert d.result == 'not_decided'
+    assert 'runs.jsonl predates intended-park and adoptability observation (WRI-2753)' in d.reasons
+    # control mode keeps its detection-only rule
+    kit2 = RecordKit(tmp_path / 'b', role='control')
+    o = kit2.outage(100, 60)
+    kit2.run(o, outcome='failed', exit_reason=OWNER_SILENT)
+    del kit2.window['runs_schema']
+    assert evaluate.u2(Record.load(kit2.save()), _cfg(), mode='control').result == 'fired'
+
+
+def test_u2_not_decided_when_a_counted_run_has_unobserved_park_status(tmp_path):
+    kit = RecordKit(tmp_path)
+    ids = _rotated(kit, 60)
+    kit.run(ids[4], outcome='failed', exit_reason='GatewayClientError: Kanban owner silent for 181s: x',
+            observed={'park': False, 'adopt': True})                  # rule 2 would count it
+    d = evaluate.u2(Record.load(kit.save()), _cfg())
+    assert d.result == 'not_decided' and [u['run_id'] for u in d.evidence['unobserved']] == ['r1']
+    assert any('unobserved' in r for r in d.reasons)
+    assert _per(d)['owner_silence']['counted'] == 0
+    # rule 3 with adoptability unobserved
+    kit2 = RecordKit(tmp_path / 'b')
+    ids2 = _rotated(kit2, 60)
+    kit2.run(ids2[0], outcome='lost', lost_after_15m=True, observed={'park': True, 'adopt': False})
+    d2 = evaluate.u2(Record.load(kit2.save()), _cfg())
+    assert d2.result == 'not_decided' and [u['run_id'] for u in d2.evidence['unobserved']] == ['r1']
+    assert d2.evidence['rule3_lost'] == []
+    # a run that would not count anyway does not block
+    kit3 = RecordKit(tmp_path / 'c')
+    ids3 = _rotated(kit3, 60)
+    kit3.run(ids3[0], observed={'park': False, 'adopt': False})       # completed
+    kit3.run(ids3[1], outcome='lost', lost_after_15m=False, observed={'park': False, 'adopt': False})
+    d3 = evaluate.u2(Record.load(kit3.save()), _cfg())
+    assert d3.result == 'does_not_show' and d3.evidence['unobserved'] == []
+
+
+def test_u2_quiet_owner_run_parked_by_a_later_restart_is_unobserved_not_excluded(tmp_path):
+    kit = RecordKit(tmp_path)
+    ids = _rotated(kit, 60)
+    sr = kit.outage(90_000, 0, kind='stop_restart')
+    kit.run(ids[4], outcome='failed', exit_reason='GatewayClientError: Kanban owner silent for 181s: x',
+            intended_park=True, park_kind='shutdown_settle', park_outage_id=sr)
+    d = evaluate.u2(Record.load(kit.save()), _cfg())
+    assert d.result == 'not_decided' and [u['run_id'] for u in d.evidence['unobserved']] == ['r1']
+    assert d.evidence['excluded']['intended_park'] == 0
+    # review advisory A2: a run whose own outage is the stop_restart is counted under not_quiet_owner
+    kit2 = RecordKit(tmp_path / 'b')
+    _rotated(kit2, 60)
+    sr2 = kit2.outage(90_000, 0, kind='stop_restart')
+    kit2.run(sr2, outcome='failed', exit_reason='GatewayClientError: Kanban owner silent for 181s: x',
+             intended_park=True, park_kind='boot', park_outage_id=sr2)
+    d2 = evaluate.u2(Record.load(kit2.save()), _cfg())
+    assert d2.result == 'does_not_show' and d2.evidence['unobserved'] == []
+    assert d2.evidence['excluded']['not_quiet_owner'] == 1 and d2.evidence['excluded']['intended_park'] == 0
+    # a later-restart park on a run that would not count does not block
+    kit3 = RecordKit(tmp_path / 'c')
+    ids3 = _rotated(kit3, 60)
+    sr3 = kit3.outage(90_000, 0, kind='stop_restart')
+    kit3.run(ids3[4], outcome='completed', intended_park=True, park_kind='boot', park_outage_id=sr3)
+    d3 = evaluate.u2(Record.load(kit3.save()), _cfg())
+    assert d3.result == 'does_not_show' and d3.evidence['unobserved'] == []
+
+
+def test_u2_reports_intended_parks_with_their_effect_on_cards(tmp_path):
+    kit = RecordKit(tmp_path)
+    ids = _rotated(kit, 60)
+    sr = kit.outage(90_000, 0, kind='stop_restart')
+    kit.run(ids[0], task_id='t1', card='c1', outcome='completed', intended_park=True, park_kind='boot',
+            park_outage_id=sr, started_at=10, ended_at=20)
+    kit.run(ids[0], task_id='t1', card='c1', outcome='completed', started_at=30, ended_at=40)
+    kit.run(sr, task_id='t2', card='c2', outcome='crashed', intended_park=True, park_kind='shutdown_settle',
+            park_outage_id=sr, started_at=50, ended_at=60)
+    kit.run(sr, task_id='t2', card='c2', outcome='blocked', booked_to_failures=True, started_at=70, ended_at=80)
+    kit.run(sr, task_id='t3', card='c3', outcome='crashed', intended_park=True, park_kind='boot',
+            park_outage_id=sr, started_at=90, ended_at=95)
+    d = evaluate.u2(Record.load(kit.save()), _cfg())
+    parks = {p['run_id']: p for p in d.evidence['parks']}
+    assert parks['r1'] == {'run_id': 'r1', 'card': 'c1', 'outage_id': ids[0], 'outage_kind': 'quiet_owner',
+                           'park_kind': 'boot', 'park_outage_id': sr, 'card_later': 'completed'}
+    assert parks['r3']['outage_kind'] == 'stop_restart' and parks['r3']['card_later'] == 'blocked'
+    assert parks['r5']['card_later'] == 'none'
+    assert d.evidence['excluded']['intended_park'] == 0
