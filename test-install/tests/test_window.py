@@ -608,3 +608,35 @@ def test_runs_job_passes_state_and_events_to_the_tracker(tmp_path):
     w, cfg, _g, _s = _window(tmp_path, clock, state=state)
     assert w.tracker.state is state
     assert w.tracker.events_path == _record(cfg) / 'gateway_events.jsonl'
+
+
+# ---------- PR 54 advisory R2-2 (WRI-2753) ----------
+
+def test_slow_phase_reads_want_under_the_lock(tmp_path):
+    """The phase job decides `want` after it takes the lock, so a pause that lands just before
+    the acquire is seen and no load starts. The race point is the lock: on the phase thread's
+    first acquire, the wrapper runs the pause on that thread before it acquires."""
+    clock, loads = Clock(), []
+    w, cfg, _g, _s = _window(tmp_path, clock, phases=[(0.0, 100.0)], loads=loads)
+    w._started = clock()
+    real = w._lock
+    phase_thread = threading.get_ident()
+
+    class PauseOnFirstAcquire:
+        first = True
+
+        def __enter__(self):
+            if self.first and threading.get_ident() == phase_thread:
+                self.first = False                   # set before pause: pause takes this lock again
+                w.control.pause('pressure', 0.0)
+            return real.__enter__()
+
+        def __exit__(self, *exc):
+            return real.__exit__(*exc)
+    w._lock = PauseOnFirstAcquire()
+    w._slow_phase()
+    assert w.control.paused
+    assert w._load is None, 'a load started after the pause'
+    starts = sum(1 for k, _ in loads if k == 'start')
+    stops = sum(1 for k, _ in loads if k == 'stop')
+    assert starts == stops

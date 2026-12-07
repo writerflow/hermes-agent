@@ -173,3 +173,4 @@ Without `HTI_HOST_TESTS=1` host tests are skipped. With it, every host test fail
 - Non-killing watchdog strikes are not observable by the guard.
 - The container runs the gateway under s6, the live install under systemd (`KillMode=mixed`); worker start, kill and scope behaviour can differ.
 - Owner outages and slow disk are injected; the model is fake.
+- Thread safety of `HitCounter` counts and `Scheduler.errors`, which driver threads update without a lock, relies on the GIL of a standard CPython build (3.12 in CI, 3.11 in the local `.venv`). A free-threaded build is not supported.

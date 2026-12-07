@@ -383,3 +383,17 @@ def test_kanban_snapshots_carry_the_owner_admission_of_each_run():
     snaps = {s['run_key']: s for s in sub.snapshots()}
     assert snaps['t1:1']['owner_admitted'] is None
     assert snaps['t1:2']['owner_admitted'] == {'db': '/opt/data/state.db', 'session_id': 's2', 'request_id': req}
+
+
+def test_kanban_submitter_inserts_cards_under_the_lock():
+    """PR 54 advisory AR3-1: the driver thread inserts a card only while it holds the submitter's lock."""
+    runner = FakeRunner([(['docker', 'exec', '-u', 'hermes', 'hti-gw-R', 'hermes', 'kanban', '--board', 'hti-R',
+                           'create'], Result(0, json.dumps({'id': 't_1'})))])
+    sub = pin.KanbanSubmitter(DockerCLI(runner), 'R')
+
+    class Guarded(dict):
+        def __setitem__(self, key, value):
+            assert sub._lock.locked(), 'card inserted without the lock'
+            super().__setitem__(key, value)
+    sub.cards = Guarded()
+    assert sub('a') is True and 't_1' in sub.cards

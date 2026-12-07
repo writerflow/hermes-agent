@@ -145,3 +145,19 @@ def test_end_now_wakes_the_ready_wait_at_once(tmp_path):
     qo.end_now()
     t.join(5)
     assert not t.is_alive() and time.monotonic() - start < 2.0
+
+
+def test_quiet_owner_inner_cancel_check_sends_no_stop(tmp_path):
+    """PR 54 advisory R2-3: an end_now that lands after the outer check (here, while the owner pid is
+    read) is caught by the check under the lock, so no STOP is sent and no marker is written."""
+    runner = FakeRunner()
+    qo = None
+
+    def owner_pid():
+        qo.end_now()
+        return 70
+    qo = QuietOwner(DockerCLI(runner), 'gw', owner_pid=owner_pid, record=Rec(),
+                    marker=tmp_path / 'owner-stopped.json', ready=lambda: True, wait=lambda s: False)
+    assert qo.run(60) is None
+    assert not [c for c in runner.calls if '-STOP' in c]
+    assert not (tmp_path / 'owner-stopped.json').exists() and qo.record.rows == []
