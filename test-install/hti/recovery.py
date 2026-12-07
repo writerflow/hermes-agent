@@ -10,7 +10,11 @@ each, and records the followers still `queued` together with the profile's epoch
 restart the observer confirms a follower only when the profile's epoch is above the seed
 epoch and the follower is `started` or `terminal` with its `owner_epoch` above the seed
 epoch. Every other outcome is recorded unconfirmed with a reason. A failed state read
-changes nothing: the expectation stays pending. Every outcome goes to `recoveries.jsonl`.
+changes nothing: the expectation stays pending. `recoveries.jsonl` gets one `seeded` row per
+seeded session (followers seen, how many were queued), a `seed_failed` row when seeding raised
+(the restart still runs), and one row per expectation once it is confirmed or unconfirmed;
+an expectation still pending when the window ends has no row there and shows in `hits.json`
+`pending_recoveries`.
 
 Threads: `seed` runs on the outage thread and hands its expectations to the observer through
 `expect` (under a lock); `poll` runs on the window loop and is the only caller in `hti` of
@@ -102,20 +106,27 @@ class ApiRecoverySeeder:
                     return out
                 self.n += 1
                 sid, mark = session_id(self.run_id, self.n), marker(self.run_id, self.n)
-                self._post(profile, '/api/sessions', {'id': sid}, 60)
+                create_status, _ = self._post(profile, '/api/sessions', {'id': sid}, 60)
                 self._post_async(profile, f'/api/sessions/{sid}/chat', {'message': f'{mark} head', 'model': HEAD_MODEL})
                 self._read_until(db, sid, f'%{mark} head%', 1, cancelled)
                 for j in range(1, self.followers + 1):
                     self._post_async(profile, f'/api/sessions/{sid}/chat',
                                      {'message': f'{mark} follower {j}', 'model': FOLLOWER_MODEL})
                 got = self._read_until(db, sid, f'%{mark} follower%', self.followers, cancelled)
-                if got.get('error') or got.get('epoch') is None:
-                    continue
-                for adm in got.get('admissions') or []:
-                    if adm.get('status') == 'queued':
-                        out.append({'profile': profile, 'db': db, 'admission_id': adm['admission_id'],
-                                    'session': sid, 'seed_epoch': got['epoch']})
+                queued = []
+                if not got.get('error') and got.get('epoch') is not None:
+                    queued = [{'profile': profile, 'db': db, 'admission_id': adm['admission_id'],
+                               'session': sid, 'seed_epoch': got['epoch']}
+                              for adm in got.get('admissions') or [] if adm.get('status') == 'queued']
+                out += queued
+                self._note({'result': 'seeded', 'profile': profile, 'db': db, 'session': sid,
+                            'create_status': create_status, 'followers_seen': len(got.get('admissions') or []),
+                            'queued': len(queued), 'epoch': got.get('epoch'), 'error': got.get('error')})
         return out
+
+    def _note(self, row):
+        if self.observer is not None:
+            self.observer.note(row)
 
     def commit(self, expectations):
         """Hand the expectations to the observer (it registers them with the counter on its next poll)."""
@@ -129,11 +140,17 @@ class ApiRecoveryObserver:
         self.clock, self.confirm_within_s = clock, confirm_within_s
         self._lock = threading.Lock()
         self._incoming: list[dict] = []
+        self._notes: list[dict] = []
         self.pending: dict[str, dict] = {}
 
     def expect(self, expectations):
         with self._lock:
             self._incoming.extend(dict(e) for e in expectations)
+
+    def note(self, row):
+        """A seed row (`seeded` or `seed_failed`) from the outage thread; `poll` writes it."""
+        with self._lock:
+            self._notes.append(dict(row))
 
     def _record(self, exp, result, reason, got, row):
         obs_files.append_jsonl(self.record_path, {
@@ -145,6 +162,9 @@ class ApiRecoveryObserver:
     def poll(self):
         with self._lock:
             incoming, self._incoming = self._incoming, []
+            notes, self._notes = self._notes, []
+        for row in notes:
+            obs_files.append_jsonl(self.record_path, {'t': self.clock(), **row})
         for exp in incoming:
             exp['t_expected'] = self.clock()
             self.counter.expect_recovery(SITE, exp['admission_id'])
@@ -216,7 +236,13 @@ class RecoveryRestart:
     def run(self, *_args):
         if self._is_cancelled():
             return None
-        expectations = self.seeder.seed(cancelled=self._cancelled)
+        try:
+            expectations = self.seeder.seed(cancelled=self._cancelled)
+        except Exception as exc:  # a failed seed must not drop the restart outage (review round 1, minor 1)
+            expectations = []
+            note = getattr(self.seeder, '_note', None)
+            if note is not None:
+                note({'result': 'seed_failed', 'reason': f'{type(exc).__name__}: {exc}'[:300]})
         with self._lock:
             if self._is_cancelled():
                 return None

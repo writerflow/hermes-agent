@@ -591,7 +591,9 @@ def test_deciding_plan_wires_api_turn_recovery_confirmation(tmp_path, monkeypatc
     hits = json.loads((rec_dir / 'hits.json').read_text())
     # starting values: 2 sessions x 2 followers on the root profile
     assert hits['counts'].get('api_turn_recovery') == 4
-    rows = [json.loads(x) for x in (rec_dir / 'recoveries.jsonl').read_text().splitlines()]
+    all_rows = [json.loads(x) for x in (rec_dir / 'recoveries.jsonl').read_text().splitlines()]
+    assert [r['queued'] for r in all_rows if r['result'] == 'seeded'] == [2, 2]
+    rows = [r for r in all_rows if r['result'] != 'seeded']
     assert [r['result'] for r in rows] == ['confirmed'] * 4
     assert sorted(r['admission_id'] for r in rows) == ['f1-hti-rec-R-1', 'f1-hti-rec-R-2', 'f2-hti-rec-R-1',
                                                        'f2-hti-rec-R-2']
@@ -640,3 +642,25 @@ def test_slow_phase_reads_want_under_the_lock(tmp_path):
     starts = sum(1 for k, _ in loads if k == 'start')
     stops = sum(1 for k, _ in loads if k == 'stop')
     assert starts == stops
+
+
+def test_runs_job_reads_park_lines_before_it_writes_rows(tmp_path):
+    """Review round 1, advisory 5: a row written by the runs job sees a park line logged before that pass."""
+    clock = Clock()
+    owner = {'db': '/opt/data/state.db', 'session_id': 's1', 'request_id': 'r1'}
+
+    def state(db, **kw):
+        return {'epoch': 5, 'workers': [], 'error': None, 'admissions': [
+            {'admission_id': 'a1', 'request_id': 'r1', 'principal_id': 'kanban', 'target_session_id': 's1',
+             'status': 'terminal', 'outcome': 'interrupted', 'owner_epoch': 4, 'generation': 1}]}
+    snap = {'run_key': 't1:1', 'task_id': 't1', 'card': 'c1', 'profile': 'a', 'outcome': 'crashed',
+            'status': 'crashed', 'error': None, 'started_at': clock.t - 10, 'ended_at': clock.t - 5, 'log': [],
+            'owner_admitted': owner}
+    w, cfg, _g, _s = _window(tmp_path, clock, state=state, runs_source=lambda: [snap])
+    log = Path(cfg.root) / 'R' / 'data' / 'logs' / 'gateway.log'
+    log.parent.mkdir()
+    log.write_text('Lost automation admission a1 on session s1 settled interrupted (not replayed)\n')
+    w._started = clock()
+    w._runs()
+    (row,) = [json.loads(x) for x in (_record(cfg) / 'runs.jsonl').read_text().splitlines()]
+    assert row['intended_park'] is True and row['park_kind'] == 'boot'

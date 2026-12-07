@@ -129,7 +129,7 @@ Control images (`hti-control-u1:v0.23.6`, `hti-control-u2:v0.23.6`) carry `hti.r
 | `slowdisk.csv` | `slowdisk.ProbeLoop` |
 | `stacks/` (py-spy dumps plus `index.jsonl`) | `stacks.sample` |
 | `runs.jsonl` (one row per finished Kanban run, `hti.runs.RunTracker`; see below), `hits.json`, `watchdog.jsonl` (watchdog kill lines of the test gateway), `gateway_events.jsonl` (boot-recovery park lines of the test gateway: `kind: boot_park`, `admission_id`, `session_id`, `t`, `line`), `window.json` (paused and unpaused time, completed turns, abort reason, `runs_schema`), `slowdisk.json`, `guard.jsonl` | `hti.window.WindowRun` |
-| `recoveries.jsonl` (one row per seeded API turn: `confirmed` or `unconfirmed` with a reason, the seed epoch and the epoch read) | `hti.recovery.ApiRecoveryObserver` |
+| `recoveries.jsonl` (one `seeded` row per seeded session, a `seed_failed` row when seeding raised, and one row per expected follower once it is `confirmed` or `unconfirmed` with a reason; a follower still pending at the window's end shows only in `hits.json` `pending_recoveries`) | `hti.recovery.ApiRecoveryObserver` |
 | `decision.json` (per-budget U2 table: budget, eligible n, counted, result, bound) | `decide` |
 
 ## The host binding (`hti.pin`)

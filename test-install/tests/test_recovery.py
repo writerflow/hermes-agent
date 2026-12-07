@@ -227,3 +227,35 @@ def test_recovery_restart_cancelled_by_a_pause_sends_no_signal(tmp_path):
     # cancelled_by (the window is paused or aborted) also stops it
     inner3 = FakeRestart()
     assert recovery.RecoveryRestart(inner3, Seeder2(), cancelled_by=lambda: True).run() is None and inner3.ran == 0
+
+
+def test_a_seeding_error_still_runs_the_restart_and_is_recorded(tmp_path):
+    """Review round 1, minor 1: a failed seed (a POST that times out) must not drop the restart outage."""
+    import subprocess
+    counter = HitCounter()
+    obs = _observer(tmp_path, FakeState(epoch=3), counter, Clock())
+
+    def boom(*a, **k):
+        raise subprocess.TimeoutExpired('docker', 90)
+    seeder = _seeder(FakeState(epoch=3), counter, boom, observer=obs)
+    inner = FakeRestart()
+    row = recovery.RecoveryRestart(inner, seeder).run()
+    assert inner.ran == 1 and row['kind'] == 'stop_restart'
+    obs.poll()
+    rows = _rows(tmp_path)
+    assert [r['result'] for r in rows] == ['seed_failed'] and 'TimeoutExpired' in rows[0]['reason']
+    assert counter.snapshot()['pending_recoveries'] == {}
+
+
+def test_each_seeded_session_leaves_a_row(tmp_path):
+    """Review round 1, minor 2: a seed that queued nothing is visible in recoveries.jsonl."""
+    counter = HitCounter()
+    state = FakeState(epoch=3, rows=[_row('h1', 'started', 3, text='hti-rec R-1 head'),
+                                     _row('q2', 'terminal', 3, text='hti-rec R-1 follower 2')])
+    obs = _observer(tmp_path, state, counter, Clock())
+    seeder = _seeder(state, counter, FakeHttp(), observer=obs)
+    seeder.commit(seeder.seed())
+    obs.poll()
+    (row,) = [r for r in _rows(tmp_path) if r['result'] == 'seeded']
+    assert row['session'] == 'hti-rec-R-1' and row['queued'] == 0 and row['followers_seen'] == 1
+    assert row['epoch'] == 3 and row['create_status'] == 200 and row['error'] is None
