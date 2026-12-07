@@ -16,7 +16,7 @@ class RecordKit:
         self.runs = []
         self.stacks = []
         self.hits = {}
-        self.window = {'unpaused_hours': 72.0, 'completed_turns': 2000}
+        self.window = {'unpaused_hours': 72.0, 'completed_turns': 2000, 'runs_schema': 2}
         self.slowdisk = {'condition_met': True, 'p99_ms': 140.0}
 
     def healthy(self, start, end, rtt=0.05):
@@ -54,7 +54,8 @@ class RecordKit:
         row = {'run_id': f'r{len(self.runs) + 1}', 'profile': 'p', 'outage_id': outage_id,
                'outcome': 'completed', 'exit_reason': None, 'log_context': [], 'worker_alive_at_start': True,
                'alive_at_owner_return': True, 'booked_to_failures': False, 'intended_park': False,
-               'adoptable': False, 'lost_after_15m': False, 'call_ids': []}
+               'adoptable': False, 'lost_after_15m': False, 'call_ids': [],
+               'observed': {'park': True, 'adopt': True}}
         row.update(kw)
         self.runs.append(row)
         return row

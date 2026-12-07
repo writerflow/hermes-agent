@@ -212,12 +212,57 @@ def _reason_class(reason):
     return head.rsplit('.', 1)[-1] or 'unknown'
 
 
+RUNS_SCHEMA = 2
+OLD_RUNS_REASON = 'runs.jsonl predates intended-park and adoptability observation (WRI-2753)'
+
+
+def _card_later(run, i, runs) -> str:
+    """What happened to a parked run's card afterwards: a later run completed, the card ended blocked, or none."""
+    key = run.get('task_id') or run.get('card')
+    if key is None:
+        return 'none'
+
+    def later(j, other):
+        if (other.get('task_id') or other.get('card')) != key or j == i:
+            return False
+        a, b = run.get('started_at'), other.get('started_at')
+        return b > a if a is not None and b is not None else j > i
+    after = [other for j, other in enumerate(runs) if later(j, other)]
+    if any(o.get('outcome') == 'completed' for o in after):
+        return 'completed'
+    if after and (after[-1].get('outcome') == 'blocked' or after[-1].get('booked_to_failures')):
+        return 'blocked'
+    return 'none'
+
+
+def _parks(rec, outages):
+    out = []
+    for i, run in enumerate(rec.runs):
+        if not run.get('intended_park'):
+            continue
+        o = outages.get(run.get('outage_id')) or {}
+        out.append({'run_id': run['run_id'], 'card': run.get('card'), 'outage_id': run.get('outage_id'),
+                    'outage_kind': o.get('kind'), 'park_kind': run.get('park_kind'),
+                    'park_outage_id': run.get('park_outage_id'), 'card_later': _card_later(run, i, rec.runs)})
+    return out
+
+
 def u2(rec: Record, cfg: EvalConfig, mode='deciding') -> Decision:
+    """U2 over the runs of quiet-owner outages.
+
+    An intended park is excluded only when its park comes from the run's own outage
+    (`park_outage_id == outage_id`). `RunTracker` attributes parks to stop-and-restart outages,
+    and a run whose own outage is one is already dropped as `not_quiet_owner`, so in a record
+    it writes no run is excluded as an intended park: a quiet-owner run parked by a later restart is judged by
+    the rules with its park treated as unobserved. In deciding mode a run that would count
+    (rule 1, 2 or 3) while its park, or for rule 3 its adoptability, is unobserved goes to
+    `unobserved` instead and makes U2 "not decided". Every park is listed in `parks`.
+    """
     table = B.load_budgets()
     ending = B.worker_ending(table)
     outages = {o['id']: o for o in rec.outages}
     excluded = {'u3_evidence': 0, 'intended_park': 0, 'pipe_close': 0, 'not_quiet_owner': 0}
-    dup, lost, rule2, unattributed = [], [], [], []
+    dup, lost, rule2, unattributed, unobserved = [], [], [], [], []
     counted = Counter()
     for run in rec.runs:
         o = outages.get(run.get('outage_id'))
@@ -227,28 +272,45 @@ def u2(rec: Record, cfg: EvalConfig, mode='deciding') -> Decision:
         if run.get('booked_to_failures'):
             excluded['u3_evidence'] += 1
             continue
-        if run.get('intended_park'):
+        if run.get('intended_park') and run.get('park_outage_id') == run.get('outage_id'):
             excluded['intended_park'] += 1
             continue
+        observed = run.get('observed') or {}
+        park_unseen = not observed.get('park') or bool(run.get('intended_park'))
+        adopt_unseen = not observed.get('adopt')
         reason = run.get('exit_reason')
         att = B.attribute(reason, run.get('log_context') or [], table=table) if reason else None
         if att == B.PIPE_CLOSE:
             excluded['pipe_close'] += 1
             continue
         dups = {k: v for k, v in Counter(run.get('call_ids') or []).items() if v > 1}
+        lost_if_not_adoptable = bool(run.get('alive_at_owner_return') and run.get('outcome') != 'completed'
+                                     and run.get('lost_after_15m'))
+        is_lost = lost_if_not_adoptable and not run.get('adoptable')
+        budget_hit = None
+        if not (reason and att == B.UNATTRIBUTED and run.get('outcome') != 'completed') \
+                and isinstance(att, B.Budget) and att.mark == 'worker-ending' and run.get('worker_alive_at_start'):
+            if mode == 'control' or o['duration_s'] < att.seconds:
+                budget_hit = att
+        why = []
+        if park_unseen and (dups or is_lost or budget_hit or (adopt_unseen and lost_if_not_adoptable)):
+            why.append('park')
+        if adopt_unseen and lost_if_not_adoptable:
+            why.append('adopt')
+        if why and mode != 'control':
+            unobserved.append({'run_id': run['run_id'], 'unobserved': why,
+                               'park_outage_id': run.get('park_outage_id')})
+            continue
         if dups:
             dup.append({'run_id': run['run_id'], 'call_ids': dups})
-        if (run.get('alive_at_owner_return') and run.get('outcome') != 'completed'
-                and not run.get('adoptable') and run.get('lost_after_15m')):
+        if is_lost:
             lost.append({'run_id': run['run_id'], 'outcome': run.get('outcome')})
         if reason and att == B.UNATTRIBUTED and run.get('outcome') != 'completed':
             unattributed.append({'run_id': run['run_id'], 'reason_class': _reason_class(reason)})
-        elif isinstance(att, B.Budget) and att.mark == 'worker-ending' and run.get('worker_alive_at_start'):
-            below = o['duration_s'] < att.seconds
-            if mode == 'control' or below:
-                counted[att.name] += 1
-                rule2.append({'run_id': run['run_id'], 'budget': att.name, 'budget_s': att.seconds,
-                              'outage_s': o['duration_s'], 'reason': reason})
+        elif budget_hit is not None:
+            counted[budget_hit.name] += 1
+            rule2.append({'run_id': run['run_id'], 'budget': budget_hit.name, 'budget_s': budget_hit.seconds,
+                          'outage_s': o['duration_s'], 'reason': reason})
 
     quiet = rec.quiet_outages
     per_budget, reasons = [], []
@@ -267,10 +329,17 @@ def u2(rec: Record, cfg: EvalConfig, mode='deciding') -> Decision:
         per_budget.append(row)
 
     evidence = {'rule1_duplicates': dup, 'rule2_exits': rule2, 'rule3_lost': lost, 'unattributed': unattributed,
-                'excluded': excluded, 'quiet_outages': len(quiet),
+                'excluded': excluded, 'unobserved': unobserved, 'parks': _parks(rec, outages),
+                'quiet_outages': len(quiet),
                 'stop_restart_outages': sum(1 for o in rec.outages if o.get('kind') == 'stop_restart')}
     if mode == 'control':
         return Decision('fired' if rule2 else 'not_fired', per_budget, [], evidence)
+    if unobserved:
+        names = ', '.join(u['run_id'] for u in unobserved[:10]) + (' …' if len(unobserved) > 10 else '')
+        reasons.insert(0, f'{len(unobserved)} run(s) that would count have an unobserved park or adoptability: '
+                          f'{names}')
+    if (rec.window.get('runs_schema') or 0) < RUNS_SCHEMA:
+        reasons.insert(0, OLD_RUNS_REASON)
     if not cfg.u2_control_fired:
         reasons.insert(0, 'U2 positive control did not fire (or was not run)')
     if len(quiet) < cfg.min_quiet_outages:
