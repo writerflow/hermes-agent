@@ -32,6 +32,12 @@ Use any model you want — [Nous Portal](https://portal.nousresearch.com), OpenR
 
 ---
 
+## Writerflow fork: raising the upstream pin
+
+This is Writerflow's fork of Hermes Agent. The `patch-tools` branch holds the tools that build Writerflow's patched Hermes branch from a pinned upstream release. To raise that pin and rebuild, follow [Raising the pin in the `patch-tools` README](https://github.com/writerflow/hermes-agent/blob/patch-tools/README.md#raising-the-pin).
+
+---
+
 ## Quick Install
 
 ### Linux, macOS, WSL2
