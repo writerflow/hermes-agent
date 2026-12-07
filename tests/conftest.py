@@ -80,7 +80,68 @@ _PRE_SANDBOX_HERMES_HOME = os.environ.get("HERMES_HOME", "")
 # Capture before any test fixture can override Path.home()/LOCALAPPDATA.
 from hermes_constants import _get_platform_default_hermes_home
 
-_NATIVE_HERMES_PARENT = _get_platform_default_hermes_home().parent
+_NATIVE_HERMES_ROOT = _get_platform_default_hermes_home()
+_NATIVE_HERMES_PARENT = _NATIVE_HERMES_ROOT.parent
+_NATIVE_HERMES_ROOT = _NATIVE_HERMES_ROOT.resolve()
+if os.name == "posix":
+    import pwd
+    _NATIVE_HERMES_ROOT = (Path(pwd.getpwuid(os.getuid()).pw_dir) / ".hermes").resolve()
+
+
+@pytest.fixture
+def native_hermes_root():
+    """Production platform root captured before any fixture patches home resolution."""
+    return _NATIVE_HERMES_ROOT
+
+
+
+@pytest.fixture
+def isolated_kanban_paths(tmp_path, monkeypatch, native_hermes_root):
+    """Fence default and explicit board routes before a fixture writes anything."""
+    from hermes_cli import kanban_db as kb
+
+    root = tmp_path.resolve()
+    home = (tmp_path / ".hermes").resolve()
+    db = (tmp_path / "board.db").resolve()
+
+    def check(path):
+        resolved = Path(path).resolve()
+        assert resolved.is_relative_to(root), f"outside per-test root: {resolved}"
+        assert not resolved.is_relative_to(native_hermes_root), f"native root: {resolved}"
+        return resolved
+
+    assert not root.is_relative_to(native_hermes_root)
+    check(home)
+    check(db)
+    monkeypatch.setenv("HOME", str(root))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
+    # Assert dynamically: subsequent fixtures can change env or explicit board routes.
+    original_home = kb.kanban_home
+    original = kb._board_path
+
+    def fenced_home():
+        path = original_home()
+        check(path)
+        return path
+
+    def fenced_board_path(*args, **kwargs):
+        check(os.environ["HOME"])
+        check(os.environ["HERMES_HOME"])
+        check(os.environ["HERMES_KANBAN_HOME"])
+        check(kb.kanban_home())
+        path = original(*args, **kwargs)
+        check(path)
+        return path
+
+    monkeypatch.setattr(kb, "kanban_home", fenced_home)
+    monkeypatch.setattr(kb, "_board_path", fenced_board_path)
+    assert check(kb.kanban_home()) == home
+    assert check(kb.kanban_db_path()) == db
+    check(kb.kanban_db_path(board="target"))
+    return check
 
 
 def _hermes_home_points_at_production(value: str) -> bool:

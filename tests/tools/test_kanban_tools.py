@@ -42,17 +42,23 @@ def test_kanban_tools_hidden_without_env_var(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 
 @pytest.fixture(autouse=True)
-def isolate_board(monkeypatch, tmp_path):
+def isolate_board(monkeypatch, tmp_path, native_hermes_root, isolated_kanban_paths):
     """Keep every default board connection in the per-test sandbox."""
     from pathlib import Path
+
     from hermes_cli import kanban_db as kb
 
     db_path = tmp_path / "board.db"
-    assert not tmp_path.resolve().is_relative_to((Path.home() / ".hermes").resolve())
+    home = tmp_path / ".hermes"
+    assert not tmp_path.resolve().is_relative_to(native_hermes_root)
     assert db_path.resolve().is_relative_to(tmp_path.resolve())
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
     monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
     monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
+    assert kb.kanban_home().resolve() == home.resolve()
     assert Path(kb.kanban_db_path()).resolve() == db_path.resolve()
+    assert Path(kb.kanban_db_path(board="target")).resolve().is_relative_to(tmp_path.resolve())
 
 
 @pytest.fixture
@@ -68,7 +74,7 @@ def worker_env(monkeypatch, tmp_path):
     from pathlib import Path
     assert home.resolve().is_relative_to(tmp_path.resolve())
     assert db_path.resolve().is_relative_to(tmp_path.resolve())
-    assert not tmp_path.resolve().is_relative_to((Path.home() / '.hermes').resolve())
+
     monkeypatch.setenv("HERMES_PROFILE", "test-worker")
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
     from pathlib import Path as _Path
@@ -585,7 +591,7 @@ def _make_goal_mode_worker_env(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
     assert home.resolve().is_relative_to(tmp_path.resolve())
     assert db_path.resolve().is_relative_to(tmp_path.resolve())
-    assert not tmp_path.resolve().is_relative_to((_Path.home() / ".hermes").resolve())
+    assert kb.kanban_home().resolve() == home.resolve()
     monkeypatch.setenv("HERMES_PROFILE", "test-worker")
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
     monkeypatch.setattr(_Path, "home", lambda: tmp_path)
@@ -948,6 +954,9 @@ def test_create_explicit_scratch_ignores_ambient_board_project(
 
     repo = tmp_path / "repo"
     repo.mkdir()
+    assert kb.kanban_home().resolve().is_relative_to(tmp_path.resolve())
+    assert kb.boards_root().resolve().is_relative_to(tmp_path.resolve())
+    assert kb.kanban_db_path(board="target").resolve().is_relative_to(tmp_path.resolve())
     with pdb.connect_closing() as pconn:
         project_id = pdb.create_project(pconn, name="Ambient", primary_path=str(repo))
     kb.write_board_metadata("default", project_id=project_id)

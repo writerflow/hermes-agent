@@ -199,7 +199,8 @@ KANBAN_BLOCK_SCHEMA = _schema(
             "ASCII letters, digits, '.', '_' or '-', starting with a letter or digit. "
             "For capability/transient use one such slug. For dependency use exactly "
             "t_ followed by eight lowercase hexadecimal digits naming an open direct "
-            "parent. Outer whitespace is stripped and slugs lowercased. Missing or "
+            "parent, without surrounding whitespace. For other kinds, outer "
+            "whitespace is stripped and slugs lowercased. Missing or "
             "invalid identities are refused without blocking."
         )),
     },

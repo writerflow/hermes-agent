@@ -17,7 +17,7 @@ import pytest
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
-def worker_env(monkeypatch, tmp_path):
+def worker_env(monkeypatch, tmp_path, isolated_kanban_paths):
     """Isolated HERMES_HOME with a running task; returns the task id."""
     home = tmp_path / ".hermes"
     home.mkdir()
@@ -27,8 +27,6 @@ def worker_env(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
     assert home.resolve().is_relative_to(tmp_path.resolve())
     assert db_path.resolve().is_relative_to(tmp_path.resolve())
-    from pathlib import Path
-    assert not tmp_path.resolve().is_relative_to((Path.home() / ".hermes").resolve())
     monkeypatch.setenv("HERMES_PROFILE", "test-worker")
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
     from pathlib import Path as _Path

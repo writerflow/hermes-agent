@@ -11,18 +11,35 @@ from hermes_cli import kanban_db_task_state as task_state
 from hermes_cli.kanban_db_task_state import block_task_transition
 
 
+def test_isolation_fence_rejects_rerouted_board_paths(
+    isolated_kanban_paths, monkeypatch, native_hermes_root, tmp_path
+):
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(native_hermes_root))
+    with pytest.raises(AssertionError):
+        kb.kanban_db_path(board="target")
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / ".hermes"))
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(native_hermes_root / "kanban.db"))
+    with pytest.raises(AssertionError):
+        kb.kanban_db_path()
+
+
 @pytest.fixture
-def home(tmp_path, monkeypatch):
+def home(tmp_path, monkeypatch, native_hermes_root, isolated_kanban_paths):
     home = tmp_path / ".hermes"
-    home.mkdir()
     db_path = tmp_path / "board.db"
+    assert home.resolve().is_relative_to(tmp_path.resolve())
+    assert db_path.resolve().is_relative_to(tmp_path.resolve())
+    assert not tmp_path.resolve().is_relative_to(native_hermes_root)
+    home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
     monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
     monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
     assert home.resolve().is_relative_to(tmp_path.resolve())
     assert db_path.resolve().is_relative_to(tmp_path.resolve())
-    assert not tmp_path.resolve().is_relative_to((Path.home() / ".hermes").resolve())
+    assert not tmp_path.resolve().is_relative_to(native_hermes_root)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert kb.kanban_home().resolve() == home.resolve()
     assert Path(kb.kanban_db_path()).resolve() == db_path.resolve()
     kb.init_db()
     with kbc.connect_closing() as conn:
@@ -76,7 +93,12 @@ def test_cli_unblock_bulk_reports_each_result_and_comments_only_success(home, ca
         assert not kb.list_comments(conn, wrong)
 
 
-def test_cli_parser_unblock_unknown_on_isolated_board(home, tmp_path):
+@pytest.mark.parametrize("caller, message", [
+    ("operator", "block_identity_unknown"),
+    ("worker", "orchestrator-only"),
+    ("delegate", "delegate_task child contexts"),
+])
+def test_cli_parser_unblock_unknown_on_isolated_board(home, tmp_path, caller, message, native_hermes_root):
     import os
     import subprocess
     import sys
@@ -88,17 +110,41 @@ def test_cli_parser_unblock_unknown_on_isolated_board(home, tmp_path):
     env = os.environ.copy()
     env.pop("HERMES_KANBAN_TASK", None)
     env.pop("HERMES_KANBAN_RUN_ID", None)
+    env.pop("HERMES_DELEGATED_CHILD_CONTEXT", None)
     env["HOME"] = str(tmp_path)
     env["HERMES_HOME"] = str(tmp_path / ".hermes")
+    env["HERMES_KANBAN_HOME"] = env["HERMES_HOME"]
     env["HERMES_KANBAN_DB"] = str(tmp_path / "board.db")
     env["HERMES_KANBAN_BOARD"] = "default"
     assert Path(env["HERMES_KANBAN_DB"]).resolve().is_relative_to(tmp_path.resolve())
+    assert Path(env["HERMES_HOME"]).resolve() == kb.kanban_home().resolve()
+    assert Path(env["HERMES_KANBAN_DB"]).resolve() == kb.kanban_db_path().resolve()
+    if caller == "worker":
+        env["HERMES_KANBAN_TASK"] = tid
+    elif caller == "delegate":
+        env["HERMES_DELEGATED_CHILD_CONTEXT"] = "1"
+    # Check actual child-process resolution before the CLI can open a database.
+    preflight = (
+        "import os,runpy,sys; from pathlib import Path; "
+        "from hermes_cli import kanban_db as kb; "
+        "root=Path(os.environ['HOME']).resolve(); "
+        "native=Path(sys.argv[2]).resolve(); "
+        "assert not root.is_relative_to(native); "
+        "assert Path(os.environ['HERMES_KANBAN_HOME']).resolve().is_relative_to(root); "
+        "assert kb.kanban_db_path(board='target').resolve().is_relative_to(root); "
+        "assert kb.kanban_home().resolve()==Path(os.environ['HERMES_HOME']).resolve(); "
+        "assert kb.kanban_home().resolve().is_relative_to(root); "
+        "assert kb.kanban_db_path().resolve()==Path(os.environ['HERMES_KANBAN_DB']).resolve(); "
+        "assert kb.kanban_db_path().resolve().is_relative_to(root); "
+        "sys.argv=['hermes','kanban','unblock',sys.argv[1]]; "
+        "runpy.run_module('hermes_cli.main',run_name='__main__')"
+    )
     result = subprocess.run(
-        [sys.executable, "-m", "hermes_cli.main", "kanban", "unblock", tid],
-        env=env, capture_output=True, text=True, timeout=90,
+        [sys.executable, "-c", preflight, tid, str(native_hermes_root)],
+        env=env, capture_output=True, text=True, timeout=90, check=False,
     )
     assert result.returncode != 0
-    assert "block_identity_unknown" in result.stderr
+    assert message in result.stderr
     with kbc.connect_closing() as conn:
         assert sorted(conn.iterdump()) == sorted(before)
 
