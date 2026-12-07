@@ -52,7 +52,7 @@ Hermes Kanban 拥有生命周期的真实状态——`ready` → `running` → `
 
 - `kanban_complete(summary=..., metadata=...)` — 任务成功，状态切换为 `done`。
 - `kanban_request_review(summary=..., metadata=..., reviewer=...)` — 同卡实现进入一等审查。默认由内置 `sdlc-review` skill 启动 reviewer；reviewer 可用 `kanban_complete` 批准、用 `kanban_request_changes` 退回原 implementer，或仅在真正需要外部介入时 block。
-- `kanban_block(reason=...)` — 任务等待人工输入，状态切换为 `blocked`。调度器在 `kanban_unblock` 运行时重新生成。
+- `kanban_block(reason=..., kind="needs_input", subject="owner/decision")` — 任务等待人工输入；subject 填写实际的非秘密负责人和决策。等待已关联且未完成的父任务时，使用 `kind="dependency"` 并将父任务 ID 作为 subject。调度器在 `kanban_unblock` 运行时重新生成。
 - worker 进程退出而未调用任何工具。内核回收该进程并发出 `crashed`（PID 已消亡）、`gave_up`（连续失败断路器触发）或 `timed_out`（超过 max_runtime）。这是失败路径；健康的 worker 不会在此结束。
 
 kanban 内核强制要求每次运行恰好由其中一项终止。既未调用任何终止工具又正常退出的 worker 将被视为崩溃。

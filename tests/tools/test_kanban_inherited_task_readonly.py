@@ -9,7 +9,7 @@ import pytest
 
 
 @pytest.fixture
-def worker_board(monkeypatch, tmp_path):
+def worker_board(monkeypatch, tmp_path, isolated_kanban_paths):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
@@ -21,9 +21,11 @@ def worker_board(monkeypatch, tmp_path):
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
     kb._INITIALIZED_PATHS.clear()
+    assert kb.kanban_db_path().resolve() == (tmp_path / "board.db").resolve()
     kb.init_db()
     conn = kbc.connect()
     try:
+        assert _Path(conn.execute("PRAGMA database_list").fetchone()[2]).resolve() == (tmp_path / "board.db").resolve()
         worker_tid = kb.create_task(conn, title="worker card", assignee="test-worker")
         kb.claim_task(conn, worker_tid)
         run_id = kb._current_run_id(conn, worker_tid)
@@ -104,7 +106,8 @@ def test_cron_run_may_still_touch_other_cards(worker_board):
     assert out.get("ok") is True, out
     assert len(_comments(other_tid)) == 1
     with non_dispatcher_owned_context():
-        out = json.loads(kt._handle_block({"task_id": other_tid, "reason": "cron found a blocker"}))
+        out = json.loads(kt._handle_block({"task_id": other_tid, "reason": "cron found a blocker",
+                                           "kind": "needs_input", "subject": "operator/cron-blocker"}))
     assert out.get("ok") is True, out
     assert _status(other_tid) == "blocked"
 

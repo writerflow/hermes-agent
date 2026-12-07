@@ -357,7 +357,7 @@ _SPECS = [
         _arg("--json", dest="json", action="store_true", help="Emit machine-readable JSON"),
     ], help="Report typed wakes (read-only)"),
     _cmd("unblock", [
-        _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),
+        _reason("Optional reason/note — recorded as a comment after a successful unblock. Quote multi-word reasons."),
         _TASK_IDS,
     ], help="Return blocked/scheduled tasks to ready, or todo while parents remain open"),
     _cmd("request-review", [

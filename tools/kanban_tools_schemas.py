@@ -189,20 +189,22 @@ KANBAN_BLOCK_SCHEMA = _schema(
             "type": "string",
             "enum": ["dependency", "needs_input", "capability", "transient"],
             "description": (
-                "Why you're blocked. 'dependency' waits in todo and "
-                "resumes automatically when an incomplete parent finishes; "
-                "if no parent is open it is recorded as needs_input instead. "
-                "The others surface to a human. Omit only if none apply."
+                "Why you're blocked. A dependency must name an open direct parent; "
+                "otherwise it is refused. Required."
             ),
         },
         "subject": _prop("string", (
-            "Optional stable non-secret blocker identity. Use the parent task id "
-            "for dependency, owner/decision for needs_input, or a stable slug for "
-            "capability/transient. Omit when no safe stable identity exists; the "
-            "block then lands UNKNOWN and requires explicit classification."
+            "Required stable non-secret blocker identity. For needs_input use "
+            "owner/decision, e.g. adrian/approve-plan: each component is 1-64 "
+            "ASCII letters, digits, '.', '_' or '-', starting with a letter or digit. "
+            "For capability/transient use one such slug. For dependency use exactly "
+            "t_ followed by eight lowercase hexadecimal digits naming an open direct "
+            "parent, without surrounding whitespace. For other kinds, outer "
+            "whitespace is stripped and slugs lowercased. Missing or "
+            "invalid identities are refused without blocking."
         )),
     },
-    ["reason"],
+    ["reason", "kind", "subject"],
 )
 
 KANBAN_SCHEDULE_SCHEMA = _schema(

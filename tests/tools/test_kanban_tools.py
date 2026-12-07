@@ -41,6 +41,26 @@ def test_kanban_tools_hidden_without_env_var(monkeypatch, tmp_path):
 # Handler happy paths
 # ---------------------------------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def isolate_board(monkeypatch, tmp_path, native_hermes_root, isolated_kanban_paths):
+    """Keep every default board connection in the per-test sandbox."""
+    from pathlib import Path
+
+    from hermes_cli import kanban_db as kb
+
+    db_path = tmp_path / "board.db"
+    home = tmp_path / ".hermes"
+    assert not tmp_path.resolve().is_relative_to(native_hermes_root)
+    assert db_path.resolve().is_relative_to(tmp_path.resolve())
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
+    assert kb.kanban_home().resolve() == home.resolve()
+    assert Path(kb.kanban_db_path()).resolve() == db_path.resolve()
+    assert Path(kb.kanban_db_path(board="target")).resolve().is_relative_to(tmp_path.resolve())
+
+
 @pytest.fixture
 def worker_env(monkeypatch, tmp_path):
     """Simulate being a worker: HERMES_HOME isolated, HERMES_KANBAN_TASK set
@@ -48,6 +68,13 @@ def worker_env(monkeypatch, tmp_path):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
+    db_path = tmp_path / "board.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
+    from pathlib import Path
+    assert home.resolve().is_relative_to(tmp_path.resolve())
+    assert db_path.resolve().is_relative_to(tmp_path.resolve())
+
     monkeypatch.setenv("HERMES_PROFILE", "test-worker")
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
     from pathlib import Path as _Path
@@ -56,9 +83,11 @@ def worker_env(monkeypatch, tmp_path):
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
     kb._INITIALIZED_PATHS.clear()
+    assert _Path(kb.kanban_db_path()).resolve() == db_path.resolve()
     kb.init_db()
     conn = kbc.connect()
     try:
+        assert _Path(conn.execute("PRAGMA database_list").fetchone()[2]).resolve() == db_path.resolve()
         tid = kb.create_task(conn, title="worker-test", assignee="test-worker")
         kb.claim_task(conn, tid)
         run_id = kb._current_run_id(conn, tid)
@@ -379,6 +408,7 @@ def test_complete_goal_mode_rejected_by_judge(monkeypatch, tmp_path):
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
     conn = kbc.connect()
+    assert _Path(conn.execute("PRAGMA database_list").fetchone()[2]).resolve() == (tmp_path / "board.db").resolve()
     try:
         goal_task_id = kb.create_task(
             conn, title="goal-mode-test", assignee="test-worker",
@@ -418,9 +448,74 @@ def test_complete_goal_mode_rejected_by_judge(monkeypatch, tmp_path):
         conn2.close()
 
 
+def test_block_valid_subject_reaches_transition(worker_env):
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+    result = json.loads(kt._handle_block({"reason": "decision", "kind": "needs_input", "subject": "adrian/decision"}))
+    assert result.get("ok") is True, result
+    with kbc.connect() as conn:
+        assert conn.execute("SELECT status FROM tasks WHERE id=?", (worker_env,)).fetchone()[0] == "blocked"
+
+
+def test_block_rejects_malformed_subject_without_effects(worker_env):
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+    with kbc.connect() as conn:
+        before = list(conn.iterdump())
+    result = json.loads(kt._handle_block({"reason": "decision", "kind": "needs_input", "subject": "Adrian / decision"}))
+    assert result.get("error"), result
+    with kbc.connect() as conn:
+        assert list(conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("kind,subject", [
+    (None, "adrian/decision"),
+    ("needs_input", None),
+    ("needs_input", ""),
+    ("needs_input", "  "),
+    ("needs_input", "owner/decision/extra"),
+    ("needs_input", "owner /decision"),
+    ("needs_input", "öwner/decision"),
+    ("needs_input", "a" * 65 + "/decision"),
+    ("needs_input", "owner/" + "a" * 65),
+    ("capability", "two words"),
+    ("transient", 4),
+    ("invalid", "valid"),
+    ("dependency", "t_ABCDEF12"),
+])
+def test_block_invalid_identity_never_mutates(worker_env, kind, subject):
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    with kbc.connect() as conn:
+        before = list(conn.iterdump())
+    result = json.loads(kt._handle_block({"reason": "waiting", "kind": kind, "subject": subject}))
+    assert result.get("error"), result
+    with kbc.connect() as conn:
+        assert list(conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("kind,subject,canonical_subject", [
+    ("needs_input", "  ADRIAN/Decision  ", "adrian/decision"),
+    ("needs_input", "a" * 64 + "/" + "b" * 64, "a" * 64 + "/" + "b" * 64),
+    ("capability", "  MISSING-TOOL  ", "missing-tool"),
+    ("transient", "  RETRY  ", "retry"),
+])
+def test_block_valid_identity_is_canonical(worker_env, kind, subject, canonical_subject):
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    result = json.loads(kt._handle_block({"reason": "waiting", "kind": kind, "subject": subject}))
+    assert result.get("ok"), result
+    with kbc.connect() as conn:
+        row = conn.execute("SELECT block_identity_state, block_identity FROM tasks WHERE id=?", (worker_env,)).fetchone()
+    assert row[0] == "known"
+    assert json.loads(row[1])["subject"] == canonical_subject
+
+
 def test_block_happy_path(worker_env):
     from tools import kanban_tools as kt
-    out = kt._handle_block({"reason": "need clarification"})
+    out = kt._handle_block({"reason": "need clarification", "kind": "needs_input", "subject": "adrian/decision"})
     d = json.loads(out)
     assert d["ok"] is True
     from hermes_cli import kanban_db as kb
@@ -491,14 +586,22 @@ def _make_goal_mode_worker_env(monkeypatch, tmp_path):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
+    db_path = tmp_path / "goal-board.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
+    assert home.resolve().is_relative_to(tmp_path.resolve())
+    assert db_path.resolve().is_relative_to(tmp_path.resolve())
+    assert kb.kanban_home().resolve() == home.resolve()
     monkeypatch.setenv("HERMES_PROFILE", "test-worker")
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
     monkeypatch.setattr(_Path, "home", lambda: tmp_path)
 
     kb._INITIALIZED_PATHS.clear()
+    assert _Path(kb.kanban_db_path()).resolve() == db_path.resolve()
     kb.init_db()
     conn = kbc.connect()
     try:
+        assert _Path(conn.execute("PRAGMA database_list").fetchone()[2]).resolve() == db_path.resolve()
         goal_task_id = kb.create_task(
             conn, title="goal-mode-block-test", assignee="test-worker",
             body="Must achieve X.", goal_mode=True,
@@ -524,7 +627,7 @@ def test_block_goal_mode_rejects_missing_kind(monkeypatch, tmp_path):
     out = kt._handle_block({"reason": "giving up"})
     d = json.loads(out)
     assert "error" in d
-    assert "goal_mode" in d["error"]
+    assert "kind and subject" in d["error"]
 
     conn = kbc.connect()
     try:
@@ -542,9 +645,9 @@ def test_block_goal_mode_rejects_disallowed_kind(monkeypatch, tmp_path):
 
     tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
     for kind in ("capability", "transient"):
-        out = kt._handle_block({"reason": "blocked", "kind": kind})
+        out = kt._handle_block({"reason": "blocked", "kind": kind, "subject": "build-system"})
         d = json.loads(out)
-        assert "error" in d, f"kind={kind} should be rejected for goal_mode"
+        assert "goal_mode" in d.get("error", ""), f"kind={kind}: {d}"
 
     conn = kbc.connect()
     try:
@@ -578,18 +681,110 @@ def test_schedule_exposed_to_codex_runtime_workers():
     assert "kanban_schedule" in EXPOSED_TOOLS
 
 
-def test_block_dependency_without_open_parent_is_unknown(worker_env):
-    """A dependency identity not naming an open direct parent fails closed."""
+def test_block_dependency_without_open_parent_is_refused(worker_env):
+    """A dependency identity not naming an open direct parent has no effects."""
     from tools import kanban_tools as kt
+    from hermes_cli import kanban_db_connect as kbc
 
+    with kbc.connect() as conn:
+        before = list(conn.iterdump())
     d = json.loads(kt._handle_block({
         "reason": "upstream input is missing", "kind": "dependency",
         "subject": "t_deadbeef",
     }))
-    assert "error" not in d, d
-    assert (d["ok"], d["status"], d["block_kind"], d["block_identity_state"]) == (
-        True, "blocked", "dependency", "unknown"
-    )
+    assert d.get("error"), d
+    assert "needs_input" in d["error"]
+    with kbc.connect() as conn:
+        assert list(conn.iterdump()) == before
+
+
+def test_block_dependency_accepts_open_direct_parent(worker_env):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    with kbc.connect() as conn:
+        parent = kb.create_task(conn, title="open parent", assignee="other")
+        conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", (parent, worker_env))
+        conn.commit()
+    result = json.loads(kt._handle_block({"reason": "wait", "kind": "dependency", "subject": parent}))
+    assert result.get("ok"), result
+    with kbc.connect() as conn:
+        row = conn.execute("SELECT status, block_identity_state, block_identity FROM tasks WHERE id=?", (worker_env,)).fetchone()
+    assert row[0] == "todo"
+    assert row[1] == "known"
+    assert json.loads(row[2])["subject"] == parent
+
+
+def test_dependency_validation_holds_write_lock(worker_env, monkeypatch):
+    """A concurrent closer cannot acquire the write lock during validation."""
+    import sqlite3
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_task_state as state
+    from tools import kanban_tools as kt
+
+    with kbc.connect() as conn:
+        parent = kb.create_task(conn, title="open parent", assignee="other")
+        conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", (parent, worker_env))
+        conn.commit()
+    db_path = kb.kanban_db_path()
+    original = state._dependency_identity
+    checked = []
+
+    def inspect_lock(private, task_id, kind, identity):
+        with sqlite3.connect(db_path, timeout=0) as contender:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                contender.execute("BEGIN IMMEDIATE")
+        checked.append(True)
+        return original(private, task_id, kind, identity)
+
+    monkeypatch.setattr(state, "_dependency_identity", inspect_lock)
+    result = json.loads(kt._handle_block({"reason": "wait", "kind": "dependency", "subject": parent}))
+    assert result.get("ok"), result
+    assert checked == [True]
+
+
+def test_block_dependency_parent_closes_before_transition(worker_env, monkeypatch):
+    """The transaction must refuse a parent closed after worker admission."""
+    import threading
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_task_state as state
+    from tools import kanban_tools as kt
+
+    with kbc.connect() as conn:
+        parent = kb.create_task(conn, title="parent", assignee="other")
+        conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", (parent, worker_env))
+        conn.commit()
+    admitted = threading.Event()
+    resume = threading.Event()
+    original = state.block_task_transition
+
+    def delayed_transition(*args, **kwargs):
+        admitted.set()
+        assert resume.wait(20)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(state, "block_task_transition", delayed_transition)
+    result = []
+    thread = threading.Thread(target=lambda: result.append(json.loads(kt._handle_block({
+        "reason": "wait", "kind": "dependency", "subject": parent,
+    }))))
+    thread.start()
+    try:
+        assert admitted.wait(20)
+        with kbc.connect() as conn:
+            conn.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
+            conn.commit()
+            before = list(conn.iterdump())
+    finally:
+        resume.set()
+        thread.join(30)
+    assert not thread.is_alive()
+    assert result and result[0].get("error"), result
+    with kbc.connect() as conn:
+        assert list(conn.iterdump()) == before
 
 
 def test_heartbeat_extends_claim_expires(worker_env):
@@ -759,6 +954,9 @@ def test_create_explicit_scratch_ignores_ambient_board_project(
 
     repo = tmp_path / "repo"
     repo.mkdir()
+    assert kb.kanban_home().resolve().is_relative_to(tmp_path.resolve())
+    assert kb.boards_root().resolve().is_relative_to(tmp_path.resolve())
+    assert kb.kanban_db_path(board="target").resolve().is_relative_to(tmp_path.resolve())
     with pdb.connect_closing() as pconn:
         project_id = pdb.create_project(pconn, name="Ambient", primary_path=str(repo))
     kb.write_board_metadata("default", project_id=project_id)
@@ -827,6 +1025,23 @@ def test_unblock_happy_path(monkeypatch, worker_env):
         conn.close()
 
 
+def test_unblock_unknown_identity_reports_specific_refusal(worker_env, monkeypatch):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    with kbc.connect() as conn:
+        assert kb.block_task(conn, worker_env, reason="legacy", kind="capability")
+        before = list(conn.iterdump())
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
+    result = json.loads(kt._handle_unblock({"task_id": worker_env}))
+    assert "block_identity_unknown" in result.get("error", ""), result
+    assert "coordinator" in result["error"].lower()
+    with kbc.connect() as conn:
+        assert list(conn.iterdump()) == before
+
+
 def test_unblock_with_pending_parents_returns_todo(monkeypatch, tmp_path):
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     home = tmp_path / ".hermes"
@@ -841,6 +1056,7 @@ def test_unblock_with_pending_parents_returns_todo(monkeypatch, tmp_path):
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
     conn = kbc.connect()
+    assert _Path(conn.execute("PRAGMA database_list").fetchone()[2]).resolve() == (tmp_path / "board.db").resolve()
     try:
         parent = kb.create_task(conn, title="parent", assignee="worker")
         child = kb.create_task(conn, title="child", assignee="worker", parents=[parent])
@@ -1054,6 +1270,7 @@ def test_orchestrator_complete_any_task_allowed(monkeypatch, tmp_path):
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
     conn = kbc.connect()
+    assert _P(conn.execute("PRAGMA database_list").fetchone()[2]).resolve() == (tmp_path / "board.db").resolve()
     try:
         tid = kb.create_task(conn, title="child to close out")
         conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (tid,))

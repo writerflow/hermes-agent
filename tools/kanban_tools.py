@@ -833,9 +833,12 @@ def _handle_block(args: dict, **kw) -> str:
     reason = _redact(
         _require_text(args, "reason", "reason is required — explain what input you need"))
     kind = args.get("kind")
+    subject = args.get("subject")
+    from hermes_cli.kanban_task_state import canonicalize_block_identity
+    identity = canonicalize_block_identity(kind if isinstance(kind, str) else None, subject)
+    _check(identity.state == "known", "kind and subject must form a valid block identity; "
+           "for example needs_input subject adrian/approve-plan")
     with _board(args.get("board")) as (kb, conn):
-        _check(kind is None or kind in kb.VALID_BLOCK_KINDS,
-               f"kind must be one of {sorted(kb.VALID_BLOCK_KINDS)} (or omit it)")
         # The goal loop treats ANY blocked status as terminal, so kanban_block
         # would be an escape hatch around the completion judge: goal_mode tasks
         # may only block on genuine external blockers.
@@ -869,6 +872,9 @@ def _handle_block(args: dict, **kw) -> str:
                 subject=subject,
                 expected_run_id=run_id,
             )
+            if outcome.refusal == "block_identity_invalid" and kind == "dependency":
+                _check(False, "dependency subject must name an open direct parent; "
+                       "otherwise submit a valid needs_input owner/decision identity")
             ok = outcome.committed
         else:
             ok = kb.block_task(
@@ -1323,7 +1329,15 @@ def _handle_unblock(args: dict, **kw) -> str:
     tid = str(tid)
     _enforce_worker_task_ownership(tid)
     with _board(args.get("board")) as (kb, conn):
-        _check(kb.unblock_task(conn, tid), f"could not unblock {tid} (not blocked or unknown)")
+        from uuid import uuid4
+        from hermes_cli.kanban_db_task_state import unblock_task_transition
+
+        outcome = unblock_task_transition(
+            conn, tid, actor_scope="kanban-tool", operation_id=f"kanban-tool:unblock:{uuid4().hex}"
+        )
+        if outcome.refusal == "block_identity_unknown":
+            _check(False, f"cannot unblock {tid}: block_identity_unknown; contact the coordinator")
+        _check(outcome.committed, f"could not unblock {tid}: {outcome.refusal}")
         return _ok(task_id=tid, **_fields(kb.get_task(conn, tid), ("status",)))
 
 

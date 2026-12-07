@@ -1074,9 +1074,27 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
     author = _profile_author() if reason else None
     suffix = f": {reason}" if reason else ""
     with kbc.connect_closing() as conn:
-        op = _commented(conn, reason, author, "UNBLOCK", lambda tid: kb.unblock_task(conn, tid))
-        return _bulk_apply(ids, op, lambda tid: f"Unblocked {tid}{suffix}",
-                           lambda tid: f"cannot unblock {tid} (not blocked/scheduled?)")
+        from uuid import uuid4
+        from hermes_cli.kanban_db_task_state import unblock_task_transition
+
+        refusals = {}
+
+        def unblock_one(tid):
+            outcome = unblock_task_transition(
+                conn, tid, actor_scope="kanban-cli", operation_id=f"cli-unblock:{uuid4().hex}"
+            )
+            if outcome.committed and reason:
+                kb.add_comment(conn, tid, author, f"UNBLOCK: {reason}")
+            refusals[tid] = outcome.refusal
+            return outcome.committed
+
+        def failure(tid):
+            refusal = refusals[tid]
+            if refusal == "block_identity_unknown":
+                return f"cannot unblock {tid}: block_identity_unknown; contact the coordinator"
+            return f"cannot unblock {tid}: {refusal}"
+
+        return _bulk_apply(ids, unblock_one, lambda tid: f"Unblocked {tid}{suffix}", failure)
 
 
 def _cmd_request_review(args: argparse.Namespace) -> int:

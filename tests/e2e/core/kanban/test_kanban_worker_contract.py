@@ -71,6 +71,16 @@ def _artifact_location(board: Board, tid: str, where: str) -> Path:
             "outside": board.hermes_home / "scripts" / f"{tid}-deliverable.md"}[where]
 
 
+def _respond_to_completion(last: dict, blocked: dict[str, bool]):
+    # A refused completion is answered the way a careful worker would: park the card.
+    if '"error"' in str(last.get("content")) and not blocked.get("sent"):
+        blocked["sent"] = True
+        return ToolCall("kanban_block", {"reason": "artifact could not be delivered",
+                                        "kind": "needs_input",
+                                        "subject": "operator/artifact-delivery"})
+    return Text("delivered")
+
+
 @pytest.mark.parametrize("where", ["inside", "outside"])
 def test_declared_artifact_is_attached_or_reported(tmp_path, where: str) -> None:
     board_ref: dict[str, Board] = {}
@@ -80,11 +90,7 @@ def test_declared_artifact_is_attached_or_reported(tmp_path, where: str) -> None
     def responder(rec: dict):
         last = rec["body"]["messages"][-1]
         if last.get("role") == "tool":
-            # A refused completion is answered the way a careful worker would: park the card.
-            if '"error"' in str(last.get("content")) and not blocked.get("sent"):
-                blocked["sent"] = True
-                return ToolCall("kanban_block", {"reason": "artifact could not be delivered"})
-            return Text("delivered")
+            return _respond_to_completion(last, blocked)
         tid = _task_id(rec)
         path = _artifact_location(board_ref["b"], tid, where)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -109,6 +115,46 @@ def test_declared_artifact_is_attached_or_reported(tmp_path, where: str) -> None
             if attached:
                 assert len(attached) == 1 and stored[0].read_text(encoding="utf-8") == payload, attached
                 assert not stored[0].is_relative_to(board.hermes_home / "kanban" / "workspaces"), stored
+        finally:
+            board.kill_workers()
+
+
+def test_missing_artifact_refusal_blocks_with_typed_identity(tmp_path, native_hermes_root) -> None:
+    board_ref: dict[str, Board] = {}
+    blocked: dict[str, bool] = {}
+    root = tmp_path.resolve()
+    home = (root / "home" / ".hermes").resolve()
+    db = (home / "kanban.db").resolve()
+    assert not root.is_relative_to(native_hermes_root)
+    assert home.is_relative_to(root) and not home.is_relative_to(native_hermes_root)
+    assert db.is_relative_to(root) and not db.is_relative_to(native_hermes_root)
+
+    def responder(rec: dict):
+        last = rec["body"]["messages"][-1]
+        if last.get("role") == "tool":
+            return _respond_to_completion(last, blocked)
+        path = _artifact_location(board_ref["b"], _task_id(rec), "inside")
+        assert not path.exists()
+        return ToolCall("kanban_complete", {"summary": "report written", "artifacts": [str(path)]})
+
+    with FakeLLMServer(responder) as srv:
+        board = board_ref["b"] = Board(tmp_path, srv.base_url)
+        try:
+            tid = board.create("missing artifact refusal")
+            _run_one_card(board, tid)
+            assert blocked.get("sent"), board.diag(tid)
+            errors = [str(m.get("content")) for body in srv.main_requests() for m in body["messages"]
+                      if m.get("role") == "tool" and '"error"' in str(m.get("content"))]
+            assert any("could not preserve the declared artifacts" in error and "report.md" in error
+                       for error in errors), board.diag(tid)
+            _assert_visible_refusal(board, srv, tid, _artifact_location(board, tid, "inside"))
+            task = board.task(tid)
+            assert (task["status"], task["block_identity_state"], task["block_kind"]) == (
+                "blocked", "known", "needs_input"), board.diag(tid)
+            assert json.loads(task["block_identity"]) == {
+                "v": 1, "kind": "needs_input", "subject": "operator/artifact-delivery",
+            }, board.diag(tid)
+            assert not board._q("SELECT * FROM task_attachments WHERE task_id = ?", (tid,))
         finally:
             board.kill_workers()
 
