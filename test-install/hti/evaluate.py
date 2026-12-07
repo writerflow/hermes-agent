@@ -251,9 +251,9 @@ def u2(rec: Record, cfg: EvalConfig, mode='deciding') -> Decision:
     """U2 over the runs of quiet-owner outages.
 
     An intended park is excluded only when its park comes from the run's own outage
-    (`park_outage_id == outage_id`). Parks come from stop-and-restart outages, and a run whose
-    own outage is one is already dropped as `not_quiet_owner`, so in a real record no run is
-    excluded as an intended park: a quiet-owner run parked by a later restart is judged by
+    (`park_outage_id == outage_id`). `RunTracker` attributes parks to stop-and-restart outages,
+    and a run whose own outage is one is already dropped as `not_quiet_owner`, so in a record
+    it writes no run is excluded as an intended park: a quiet-owner run parked by a later restart is judged by
     the rules with its park treated as unobserved. In deciding mode a run that would count
     (rule 1, 2 or 3) while its park, or for rule 3 its adoptability, is unobserved goes to
     `unobserved` instead and makes U2 "not decided". Every park is listed in `parks`.

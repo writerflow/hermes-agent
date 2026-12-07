@@ -128,7 +128,8 @@ Control images (`hti-control-u1:v0.23.6`, `hti-control-u2:v0.23.6`) carry `hti.r
 | `outages.jsonl` | `inject.QuietOwner` and `inject.StopRestart` through `observer.JsonlRecord` |
 | `slowdisk.csv` | `slowdisk.ProbeLoop` |
 | `stacks/` (py-spy dumps plus `index.jsonl`) | `stacks.sample` |
-| `runs.jsonl` (one row per finished Kanban run, `hti.runs.RunTracker`), `hits.json`, `watchdog.jsonl` (watchdog kill lines of the test gateway), `window.json` (paused and unpaused time, completed turns, abort reason), `slowdisk.json`, `guard.jsonl` | `hti.window.WindowRun` |
+| `runs.jsonl` (one row per finished Kanban run, `hti.runs.RunTracker`; see below), `hits.json`, `watchdog.jsonl` (watchdog kill lines of the test gateway), `gateway_events.jsonl` (boot-recovery park lines of the test gateway: `kind: boot_park`, `admission_id`, `session_id`, `t`, `line`), `window.json` (paused and unpaused time, completed turns, abort reason, `runs_schema`), `slowdisk.json`, `guard.jsonl` | `hti.window.WindowRun` |
+| `recoveries.jsonl` (one row per seeded API turn: `confirmed` or `unconfirmed` with a reason, the seed epoch and the epoch read) | `hti.recovery.ApiRecoveryObserver` |
 | `decision.json` (per-budget U2 table: budget, eligible n, counted, result, bound) | `decide` |
 
 ## The host binding (`hti.pin`)
@@ -144,7 +145,22 @@ Open points the host tests decide:
 - whether the `hosted_rpc` site (`session.create` over the WebSocket) reaches the hosted-RPC create path the u1 control delays (`test_u1_positive_control_fires`);
 - whether an API-server turn on the pin runs in a managed worker whose control-pipe holder is the owner (`test_owner_found_in_live_container`).
 
-Not built: the `api_turn_recovery` site counts only when the observer confirms a recovery, and no code in `hti` calls `HitCounter.confirm` yet, so a deciding window misses that U1 floor. `runs.jsonl` cannot yet tell an intended park or an adoptable run; both are recorded as false. Tracked separately in WRI-2753, which blocks WRI-2748.
+### Intended parks, adoptability and API-turn recovery (WRI-2753)
+
+`hti.state.StateReader` reads a profile's owner state inside the test gateway container, as the image's user, with SQLite opened `mode=ro`; it refuses any path outside `/opt/data/` and never selects prompt text. At the pin a profile's database is `<profile home>/state.db`.
+
+`runs.jsonl` rows (`runs_schema: 2` in `window.json`) carry `admission_id`, `intended_park`, `park_kind` (`boot` or `shutdown_settle`), `park_outage_id`, `park_evidence`, `adoptable`, `adopt_evidence` and `observed: {park, adopt}`:
+- **boot park:** a `gateway_events.jsonl` line names the run's admission; it is attributed to the `stop_restart` the run was alive at, and unobserved when there is none;
+- **shutdown_settle park:** the admission settled `terminal`/`interrupted` under an older epoch, and the run was alive at the start of a recorded `stop_restart`;
+- a same-epoch `interrupted` is not a park (U2 rule 2 measures it); an older-epoch one with no line and no recorded restart is unobserved;
+- **adoptable:** the run's `admission-worker:<admission>` execution is not terminal and has the current epoch, or another live non-admission-worker execution is on the run's session. A quiet-owner run read after a later `stop_restart` has adoptability unobserved;
+- a row waits up to `PARK_SETTLE_S` (300 s, starting value, re-measured in H1) for its admission to settle; `flush` writes what is left. A failed read lowers `observed`; the row is still written.
+
+`hti decide` refuses to decide U2 on a record without `runs_schema` 2. A run that would count while its park (or, for rule 3, its adoptability) is unobserved goes to `evidence['unobserved']` and U2 is "not decided". U2 excludes a run as an intended park only when its park comes from its own outage, which a record written by `RunTracker` does not have (its parks are attributed to `stop_restart` outages, and a run whose own outage is one is already `not_quiet_owner`), so parks are reported in `evidence['parks']` with what happened to the card later, not excluded. A quiet-owner run parked by a later restart is judged with its park unobserved.
+
+API-turn recovery: before each `stop_restart` of a deciding window, `hti.recovery.ApiRecoverySeeder` creates 2 sessions `hti-rec-<run>-<n>` on the root profile, posts a head turn on the slow fake model and 2 follower turns on each, and records the followers still `queued` with the epoch. `ApiRecoveryObserver` confirms a follower (one `api_turn_recovery` hit) only when the restarted owner ran it under a newer epoch; anything else is recorded unconfirmed with a reason (fenced unknown, paused behind an unknown head, still queued after 600 s, ran under the seed epoch or cancelled, row missing). The counts are starting values: 8 restarts in 72 h give 32 seeded followers on paper, so the floor of 20 needs a yield of at least 0.625.
+
+Not yet run on the host: whether the pin queues and recovers such followers after a restart, how long a park takes to settle, and whether the state reader can read each profile's database read-only in the container. These are WRI-2753 Task H1, which runs first in WRI-2748 if it has not run before.
 
 ## U2 per budget (D-2)
 

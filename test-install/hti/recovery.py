@@ -13,8 +13,8 @@ epoch. Every other outcome is recorded unconfirmed with a reason. A failed state
 changes nothing: the expectation stays pending. Every outcome goes to `recoveries.jsonl`.
 
 Threads: `seed` runs on the outage thread and hands its expectations to the observer through
-`expect` (under a lock); `poll` runs on the window loop and is the only caller of the
-counter's `expect_recovery` and `confirm`.
+`expect` (under a lock); `poll` runs on the window loop and is the only caller in `hti` of
+the counter's `expect_recovery` and `confirm`.
 """
 from __future__ import annotations
 

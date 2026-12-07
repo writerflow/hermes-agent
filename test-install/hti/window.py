@@ -5,8 +5,8 @@
 - a `Scheduler` runs due jobs about once a second: the loop sleeps `tick_s` (1 s) after
   each pass, so a slow job delays the next pass. Driver ticks, planned outages and the
   slow-disk load are pausable jobs; the disk-latency probe, the run tracker, the test
-  gateway's watchdog lines and stack samples are observation jobs that the scheduler
-  still runs while paused;
+  gateway's log tail (watchdog and park lines), stack samples and extra jobs such as the
+  API-recovery observer are observation jobs that the scheduler still runs while paused;
 - the liveness probe runs on its own thread, one sample per `liveness_every_s`, and each
   driver tick runs on its own thread (one at a time per driver; a tick due while the last
   one still runs is skipped and counted in `window.json`), so a driver that blocks does
@@ -24,7 +24,8 @@
 
 Record files written here (under `<root>/<run-id>/record/`): `liveness.csv`,
 `outages.jsonl` (each row gets an `id`), `slowdisk.csv`, `runs.jsonl`, `hits.json`,
-`watchdog.jsonl`, `stacks/`, `guard.jsonl`, `window.json` and `slowdisk.json`.
+`watchdog.jsonl`, `gateway_events.jsonl`, `stacks/`, `guard.jsonl`, `window.json`
+(with `runs_schema`) and `slowdisk.json`; the deciding plan's observer adds `recoveries.jsonl`.
 `completed_turns` in `window.json` counts completed Kanban runs plus acknowledged
 API-server turns.
 """

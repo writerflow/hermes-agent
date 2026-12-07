@@ -11,8 +11,22 @@ Attribution rules (starting rules, checked on the host by the U2 positive contro
 - the exit reason is the run's `error`, else the last worker-log line that names a reason
   string of the pin's reason map, else the last log line;
 - outcome `blocked` counts as booked to failures (the worker booked its own failure; U3
-  evidence, excluded from U2). Intended parks and adoptability are not observable from
-  these inputs yet; both stay false and the README lists that limit.
+  evidence, excluded from U2).
+
+Intended parks and adoptability (WRI-2753) come from the owner's state, read through the
+`state` callable (`hti.state.StateReader.read`) for the run's `owner_admitted` database and
+request id, and from boot-recovery park lines in `gateway_events.jsonl`:
+- boot park: a line names the run's admission; `park_outage_id` is the `stop_restart` the
+  run was alive at (`started_at <= t` and `ended_at` is None or `>= t`), else unobserved;
+- shutdown_settle park: the admission is `terminal`/`interrupted` under an older epoch and
+  the run was alive at the start of a recorded `stop_restart`;
+- same-epoch `interrupted` is not a park; an older-epoch one with no line and no recorded
+  restart, an `unknown` admission, a missing row or a failed read is unobserved;
+- adoptable: the `admission-worker:<admission>` execution is not terminal and has the
+  current epoch (the pin refuses an older one, `stale_epoch`), or another live
+  non-admission-worker execution is on the run's session. A quiet-owner run read after a
+  later `stop_restart` has adoptability unobserved.
+An ended run is written once its admission is terminal or `park_settle_s` after it ended.
 A run still running when the window ends is written by `flush` with outcome `running`;
 it is lost after 15 minutes when the owner returned more than 15 minutes earlier.
 """
