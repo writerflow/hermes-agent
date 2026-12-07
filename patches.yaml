@@ -8,4 +8,10 @@ pin:
   decided_by: Seth
   decided_on: 2026-12-05
   reference: "Hermes card t_a75c4e7d, comment 2026-12-05 16:19 (Seth: 'yes, send Adrian the pin answer')"
-prs: []
+prs:
+  - number: 165685
+    reviewed_head: 06f59a6ddeb07e4f2a6351eba8974b84d345a96d
+    note: "U3, WRI-2707: a planned gateway restart does not spend a card's failure budget. Review record 2026-12-06-Review-WRI-2707-code (round 2 PASS WITH ADVISORIES at this head)"
+  - number: 165096
+    reviewed_head: 07349893b24be30ce7a219a8a2c94474f2eec65a
+    note: "U4, WRI-2708: a probe home in a real root's cache or workspace tree keeps its own board. Review record 2026-12-06-Plan-WRI-2708-u4-probe-board-isolation-code-review-record (PASS at this head)"

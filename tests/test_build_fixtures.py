@@ -58,4 +58,8 @@ def test_repo_patches_yaml_is_valid():
     assert plist.pin.tag == "v0.23.6"
     assert plist.pin.commit == "a6d60eda2aa6d0bf59189a79647ca8e35600a141"
     assert plist.pin.decided_by == "Seth"
-    assert plist.prs == ()
+    # U3 (WRI-2707) then U4 (WRI-2708), each at the head that passed our internal review.
+    assert [(e.number, e.reviewed_head) for e in plist.prs] == [
+        (165685, "06f59a6ddeb07e4f2a6351eba8974b84d345a96d"),
+        (165096, "07349893b24be30ce7a219a8a2c94474f2eec65a"),
+    ]
