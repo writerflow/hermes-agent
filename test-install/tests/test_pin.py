@@ -358,3 +358,28 @@ def test_kanban_snapshots_survive_a_driver_thread_creating_cards():
     assert [s['task_id'] for s in snaps] == ['t_1']
     assert made['n'] == 1 and 't_new1' in sub.cards
     assert sub.in_flight() == [('t_1:1', 'a')]
+
+
+# ---------- WRI-2753: owner admission of each Kanban run ----------
+
+def test_kanban_snapshots_carry_the_owner_admission_of_each_run():
+    """Each snapshot carries its run's last `owner_admitted` event (pin hermes_cli/kanban.py show --json)."""
+    req = 'kanban:["hti-R","t1",2]'
+    show = {'task': {'id': 't1', 'status': 'running'}, 'runs': [
+        {'id': 1, 'profile': 'a', 'status': 'failed', 'outcome': 'completed', 'error': None,
+         'started_at': 100, 'ended_at': 200},
+        {'id': 2, 'profile': 'a', 'status': 'running', 'outcome': None, 'error': None,
+         'started_at': 210, 'ended_at': None}],
+        'events': [
+            {'kind': 'claimed', 'payload': {}, 'created_at': 205, 'run_id': 2},
+            {'kind': 'owner_admitted', 'payload': {'db': '/opt/data/old.db', 'session_id': 's0',
+                                                   'request_id': 'x'}, 'created_at': 206, 'run_id': 2},
+            {'kind': 'owner_admitted', 'payload': json.dumps({'db': '/opt/data/state.db', 'session_id': 's2',
+                                                              'request_id': req, 'pid': 9}),
+             'created_at': 207, 'run_id': 2}]}
+    runner = FakeRunner([(['docker', 'exec'], Result(0, json.dumps(show)))])
+    sub = pin.KanbanSubmitter(DockerCLI(runner), 'R')
+    sub.cards = {'t1': {'card': 'c', 'profile': 'a', 'closed': False}}
+    snaps = {s['run_key']: s for s in sub.snapshots()}
+    assert snaps['t1:1']['owner_admitted'] is None
+    assert snaps['t1:2']['owner_admitted'] == {'db': '/opt/data/state.db', 'session_id': 's2', 'request_id': req}

@@ -44,10 +44,19 @@ def _reason_from_log(lines):
     return lines[-1].strip() if lines else None
 
 
+def _alive_at(snap, t) -> bool:
+    """The run was alive at time t: started at or before it and not ended before it."""
+    start, end = snap.get('started_at'), snap.get('ended_at')
+    return start is not None and start <= t and (end is None or end >= t)
+
+
 class RunTracker:
-    def __init__(self, path, outages_path, side_effects=None, clock=time.time, lost_after_s=LOST_AFTER_S):
+    def __init__(self, path, outages_path, side_effects=None, clock=time.time, lost_after_s=LOST_AFTER_S,
+                 state=None, events_path=None):
         self.path = Path(path)
         self.outages_path = Path(outages_path)
+        self.state = state
+        self.events_path = Path(events_path) if events_path else None
         self.side_effects = Path(side_effects) if side_effects else None
         self.clock = clock
         self.lost_after_s = lost_after_s
@@ -65,6 +74,26 @@ class RunTracker:
                 out.append(parts[1])
         return out
 
+    def _park(self, snap, outages):
+        owner = snap.get('owner_admitted')
+        out = {'admission_id': None, 'intended_park': False, 'park_kind': None, 'park_outage_id': None,
+               'park_evidence': None}
+        if not owner or self.state is None:
+            return out
+        got = self.state(owner.get('db'), request_id=owner.get('request_id'),
+                         session_ids=[owner.get('session_id')] if owner.get('session_id') else [])
+        adm = next(iter(got.get('admissions') or []), None)
+        if adm is None:
+            return out
+        aid = out['admission_id'] = adm['admission_id']
+        line = next((e for e in _read_jsonl(self.events_path) if e.get('kind') == 'boot_park'
+                     and e.get('admission_id') == aid), None) if self.events_path else None
+        if line is not None:
+            restarts = [o for o in outages if o.get('kind') == 'stop_restart' and _alive_at(snap, o['start'])]
+            out.update(intended_park=True, park_kind='boot', park_evidence=line['line'],
+                       park_outage_id=restarts[-1]['id'] if restarts else None)
+        return out
+
     def _row(self, snap, outages, final):
         start, end = snap.get('started_at'), snap.get('ended_at')
         outage = None
@@ -76,12 +105,14 @@ class RunTracker:
         alive_back = bool(outage) and (end is None or end >= outage['end'])
         lost = bool(final and outage and end is None and outcome != 'completed'
                     and self.clock() - outage['end'] > self.lost_after_s)
+        park = self._park(snap, outages)
         return {
             'run_id': snap['run_key'], 'task_id': snap.get('task_id'), 'card': snap.get('card'),
             'profile': snap.get('profile'), 'outage_id': outage['id'] if outage else None,
             'outcome': outcome, 'exit_reason': reason, 'log_context': log[-LOG_CONTEXT_LINES:],
             'worker_alive_at_start': bool(outage), 'alive_at_owner_return': alive_back,
-            'booked_to_failures': outcome == 'blocked', 'intended_park': False, 'adoptable': False,
+            'booked_to_failures': outcome == 'blocked', **park, 'adoptable': False,
+            'observed': {'park': True, 'adopt': False},
             'lost_after_15m': lost, 'call_ids': self._call_ids(snap.get('card')),
             'started_at': start, 'ended_at': end,
         }

@@ -492,3 +492,21 @@ def test_slow_phase_decides_under_the_same_lock_as_stop(tmp_path):
     w._slow_phase()
     w._pending.join(5)
     assert [k for k, _ in loads] == ['start', 'stop']
+
+
+# ---------- WRI-2753: boot-recovery park lines ----------
+
+def test_gateway_park_lines_are_recorded(tmp_path):
+    clock = Clock()
+    w, cfg, _g, _s = _window(tmp_path, clock)
+    log = Path(cfg.root) / 'R' / 'data' / 'logs' / 'gateway.log'
+    log.parent.mkdir()
+    park = ('2026-12-07 INFO gateway.session_unattended_unknown: Lost automation admission adm-1 on session '
+            's-9 settled interrupted (not replayed)')
+    log.write_text('unrelated line\n' + park + '\n')
+    w.run(40.0)
+    rows = [json.loads(x) for x in (_record(cfg) / 'gateway_events.jsonl').read_text().splitlines()]
+    assert len(rows) == 1
+    assert rows[0]['kind'] == 'boot_park' and rows[0]['admission_id'] == 'adm-1'
+    assert rows[0]['session_id'] == 's-9' and rows[0]['line'] == park and 't' in rows[0]
+    assert not (_record(cfg) / 'watchdog.jsonl').exists(), 'a park line is not a watchdog line'

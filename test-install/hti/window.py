@@ -31,6 +31,7 @@ API-server turns.
 from __future__ import annotations
 
 import csv
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -50,6 +51,9 @@ RUNS_EVERY_S = 30.0
 HITS_EVERY_S = 60.0
 WATCHDOG_EVERY_S = 30.0
 STACK_EVERY_S = 60.0
+# The pin's boot recovery logs this at INFO when it settles a lost card attempt
+# (gateway/session_unattended_unknown.py); it names the admission.
+PARK_LINE = re.compile(r'Lost automation admission (\S+) on session (\S+) settled interrupted \(not replayed\)')
 DRIVER_JOIN_S = 10.0                # at the end, wait this long for a running driver tick or liveness sample
 
 
@@ -281,12 +285,14 @@ class WindowRun:
         self._outage_thread.start()
 
     def _runs(self):
+        self._log_tail()       # park lines first, so a row written now can see the line naming its admission
         self.tracker.update(self.runs_source())
 
     def _hits(self):
         observer.write_json(self.record / 'hits.json', self.counter.snapshot())
 
-    def _watchdog(self):
+    def _log_tail(self):
+        """Watchdog kill lines to watchdog.jsonl and boot-recovery park lines to gateway_events.jsonl."""
         log = self.data / 'logs' / 'gateway.log'
         if not log.exists():
             return
@@ -297,6 +303,11 @@ class WindowRun:
         for line in data.decode('utf-8', 'replace').splitlines():
             if KILL_LINE.search(line):
                 observer.append_jsonl(self.record / 'watchdog.jsonl', {'t': self.clock(), 'line': line.strip()})
+            m = PARK_LINE.search(line)
+            if m:
+                observer.append_jsonl(self.record / 'gateway_events.jsonl', {
+                    'kind': 'boot_park', 'admission_id': m.group(1), 'session_id': m.group(2),
+                    't': self.clock(), 'line': line.strip()})
 
     def _stack(self):
         text, start, end, nonblocking = self.stack_sampler()
@@ -322,7 +333,7 @@ class WindowRun:
         if self.runs_source is not None:
             s.every('runs', RUNS_EVERY_S, self._runs, pausable=False)
         s.every('hits', HITS_EVERY_S, self._hits, start_at=HITS_EVERY_S, pausable=False)
-        s.every('watchdog', WATCHDOG_EVERY_S, self._watchdog, pausable=False)
+        s.every('log-tail', WATCHDOG_EVERY_S, self._log_tail, pausable=False)
         if self.stack_sampler is not None:
             s.every('stacks', self.stack_every_s, self._stack, pausable=False)
         for name, period, fn in self.extra_jobs:

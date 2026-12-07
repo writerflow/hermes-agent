@@ -184,6 +184,28 @@ def board_slug(run_id) -> str:
     return 'hti-' + re.sub(r'[^A-Za-z0-9-]', '-', run_id)
 
 
+def owner_admissions(events) -> dict:
+    """run id -> {db, session_id, request_id} of that run's last `owner_admitted` event.
+
+    The pin's `run_task` appends this event before it submits the card attempt's admission
+    (`gateway/session_kanban.py`), so a run without one has no owner admission.
+    """
+    out = {}
+    for ev in events:
+        if ev.get('kind') != 'owner_admitted':
+            continue
+        payload = ev.get('payload')
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except ValueError:
+                continue
+        if not isinstance(payload, dict):
+            continue
+        out[ev.get('run_id')] = {k: payload.get(k) for k in ('db', 'session_id', 'request_id')}
+    return out
+
+
 class KanbanSubmitter:
     """Creates one card per call on the run's own board and reads back the runs of its cards.
 
@@ -241,6 +263,7 @@ class KanbanSubmitter:
             except ValueError:
                 continue
             runs = show.get('runs') or []
+            admitted = owner_admissions(show.get('events') or [])
             log = None
             for r in runs:
                 ended = r.get('ended_at')
@@ -250,7 +273,8 @@ class KanbanSubmitter:
                 snap = {'run_key': f'{task_id}:{r.get("id")}', 'task_id': task_id, 'card': info['card'],
                         'profile': r.get('profile') or info['profile'], 'status': r.get('status'),
                         'outcome': r.get('outcome'), 'error': r.get('error'), 'started_at': r.get('started_at'),
-                        'ended_at': ended, 'log': list(log or []) if failed else []}
+                        'ended_at': ended, 'log': list(log or []) if failed else [],
+                        'owner_admitted': admitted.get(r.get('id'))}
                 snaps.append(snap)
                 if ended is None:
                     running.append((snap['run_key'], snap['profile']))
