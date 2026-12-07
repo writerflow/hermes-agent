@@ -43,6 +43,8 @@ from .guard import KILL_LINE
 from .runcontrol import RunControl
 from .runs import RunTracker
 
+RUNS_SCHEMA = 2                     # runs.jsonl carries observed parks and adoptability (WRI-2753)
+
 LOAD_DEADLINE_SLACK_S = 60          # the load's own deadline: phase end + 60 s (plan Task 9)
 TICK_S = 1.0
 LIVENESS_EVERY_S = 1.0
@@ -122,7 +124,7 @@ class WindowRun:
                  outages=(), make_outage=None, slow_phases=(), loadgen_factory=None, disk_probe=None,
                  runs_source=None, side_effects=None, stack_sampler=None, stack_every_s=STACK_EVERY_S,
                  guard_factory=None, stop_fn=launcher.stop, clock=time.time, sleep=time.sleep,
-                 tick_s=TICK_S, extra_jobs=(), liveness_every_s=LIVENESS_EVERY_S, threads=True):
+                 tick_s=TICK_S, extra_jobs=(), liveness_every_s=LIVENESS_EVERY_S, threads=True, state=None):
         self.cfg, self.run_id, self.docker = cfg, run_id, docker
         self.drivers = list(drivers)                 # [(Driver, period_s)]
         self.counter = counter or HitCounter()
@@ -150,7 +152,8 @@ class WindowRun:
         self.side_effects = Path(side_effects) if side_effects else self.data / 'hti-side-effects.log'
         self.scheduler = Scheduler()
         self.tracker = RunTracker(self.record / 'runs.jsonl', self.record / 'outages.jsonl',
-                                  side_effects=self.side_effects, clock=clock)
+                                  side_effects=self.side_effects, clock=clock, state=state,
+                                  events_path=self.record / 'gateway_events.jsonl')
         self.control = RunControl(self.scheduler, self, self, observer.JsonlRecord(self.record / 'guard.jsonl'),
                                   purge=self._request_purge, teardown=self._request_teardown)
         self._lock = threading.RLock()
@@ -416,6 +419,7 @@ class WindowRun:
             'purge_requested': self._purge_requested, 'outages_started': self._outage_n,
             'driver_ticks_skipped': dict(self._driver_skips),
             'outages_skipped': self._skipped, 'scheduler_errors': list(self.scheduler.errors),
+            'runs_schema': RUNS_SCHEMA,
         })
 
     def _write_slowdisk(self):
@@ -450,18 +454,26 @@ QUIET_FIRST_S = 1800.0
 STOP_RESTART_EVERY_S = 8 * 3600.0
 
 
-def deciding_plan(run, window_s, stacks=True) -> dict:
+def deciding_plan(run, window_s, stacks=True, state=None) -> dict:
     """WindowRun keyword arguments for a deciding window on a PinRun `run`.
 
     Quiet-owner outages rotate 10/60/150 s once an hour (72 in 72 h, so each worker-ending
     budget sees at least 20 shorter outages); a stop-and-restart outage every 8 h, between
     them; slow-disk blocks per `slowdisk.phase_schedule`.
-    Not covered: the `api_turn_recovery` site counts only on observer confirmation of a
-    recovery, which this plan does not produce, so U1's floor for it stays unmet.
+
+    API-turn recovery (WRI-2753): every stop-and-restart outage is wrapped in a
+    `recovery.RecoveryRestart` that seeds queued API turns on the root profile first, and an
+    observation job confirms the ones the restarted owner runs. With the starting values that
+    is 8 restarts x 2 sessions x 2 followers = 32 seeded turns in 72 h on paper; the floor of
+    20 needs a yield of at least 0.625, which is unproven until the host check (Task H1).
+    Quiet-owner outages are not seeded. One `state.StateReader` (or `state`, for tests)
+    serves the run tracker and the recovery observer.
     """
-    from . import inject, pin
+    from . import inject, pin, recovery
     from .drivers import Driver
+    from .state import StateReader
     counter = HitCounter()
+    reader = state or StateReader(run.docker, run.run_id)
     named = [p for p in run.profiles if p != 'root'] or list(run.profiles)
     key = lambda: run.api_key  # noqa: E731
     clients = {
@@ -475,6 +487,10 @@ def deciding_plan(run, window_s, stacks=True) -> dict:
                        counter), period) for site, (period, n) in DECIDING_RATES.items()]
     sub, cron = clients['kanban_card'], clients['cron_submit']
     marker = Path(run.data).parent / 'owner-stopped.json'
+    record = Path(run.data).parent / 'record'
+    observer_ = recovery.ApiRecoveryObserver(reader, counter, record / 'recoveries.jsonl')
+    seeder = recovery.ApiRecoverySeeder(run.docker, run.run_id, key, list(run.profiles)[:1], reader, counter,
+                                        observer=observer_)
     outages, i, t = [], 0, QUIET_FIRST_S
     while t + max(QUIET_ROTATION_S) < window_s:
         outages.append(OutageSpec(t, 'quiet_owner', QUIET_ROTATION_S[i % len(QUIET_ROTATION_S)]))
@@ -488,7 +504,8 @@ def deciding_plan(run, window_s, stacks=True) -> dict:
 
     def make_outage(spec, record):
         if spec.kind == 'stop_restart':
-            return inject.StopRestart(run.docker, run.container, run.owner_pid, record)
+            return recovery.RecoveryRestart(inject.StopRestart(run.docker, run.container, run.owner_pid, record),
+                                            seeder)
         return inject.QuietOwner(run.docker, run.container, run.owner_pid, record, marker,
                                  ready=lambda: inject.gate_ready(sub.in_flight()))
 
@@ -502,7 +519,8 @@ def deciding_plan(run, window_s, stacks=True) -> dict:
         loadgen_factory=lambda deadline: slowdisk.LoadGen(run.docker, run.container, deadline, run.data),
         disk_probe=lambda: slowdisk.run_probe_in(run.docker, run.container),
         runs_source=sub.snapshots, stack_sampler=run.stack_sampler() if stacks else None,
-        stack_every_s=STACK_EVERY_S, extra_jobs=[('cron-deliveries', 300.0, cron_deliveries)],
+        stack_every_s=STACK_EVERY_S, state=reader,
+        extra_jobs=[('cron-deliveries', 300.0, cron_deliveries), ('api-recovery', 30.0, observer_.poll)],
     )
 
 

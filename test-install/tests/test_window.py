@@ -339,6 +339,14 @@ def test_deciding_plan_meets_the_trd_floors_on_paper():
     assert all(b - a >= 3600 for a, b in plan['slow_phases'])
     assert plan['stack_sampler'] is not None and plan['runs_source'] is not None
     assert any(name == 'cron-deliveries' for name, _p, _f in plan['extra_jobs'])
+    # api_turn_recovery (WRI-2753): on paper; H1 measures the yield. Seeding at every restart with a yield
+    # of 1.0 gives restarts x sessions x followers; the floor of 20 then needs a yield of at least 20 / that.
+    from hti import recovery
+    restarts = sum(1 for o in plan['outages'] if o.kind == 'stop_restart')
+    seeded = restarts * recovery.RECOVERY_SESSIONS_PER_RESTART * recovery.RECOVERY_FOLLOWERS * 1.0
+    assert restarts == 8 and seeded >= 20
+    assert any(name == 'api-recovery' for name, _p, _f in plan['extra_jobs'])
+    assert plan['state'] is not None
 
 
 def test_deciding_plan_outages_never_overlap_and_end_inside_the_window():
@@ -510,3 +518,93 @@ def test_gateway_park_lines_are_recorded(tmp_path):
     assert rows[0]['kind'] == 'boot_park' and rows[0]['admission_id'] == 'adm-1'
     assert rows[0]['session_id'] == 's-9' and rows[0]['line'] == park and 't' in rows[0]
     assert not (_record(cfg) / 'watchdog.jsonl').exists(), 'a park line is not a watchdog line'
+
+
+# ---------- WRI-2753: API-turn recovery in the deciding window ----------
+
+class _RecDocker:
+    """Answers the restart's kill; everything else succeeds with no output."""
+
+    def __init__(self):
+        self.kills = []
+
+    def exec(self, container, argv, **kw):
+        from types import SimpleNamespace
+        if argv[:1] == ['kill']:
+            self.kills.append(argv)
+        return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+
+class _RecState:
+    """Per seeded session: a head and two followers. Before the restart's SIGTERM the epoch is 3, the head
+    started and the followers queued; after it the epoch is 4 and the followers ran under epoch 4."""
+
+    def __init__(self, docker):
+        self.docker = docker
+
+    def __call__(self, db, *, request_id=None, session_ids=(), payload_like=None, principal_id=None):
+        restarted = bool(self.docker.kills)
+        rows = []
+        for sid in session_ids:
+            rows.append({'admission_id': f'h-{sid}', 'target_session_id': sid, 'text': 'head',
+                         'status': 'terminal' if restarted else 'started', 'owner_epoch': 3})
+            for j in (1, 2):
+                rows.append({'admission_id': f'f{j}-{sid}', 'target_session_id': sid, 'text': 'follower',
+                             'status': 'terminal' if restarted else 'queued', 'owner_epoch': 4 if restarted else None})
+        if payload_like is not None:
+            rows = [r for r in rows if r['text'] in payload_like]
+        return {'epoch': 4 if restarted else 3, 'workers': [], 'error': None,
+                'admissions': [{'request_id': 'r', 'principal_id': 'api', 'outcome': None, 'generation': 1,
+                                **{k: v for k, v in r.items() if k != 'text'}} for r in rows]}
+
+
+def test_deciding_plan_wires_api_turn_recovery_confirmation(tmp_path, monkeypatch):
+    import time as _time
+    from hti import pin, recovery
+    monkeypatch.setattr(pin, 'http_call', lambda docker, driver, url, key=None, body=None, timeout=60: (200, {}))
+    cfg = _cfg(tmp_path)
+    docker = _RecDocker()
+
+    class Run(_PlanRun):
+        pass
+    run = Run()
+    run.docker = docker
+    run.data = Path(cfg.root) / 'R' / 'data'
+    plan = window.deciding_plan(run, 72 * 3600, stacks=False, state=_RecState(docker))
+    # only restart specs are wrapped: seeding never rides a quiet-owner outage
+    rec = window._OutageRecord(tmp_path / 'o.jsonl', 'o1')
+    assert isinstance(plan['make_outage'](OutageSpec(1.0, 'stop_restart'), rec), recovery.RecoveryRestart)
+    assert not isinstance(plan['make_outage'](OutageSpec(1.0, 'quiet_owner', 10.0), rec), recovery.RecoveryRestart)
+    clock = Clock()
+
+    def sleep(s):                     # fake time for the loop; a little real time for the outage thread
+        clock.sleep(s)
+        _time.sleep(0.005)
+    plan.update(drivers=[], outages=[OutageSpec(5.0, 'stop_restart')], slow_phases=[], disk_probe=None,
+                stack_sampler=None, liveness_probe=lambda: True, runs_source=lambda: [],
+                extra_jobs=[j for j in plan['extra_jobs'] if j[0] == 'api-recovery'])
+    w = WindowRun(cfg, 'R', docker=docker, guard_factory=lambda on_event: FakeGuard(on_event),
+                  stop_fn=lambda *a, **k: None, clock=clock, sleep=sleep, threads=False, **plan)
+    w.run(120.0)
+    rec_dir = _record(cfg)
+    assert len(docker.kills) == 1
+    hits = json.loads((rec_dir / 'hits.json').read_text())
+    # starting values: 2 sessions x 2 followers on the root profile
+    assert hits['counts'].get('api_turn_recovery') == 4
+    rows = [json.loads(x) for x in (rec_dir / 'recoveries.jsonl').read_text().splitlines()]
+    assert [r['result'] for r in rows] == ['confirmed'] * 4
+    assert sorted(r['admission_id'] for r in rows) == ['f1-hti-rec-R-1', 'f1-hti-rec-R-2', 'f2-hti-rec-R-1',
+                                                       'f2-hti-rec-R-2']
+    assert json.loads((rec_dir / 'window.json').read_text())['runs_schema'] == 2
+    outages = [json.loads(x) for x in (rec_dir / 'outages.jsonl').read_text().splitlines()]
+    assert [o['kind'] for o in outages] == ['stop_restart'] and outages[0]['id'] == 'o1'
+
+
+def test_runs_job_passes_state_and_events_to_the_tracker(tmp_path):
+    clock = Clock()
+
+    def state(db, **kw):
+        return {'epoch': 1, 'admissions': [], 'workers': [], 'error': None}
+    w, cfg, _g, _s = _window(tmp_path, clock, state=state)
+    assert w.tracker.state is state
+    assert w.tracker.events_path == _record(cfg) / 'gateway_events.jsonl'
