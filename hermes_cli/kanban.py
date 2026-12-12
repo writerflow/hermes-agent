@@ -212,10 +212,11 @@ def _run_kanban(args, action):
             return _cmd_repair(args)
         # init_db is idempotent (one sqlite_master SELECT when tables exist) and prevents
         # "no such table: tasks" on first use from a fresh HERMES_HOME.
-        try:
-            kb.init_db()
-        except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
-            return _command_error(args, exc, "kanban: could not initialize database")
+        if action != "guarded-complete":
+            try:
+                kb.init_db()
+            except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+                return _command_error(args, exc, "kanban: could not initialize database")
 
         handler = _HANDLERS.get(action)
         if not handler:

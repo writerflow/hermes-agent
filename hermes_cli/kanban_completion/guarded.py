@@ -13,6 +13,10 @@ from hermes_cli.kanban_completion.transition import _after_completion, _write_co
 _REVISION_BYTES = 1024 * 1024
 
 
+class CompletionUncertain(RuntimeError):
+    """The caller must reconcile the durable receipt before another attempt."""
+
+
 def _refuse(code: str) -> NoReturn:
     raise waits.WaitRefused("Guarded completion refused", {"version": 1, "error": code})
 
@@ -51,25 +55,31 @@ def complete(conn, args):
 
     card = args.task_id
     receipt = dict(version=1, attempt=args.attempt, revision=args.revision, wait_token=args.expect)
-    with waits.writer(conn):
-        task = kb.get_task(conn, card)
-        if (not task or task.status != "ready" or task.tenant != args.tenant
-                or task.assignee != "conveyor" or task.claim_lock is not None
-                or task.current_run_id is not None):
-            _refuse("stale")
-        if task.completion_contract not in (None, "", "local-only"):
-            _refuse("denied")
-        before = waits.evidence(conn, card)
-        if args.expect != before["token"] or args.revision != _revision(conn, card, task.title or "", task.body or ""):
-            _refuse("stale")
-        if before["verdict"] != "clear" or before["request"] is not None or not kb._parents_satisfied(conn, card):
-            _refuse("denied")
-        applied, run_id = _write_completion_locked(
-            conn, card, now=int(time.time()), result=None, handoff_summary=args.summary,
-            summary=args.summary, metadata=None, verified_cards=[], guarded_receipt=receipt,
-        )
-        if not applied:
-            _refuse("stale")
-    _after_completion(conn, card, run_id, summary=args.summary, result=None, verified_cards=[],
-                         handoff_summary=args.summary, fire_lifecycle_hook=True)
+    applied = False
+    try:
+        with waits.writer(conn):
+            task = kb.get_task(conn, card)
+            if (not task or task.status != "ready" or task.tenant != args.tenant
+                    or task.assignee != "conveyor" or task.claim_lock is not None
+                    or task.current_run_id is not None):
+                _refuse("stale")
+            if task.goal_mode or task.completion_contract not in (None, "", "local-only"):
+                _refuse("denied")
+            before = waits.evidence(conn, card)
+            if args.expect != before["token"] or args.revision != _revision(conn, card, task.title or "", task.body or ""):
+                _refuse("stale")
+            if before["verdict"] != "clear" or before["request"] is not None or not kb._parents_satisfied(conn, card):
+                _refuse("denied")
+            applied, run_id = _write_completion_locked(
+                conn, card, now=int(time.time()), result=None, handoff_summary=args.summary,
+                summary=args.summary, metadata=None, verified_cards=[], guarded_receipt=receipt,
+            )
+            if not applied:
+                _refuse("stale")
+        _after_completion(conn, card, run_id, summary=args.summary, result=None, verified_cards=[],
+                             handoff_summary=args.summary, fire_lifecycle_hook=True)
+    except Exception as exc:
+        if applied:
+            raise CompletionUncertain from exc
+        raise
     return dict(version=1, board=before["board"], card=card, guarded_completion=receipt)

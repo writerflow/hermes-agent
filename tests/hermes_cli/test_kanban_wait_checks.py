@@ -1023,7 +1023,9 @@ def test_schedule_proves_run_only_when_the_caller_supplies_its_run(board, capsys
     [park] = [event for event in kb.list_events(conn, card) if event.kind == "scheduled"]
     assert park.run_id == claim.current_run_id
     if worker:
-        assert park.payload["verified_run"] == claim.current_run_id
+        root = Path(__file__).resolve().parents[1] / "fixtures/kanban/guarded-completion/v1"
+        expected = json.loads((root / "example.json").read_bytes())["verified_worker_park"]
+        assert {"kind": park.kind, "run_id": park.run_id, "payload": park.payload} == expected
     else:
         assert "verified_run" not in park.payload
 
@@ -1039,7 +1041,7 @@ def test_guarded_completion_refuses_a_worker_invocation(board, capsys, monkeypat
     assert snapshot(board) == before
 
 
-def test_guarded_completion_uses_the_shared_revision_bytes(board, capsys):
+def test_guarded_completion_uses_the_shared_revision_bytes(board, capsys, monkeypatch):
     conn, _ = board
     root = Path(__file__).resolve().parents[1] / "fixtures/kanban/guarded-completion/v1"
     preimage = (root / "revision-preimage.json").read_bytes()
@@ -1047,6 +1049,7 @@ def test_guarded_completion_uses_the_shared_revision_bytes(board, capsys):
     fixture = json.loads((root / "example.json").read_bytes())
     assert hashlib.sha256(preimage).hexdigest() == fixture["revision"]
     assert projection["comments"][0][2] == projection["comments"][1][2]
+    monkeypatch.setattr(kb, "_new_task_id", lambda: fixture["card"])
     task = kb.create_task(conn, tenant=fixture["tenant"], assignee=fixture["holder"],
                           title=projection["title"], body=projection["body"])
     with kbc.write_txn(conn):
@@ -1056,7 +1059,9 @@ def test_guarded_completion_uses_the_shared_revision_bytes(board, capsys):
     assert command("guarded-complete", task, "--expect", token, "--tenant", fixture["tenant"],
                    "--revision", fixture["revision"], "--attempt", fixture["attempt"],
                    "--summary", fixture["summary"], "--json") == 0
-    assert json.loads(capsys.readouterr().out)["guarded_completion"]["revision"] == fixture["revision"]
+    assert json.loads(capsys.readouterr().out) == fixture["success"]
+    [event] = [event for event in kb.list_events(conn, task) if event.kind == "completed"]
+    assert {"kind": event.kind, "payload": event.payload} == fixture["completed_event"]
 
 
 @pytest.mark.parametrize("change", ["claim", "unsatisfied-parent", "oversize"])
@@ -1099,4 +1104,118 @@ def test_guarded_completion_refuses_while_another_writer_holds_the_board(board, 
         monkeypatch.setattr(kb, "write_txn", short_transaction)
         assert command(*args) == 1
         assert json.loads(capsys.readouterr().out) == {"version": 1, "error": "busy"}
+    assert snapshot(board) == before
+
+
+def test_guarded_completion_preserves_goal_judge_gate(board, capsys):
+    conn, _ = board
+    card = kb.create_task(conn, title="Goal", tenant="conveyor", assignee="conveyor", goal_mode=True)
+    args, _, _ = guarded_completion_request(conn, card, capsys)
+    before = snapshot(board)
+    assert command(*args) == 1
+    assert json.loads(capsys.readouterr().out) == {"version": 1, "error": "denied"}
+    assert snapshot(board) == before
+
+
+def test_guarded_completion_reports_uncertainty_after_commit(board, capsys, monkeypatch):
+    from hermes_cli.kanban_completion import guarded
+
+    conn, _ = board
+    card = kb.create_task(conn, title="Card", tenant="conveyor", assignee="conveyor")
+    args, receipt, _ = guarded_completion_request(conn, card, capsys)
+
+    def fail_after_commit(*args, **kwargs):
+        raise PermissionError("post-commit cleanup unavailable")
+
+    monkeypatch.setattr(guarded, "_after_completion", fail_after_commit)
+    assert command(*args) != 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "check the completion receipt" in captured.err
+    assert command("show", card, "--json") == 0
+    observed = json.loads(capsys.readouterr().out)
+    assert observed["task"]["status"] == "done"
+    [event] = [event for event in observed["events"] if event["kind"] == "completed"]
+    assert event["payload"]["guarded_completion"] == receipt
+
+
+def test_guarded_completion_does_not_initialize_missing_board(tmp_path, monkeypatch, capsys):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    path = kb.kanban_db_path()
+    assert path.is_relative_to(home)
+    attempt = "a" * 32
+    assert command("guarded-complete", "t_0123456789abcdef", "--expect", "a" * 64,
+                   "--revision", "b" * 64, "--attempt", attempt, "--tenant", "conveyor",
+                   "--summary", f"conveyor-finish {attempt} OPS-593 done", "--json") != 0
+    assert json.loads(capsys.readouterr().out)["error"] == "internal"
+    assert not path.exists()
+
+
+def test_guarded_completion_serializes_a_competing_writer_and_exposes_committed_receipt(
+    board, capsys, monkeypatch,
+):
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+    from threading import Event
+
+    from hermes_cli.kanban_completion import guarded
+
+    conn, _ = board
+    card = kb.create_task(conn, title="Card", tenant="conveyor", assignee="conveyor")
+    args, receipt, _ = guarded_completion_request(conn, card, capsys)
+    written, attempting = Event(), Event()
+    complete_locked = guarded._write_completion_locked
+    observed = []
+
+    def checkpoint(*args, **kwargs):
+        result = complete_locked(*args, **kwargs)
+        written.set()
+        assert attempting.wait(timeout=10)
+        return result
+
+    def competing_writer():
+        assert written.wait(timeout=10)
+        with kbc.connect_initialized_board() as other:
+            attempting.set()
+            with kbc.write_txn(other):
+                return other.execute("UPDATE tasks SET status = 'blocked' WHERE id = ? AND status = 'ready'",
+                                     (card,)).rowcount
+
+    def read_committed_hook(kind, *_args, **_kwargs):
+        if kind == "kanban_task_completed":
+            path = kb.kanban_db_path()
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as observer:
+                status = observer.execute("SELECT status FROM tasks WHERE id=?", (card,)).fetchone()[0]
+                payload = observer.execute(
+                    "SELECT payload FROM task_events WHERE task_id=? AND kind='completed'", (card,)
+                ).fetchone()[0]
+                observed.append((status, json.loads(payload)["guarded_completion"]))
+
+    monkeypatch.setattr(guarded, "_write_completion_locked", checkpoint)
+    monkeypatch.setattr(kb, "_fire_task_hook", read_committed_hook)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        competing = executor.submit(competing_writer)
+        assert command(*args) == 0
+        assert competing.result(timeout=10) == 0
+    assert observed == [("done", receipt)]
+
+
+def test_guarded_completion_refuses_a_carried_decision(board, capsys):
+    conn, _ = board
+    card = kb.create_task(conn, title="Card", tenant="conveyor", assignee="conveyor")
+    assert kb.schedule_task(conn, card, reason="waits_for: adrian/operator")
+    parked = read(card, capsys)
+    assert move(card, parked["token"], owner="conveyor", carry=parked["request"]["park"]) == 0
+    capsys.readouterr()
+    assert kb.get_task(conn, card).status == "ready"
+    args, _, _ = guarded_completion_request(conn, card, capsys)
+    before = snapshot(board)
+    assert command(*args) == 1
+    root = Path(__file__).resolve().parents[1] / "fixtures/kanban/guarded-completion/v1"
+    expected = json.loads((root / "example.json").read_bytes())["active_decision_refusal"]
+    assert json.loads(capsys.readouterr().out) == expected
     assert snapshot(board) == before

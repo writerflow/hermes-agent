@@ -87,7 +87,7 @@ def _init_guard():
         _INIT_LOCK.release()
 
 
-def _sqlite_connect(path: Path) -> sqlite3.Connection:
+def _sqlite_connect(path: Path, *, existing_only: bool = False) -> sqlite3.Connection:
     """Open a Kanban SQLite connection via ``connect_tracked``: while registered,
     byte-level probes of the file are refused because an ``open()``/``close()``
     would cancel this process's POSIX advisory locks (see ``sqlite_safe_read``)."""
@@ -95,7 +95,8 @@ def _sqlite_connect(path: Path) -> sqlite3.Connection:
 
     busy_timeout_ms = max(1, int(1000 * _remaining_seconds(_resolve_busy_timeout_ms() / 1000)))
     conn = connect_tracked(
-        path,
+        path.resolve().as_uri() + "?mode=rw" if existing_only else path,
+        **({"uri": True} if existing_only else {}),
         connect_fn=sqlite3.connect,
         isolation_level=None,
         timeout=busy_timeout_ms / 1000.0,
@@ -680,21 +681,22 @@ def _is_initialized_file(path: Path, resolved: str, conn: sqlite3.Connection) ->
     return identity is not None and identity == _file_identity(path, conn) and _schema_is_present(conn)
 
 
-def _open_configured(path: Path, under_lock) -> tuple[sqlite3.Connection, Any]:
+def _open_configured(path: Path, under_lock, *, existing_only: bool = False) -> tuple[sqlite3.Connection, Any]:
     """Open ``path`` with the kanban PRAGMA set, then run ``under_lock(conn)``.
     WAL activation and ``under_lock`` share the ``_INIT_LOCK`` critical section:
     WAL setup can take an exclusive lock while SQLite creates sidecars for a
     fresh DB, and concurrent gateway startup threads must not race before
     ``_INITIALIZED_PATHS`` is populated. Closed if anything raises."""
-    conn = _sqlite_connect(path)
+    conn = _sqlite_connect(path, existing_only=True) if existing_only else _sqlite_connect(path)
     try:
         conn.row_factory = sqlite3.Row
         conn.text_factory = _kb._lossy_text
         with _init_guard():
             # WAL doesn't work on network filesystems; the helper falls back to
             # DELETE with one ERROR log (see sqlite_support._WAL_INCOMPAT_MARKERS).
-            from sqlite_support import apply_wal_with_fallback
-            apply_wal_with_fallback(conn, db_label=f"kanban.db ({path.name})")
+            if not existing_only:
+                from sqlite_support import apply_wal_with_fallback
+                apply_wal_with_fallback(conn, db_label=f"kanban.db ({path.name})")
             # FULL (not NORMAL): fsync before each checkpoint to narrow the
             # crash window that can leave a b-tree page header torn.
             conn.execute("PRAGMA synchronous=FULL")
@@ -835,6 +837,19 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> s
 
         conn, _ = _open_configured(path, _init_if_needed)
     return conn
+
+
+@contextlib.contextmanager
+def connect_initialized_board():
+    """Open an existing board without creating files or migrating its schema."""
+    path = _kb.kanban_db_path()
+    conn, present = _open_configured(path, _schema_is_present, existing_only=True)
+    try:
+        if not present:
+            raise sqlite3.OperationalError("Kanban board must be initialized before guarded completion")
+        yield conn
+    finally:
+        conn.close()
 
 
 @contextlib.contextmanager

@@ -1,9 +1,26 @@
 {
+  "active_decision_refusal": {
+    "error": "denied",
+    "version": 1
+  },
   "attempt": "f01f01f01f01f01f01f01f01f01f01ab",
   "capabilities": {
     "guarded_completion": 1
   },
   "card": "t_0123456789abcdef",
+  "completed_event": {
+    "kind": "completed",
+    "payload": {
+      "guarded_completion": {
+        "attempt": "f01f01f01f01f01f01f01f01f01f01ab",
+        "revision": "a40232e9b02f5c9343f4a9fdb17d2d173363e2d9c124ea3633943b0f3c841c98",
+        "version": 1,
+        "wait_token": "ad693e64429f04d679d7c6c7c9792c7fe2e7f53149c587f4b4af0ee12d425005"
+      },
+      "result_len": 0,
+      "summary": "conveyor-finish f01f01f01f01f01f01f01f01f01f01ab OPS-593 done"
+    }
+  },
   "holder": "conveyor",
   "refusals": [
     {
@@ -20,7 +37,26 @@
     }
   ],
   "revision": "a40232e9b02f5c9343f4a9fdb17d2d173363e2d9c124ea3633943b0f3c841c98",
+  "success": {
+    "board": "default",
+    "card": "t_0123456789abcdef",
+    "guarded_completion": {
+      "attempt": "f01f01f01f01f01f01f01f01f01f01ab",
+      "revision": "a40232e9b02f5c9343f4a9fdb17d2d173363e2d9c124ea3633943b0f3c841c98",
+      "version": 1,
+      "wait_token": "ad693e64429f04d679d7c6c7c9792c7fe2e7f53149c587f4b4af0ee12d425005"
+    },
+    "version": 1
+  },
   "summary": "conveyor-finish f01f01f01f01f01f01f01f01f01f01ab OPS-593 done",
   "tenant": "conveyor",
+  "verified_worker_park": {
+    "kind": "scheduled",
+    "payload": {
+      "reason": "implement done",
+      "verified_run": 1
+    },
+    "run_id": 1
+  },
   "version": 1
 }

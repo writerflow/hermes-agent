@@ -182,16 +182,20 @@ def conditional_change(conn, args):
 def mutate_wait(args):
     from hermes_cli import kanban_db_connect as kbc
 
-    try:
-        with kbc.connect_closing() as conn:
-            if args.kanban_action == "guarded-complete":
-                from hermes_cli.kanban_completion.guarded import complete
+    from hermes_cli.kanban_completion import guarded
 
-                result = complete(conn, args)
-            else:
+    try:
+        if args.kanban_action == "guarded-complete":
+            with kbc.connect_initialized_board() as conn:
+                result = guarded.complete(conn, args)
+        else:
+            with kbc.connect_closing() as conn:
                 result = conditional_change(conn, args)
         print(waits.canonical(result).decode())
         return 0
+    except guarded.CompletionUncertain:
+        print("Guarded completion outcome uncertain; check the completion receipt.", file=sys.stderr)
+        return 2
     except waits.WaitRefused as exc:
         print(waits.canonical(exc.envelope).decode())
         return 1
