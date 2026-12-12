@@ -143,7 +143,7 @@ def kanban_command(args: argparse.Namespace) -> int:
     from hermes_cli.kanban_db_waits import deadline
 
     action = getattr(args, "kanban_action", None)
-    if action not in ("block", "schedule", "link", "create", "guarded-move", "resolve-wait", "wait-check"):
+    if action not in ("block", "schedule", "link", "create", "guarded-move", "guarded-complete", "resolve-wait", "wait-check"):
         return _run_kanban(args, action)
     budget = deadline.set(deadline.get() or time.monotonic() + 5)
     try:
@@ -154,7 +154,7 @@ def kanban_command(args: argparse.Namespace) -> int:
 
 def _command_error(args, exc, prefix="kanban"):
     if getattr(args, "json", False) and args.kanban_action in (
-            "block", "schedule", "guarded-move", "resolve-wait", "wait-check"):
+            "block", "schedule", "guarded-move", "guarded-complete", "resolve-wait", "wait-check"):
         code = "busy" if kbc._is_busy_error(exc) else "invalid" if isinstance(exc, ValueError) else "internal"
         print(json.dumps({"version": 1, "error": code}))
         return 1
@@ -171,7 +171,7 @@ def _run_kanban(args, action):
                   "Run 'hermes kanban --help' for the full list of actions.", file=sys.stderr)
         return 0
 
-    if action in ("guarded-move", "resolve-wait"):
+    if action in ("guarded-move", "guarded-complete", "resolve-wait"):
         from hermes_cli.kanban_park import privileged
         if not privileged() or _is_delegated_child_cli_mutation(args):
             print('{"version":1,"error":"denied"}')
@@ -235,7 +235,7 @@ def _profile_author() -> str:
 
 
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
-    "guarded-move", "resolve-wait", "init", "create", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
+    "guarded-move", "guarded-complete", "resolve-wait", "init", "create", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
     "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
@@ -526,7 +526,7 @@ def _cmd_show(args: argparse.Namespace) -> int:
         _print_json({
             "task": _task_to_dict(task), "latest_summary": latest_summary, "parents": parents, "children": children,
             "comments": [_obj_dict(c, ("author", "body", "created_at")) for c in comments],
-            "events": [_obj_dict(e, ("kind", "payload", "created_at", "run_id")) for e in events],
+            "events": [_obj_dict(e, ("id", "kind", "payload", "created_at", "run_id")) for e in events],
             "runs": [_obj_dict(r, _SHOW_RUN_FIELDS) for r in runs],
         })
         return 0
@@ -1379,7 +1379,8 @@ def _cmd_decompose(args: argparse.Namespace) -> int:
 
 _HANDLERS = {
     "init": _cmd_init, "create": _cmd_create, "swarm": _cmd_swarm,
-    "wait-check": wait_check, "guarded-move": mutate_wait, "resolve-wait": mutate_wait,
+    "wait-check": wait_check, "guarded-move": mutate_wait,
+    "guarded-complete": mutate_wait, "resolve-wait": mutate_wait,
     "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show,
     "assign": _cmd_assign, "set-model": _cmd_set_model,
     "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,

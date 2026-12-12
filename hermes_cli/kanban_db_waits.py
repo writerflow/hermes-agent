@@ -520,5 +520,7 @@ def schedule_locked(conn, task_id, reason, comment_author, expected_run_id, *, u
         conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
     )
     extra = {"scheduled_until": wake} if wake is not None else {}
+    if expected_run_id is not None and run_id == int(expected_run_id):
+        extra["verified_run"] = run_id
     kb._append_event(conn, task_id, "scheduled", {"reason": reason, **extra}, run_id=run_id)
     return True

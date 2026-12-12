@@ -189,6 +189,7 @@ def test_unmanaged_decision(board, capsys):
     meta.parent.mkdir(parents=True, exist_ok=True)
     meta.write_text(json.dumps({"wait_operator": kanban._profile_author()}))
     assert command("wait-check", "--decisions", "--json") == 0
+    assert after.pop("capabilities") == {"guarded_completion": 1}
     assert json.loads(capsys.readouterr().out) == [after]
     assert command("list") == 0
     rendered = capsys.readouterr().out
@@ -297,7 +298,10 @@ def test_stale_move_and_blocked_assignment(board, capsys):
     assert snapshot(board) == old
     new = read(a, capsys)
     assert move(a, new["token"]) == 0
-    assert json.loads(capsys.readouterr().out) == read(a, capsys)
+    moved = json.loads(capsys.readouterr().out)
+    observed = read(a, capsys)
+    assert observed.pop("capabilities") == {"guarded_completion": 1}
+    assert moved == observed
     assert kb.get_task(conn, a).status == "ready"
     assert kb.block_task(conn, a, reason="human", kind="needs_input")
     current = read(a, capsys)
@@ -908,3 +912,191 @@ def test_guarded_hold_reason_cannot_arm_a_native_timer(board, capsys, marker):
     held = kb.get_task(conn, a)
     assert held.status == "scheduled" and held.scheduled_until is None
     assert kb.claim_task(conn, a) is None
+
+
+def guarded_completion_request(conn, card, capsys):
+    task = kb.get_task(conn, card)
+    notes = sorted(kb.list_comments(conn, card), key=lambda note: (note.created_at, note.author, note.body))
+    projection = {"title": task.title or "", "body": task.body or "",
+                  "comments": [[note.author, note.body, note.created_at] for note in notes]}
+    revision = hashlib.sha256(json.dumps(projection, sort_keys=True, ensure_ascii=False,
+                                         separators=(",", ":")).encode()).hexdigest()
+    evidence = read(card, capsys)
+    assert evidence["capabilities"] == {"guarded_completion": 1}
+    token = evidence["token"]
+    attempt = "f01" * 10 + "ab"
+    summary = f"conveyor-finish {attempt} OPS-593 done"
+    args = ("guarded-complete", card, "--expect", token, "--revision", revision, "--tenant",
+            "conveyor", "--attempt", attempt, "--summary", summary, "--json")
+    receipt = {"version": 1, "attempt": attempt, "revision": revision, "wait_token": token}
+    return args, receipt, summary
+
+
+def test_guarded_complete_records_matching_receipt(board, capsys):
+    conn, effects = board
+    card = kb.create_task(conn, title="Résumé", body="Signed task", tenant="conveyor", assignee="conveyor")
+    kb.add_comment(conn, card, "conveyor", "signed terminal fixture")
+    args, receipt, summary = guarded_completion_request(conn, card, capsys)
+    assert command(*args) == 0
+    reply = json.loads(capsys.readouterr().out)
+    assert reply == {"version": 1, "board": kb.get_current_board(), "card": card,
+                     "guarded_completion": receipt}
+    assert kb.get_task(conn, card).status == "done"
+    [event] = [event for event in kb.list_events(conn, card) if event.kind == "completed"]
+    assert event.payload["guarded_completion"] == receipt
+    assert event.payload["summary"] == summary
+    assert effects.count("kanban_task_completed") == 1
+    assert command("show", card, "--json") == 0
+    history = json.loads(capsys.readouterr().out)["events"]
+    assert any(row["id"] == event.id and row["payload"]["guarded_completion"] == receipt for row in history)
+    before_retry = snapshot(board)
+    assert command(*args) == 1
+    assert json.loads(capsys.readouterr().out) == {"version": 1, "error": "stale"}
+    assert snapshot(board) == before_retry
+
+
+@pytest.mark.parametrize("change", ["in-place-comment", "link", "repark", "owner", "tenant", "pr-contract"])
+def test_guarded_complete_refuses_without_side_effects(board, capsys, change):
+    conn, _ = board
+    contract = "https://github.com/org/repo/pull/1" if change == "pr-contract" else None
+    card = kb.create_task(conn, title="Card", tenant="conveyor", assignee="conveyor",
+                          completion_contract=contract)
+    kb.add_comment(conn, card, "conveyor", "signed terminal fixture")
+    args, _, _ = guarded_completion_request(conn, card, capsys)
+    def edit_comment():
+        with kbc.write_txn(conn):
+            conn.execute("UPDATE task_comments SET body = ? WHERE task_id = ?", ("changed", card))
+
+    def add_parent():
+        parent = kb.create_task(conn, title="New prerequisite")
+        kb.link_tasks(conn, parent, card)
+
+    def repark():
+        assert kb.schedule_task(conn, card, reason="independent hold")
+
+    def reassign():
+        assert kb.reassign_task(conn, card, "adrian")
+
+    mutate = {"in-place-comment": edit_comment, "link": add_parent, "repark": repark, "owner": reassign}
+    if change in mutate:
+        mutate[change]()
+    if change == "tenant":
+        args = (*args[:7], "other", *args[8:])
+    before = snapshot(board)
+    assert command(*args) == 1
+    refusal = json.loads(capsys.readouterr().out)
+    assert refusal == {"version": 1, "error": "denied" if change == "pr-contract" else "stale"}
+    assert snapshot(board) == before
+
+
+def test_guarded_completion_rolls_back_when_completion_event_cannot_be_written(board, capsys, monkeypatch):
+    conn, _ = board
+    card = kb.create_task(conn, title="Card", tenant="conveyor", assignee="conveyor")
+    args, _, _ = guarded_completion_request(conn, card, capsys)
+    before = snapshot(board)
+    append_event = kb._append_event
+
+    def fail_completion(conn, task_id, kind, *args, **kwargs):
+        if kind == "completed":
+            raise RuntimeError("completion event write interrupted")
+        return append_event(conn, task_id, kind, *args, **kwargs)
+
+    monkeypatch.setattr(kb, "_append_event", fail_completion)
+    assert command(*args) == 1
+    assert json.loads(capsys.readouterr().out) == {"version": 1, "error": "internal"}
+    assert snapshot(board) == before
+
+
+@pytest.mark.parametrize("worker", [True, False])
+def test_schedule_proves_run_only_when_the_caller_supplies_its_run(board, capsys, monkeypatch, worker):
+    conn, _ = board
+    card = kb.create_task(conn, title="Card", assignee="adrian")
+    claim = kb.claim_task(conn, card, expect_assignee="adrian")
+    assert claim is not None and claim.current_run_id is not None
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
+    if worker:
+        monkeypatch.setenv("HERMES_KANBAN_TASK", card)
+        monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(claim.current_run_id))
+    assert command("schedule", card, "implement done") == 0
+    capsys.readouterr()
+    [park] = [event for event in kb.list_events(conn, card) if event.kind == "scheduled"]
+    assert park.run_id == claim.current_run_id
+    if worker:
+        assert park.payload["verified_run"] == claim.current_run_id
+    else:
+        assert "verified_run" not in park.payload
+
+
+def test_guarded_completion_refuses_a_worker_invocation(board, capsys, monkeypatch):
+    conn, _ = board
+    card = kb.create_task(conn, title="Card", tenant="conveyor", assignee="conveyor")
+    args, _, _ = guarded_completion_request(conn, card, capsys)
+    before = snapshot(board)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", card)
+    assert command(*args) == 1
+    assert json.loads(capsys.readouterr().out) == {"version": 1, "error": "denied"}
+    assert snapshot(board) == before
+
+
+def test_guarded_completion_uses_the_shared_revision_bytes(board, capsys):
+    conn, _ = board
+    root = Path(__file__).resolve().parents[1] / "fixtures/kanban/guarded-completion/v1"
+    preimage = (root / "revision-preimage.json").read_bytes()
+    projection = json.loads(preimage)
+    fixture = json.loads((root / "example.json").read_bytes())
+    assert hashlib.sha256(preimage).hexdigest() == fixture["revision"]
+    assert projection["comments"][0][2] == projection["comments"][1][2]
+    task = kb.create_task(conn, tenant=fixture["tenant"], assignee=fixture["holder"],
+                          title=projection["title"], body=projection["body"])
+    with kbc.write_txn(conn):
+        for author, body, timestamp in reversed(projection["comments"]):
+            kb._insert_comment(conn, task, author, body, timestamp)
+    token = read(task, capsys)["token"]
+    assert command("guarded-complete", task, "--expect", token, "--tenant", fixture["tenant"],
+                   "--revision", fixture["revision"], "--attempt", fixture["attempt"],
+                   "--summary", fixture["summary"], "--json") == 0
+    assert json.loads(capsys.readouterr().out)["guarded_completion"]["revision"] == fixture["revision"]
+
+
+@pytest.mark.parametrize("change", ["claim", "unsatisfied-parent", "oversize"])
+def test_guarded_completion_refuses_ineligible_matching_card(board, capsys, change):
+    conn, _ = board
+    card = kb.create_task(conn, title="Card", tenant="conveyor", assignee="conveyor")
+    if change == "claim":
+        assert kb.claim_task(conn, card, expect_assignee="conveyor") is not None
+    elif change == "unsatisfied-parent":
+        parent = kb.create_task(conn, title="Unfinished parent")
+        kb.link_tasks(conn, parent, card)
+        with kbc.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (card,))
+    else:
+        kb.add_comment(conn, card, "conveyor", "x" * (1024 * 1024))
+    args, _, _ = guarded_completion_request(conn, card, capsys)
+    before = snapshot(board)
+    assert command(*args) == 1
+    refusal = {"claim": "stale", "unsatisfied-parent": "denied", "oversize": "incomplete"}
+    assert json.loads(capsys.readouterr().out) == {"version": 1, "error": refusal[change]}
+    assert snapshot(board) == before
+
+
+def test_guarded_completion_refuses_while_another_writer_holds_the_board(board, capsys, monkeypatch):
+    from contextlib import contextmanager
+
+    conn, _ = board
+    card = kb.create_task(conn, title="Card", tenant="conveyor", assignee="conveyor")
+    args, _, _ = guarded_completion_request(conn, card, capsys)
+    before = snapshot(board)
+    write_txn = kb.write_txn
+
+    @contextmanager
+    def short_transaction(connection, **kwargs):
+        connection.execute("PRAGMA busy_timeout=10")
+        with write_txn(connection, **kwargs):
+            yield connection
+
+    with kbc.write_txn(conn):
+        monkeypatch.setattr(kb, "write_txn", short_transaction)
+        assert command(*args) == 1
+        assert json.loads(capsys.readouterr().out) == {"version": 1, "error": "busy"}
+    assert snapshot(board) == before

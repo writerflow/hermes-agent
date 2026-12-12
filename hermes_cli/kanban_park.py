@@ -59,7 +59,10 @@ def wait_check(args):
         if bool(args.task_id) == args.decisions:
             raise waits.WaitRefused("Choose one task or --decisions")
         with kbc.connect_closing() as conn:
-            result = waits.canonical(observe(conn, args.task_id))
+            observed = observe(conn, args.task_id)
+            if args.task_id:
+                observed["capabilities"] = {"guarded_completion": 1}
+            result = waits.canonical(observed)
         if len(result) > 1024 * 1024:
             raise waits.WaitRefused("Response too large", {"version": 1, "error": "incomplete"})
         print(result.decode())
@@ -181,7 +184,12 @@ def mutate_wait(args):
 
     try:
         with kbc.connect_closing() as conn:
-            result = conditional_change(conn, args)
+            if args.kanban_action == "guarded-complete":
+                from hermes_cli.kanban_completion.guarded import complete
+
+                result = complete(conn, args)
+            else:
+                result = conditional_change(conn, args)
         print(waits.canonical(result).decode())
         return 0
     except waits.WaitRefused as exc:

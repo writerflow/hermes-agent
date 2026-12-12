@@ -1,0 +1,26 @@
+{
+  "attempt": "f01f01f01f01f01f01f01f01f01f01ab",
+  "capabilities": {
+    "guarded_completion": 1
+  },
+  "card": "t_0123456789abcdef",
+  "holder": "conveyor",
+  "refusals": [
+    {
+      "error": "stale",
+      "version": 1
+    },
+    {
+      "error": "denied",
+      "version": 1
+    },
+    {
+      "error": "incomplete",
+      "version": 1
+    }
+  ],
+  "revision": "a40232e9b02f5c9343f4a9fdb17d2d173363e2d9c124ea3633943b0f3c841c98",
+  "summary": "conveyor-finish f01f01f01f01f01f01f01f01f01f01ab OPS-593 done",
+  "tenant": "conveyor",
+  "version": 1
+}

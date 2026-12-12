@@ -317,6 +317,11 @@ _SPECS = [
         _arg("--mode", required=True, choices=("assign", "release", "hold")),
         _arg("--reason", required=True), _arg("--carry-park", type=int), _json_flag(),
     ], help="Local orchestrator move conditional on current evidence and eligibility"),
+    _cmd("guarded-complete", [
+        _TASK_ID, _arg("--expect", required=True), _arg("--revision", required=True),
+        _arg("--tenant", required=True), _arg("--attempt", required=True),
+        _arg("--summary", required=True), _arg("--json", action="store_true", required=True),
+    ], help="Complete a managed card if its revision and wait evidence still match"),
     _cmd("resolve-wait", [
         _TASK_ID, _arg("--expect", required=True), _arg("--park", required=True, type=int), _json_flag(),
     ], help="Trusted writer attests a verified answer for one park. Other holds remain."),
