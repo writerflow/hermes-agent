@@ -155,6 +155,7 @@ def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
 
 def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
+    comment_author: Optional[str] = None,
     expected_run_id: Optional[int] = None, until: Optional[str] = None,
 ) -> bool:
     """Park in ``scheduled`` (waiting on time, not a human; not dispatchable).
@@ -168,7 +169,8 @@ def schedule_task(
     from hermes_cli import kanban_db as _kb
 
     deadline = resolve_deadline(reason, until)
-    with _kb.write_txn(conn):
+    from hermes_cli import kanban_db_waits as waits
+    with waits.writer(conn):
         params: list[Any] = [deadline, task_id]
         sql = """
             UPDATE tasks
@@ -185,6 +187,7 @@ def schedule_task(
             params.append(int(expected_run_id))
         if conn.execute(sql, params).rowcount != 1:
             return False
+        waits.validate_park(conn, task_id, reason, comment_author, "SCHEDULED", deadline=deadline)
         run_id = _kb._end_or_synthesize_run(
             conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
         )

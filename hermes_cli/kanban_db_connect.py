@@ -1267,14 +1267,26 @@ def _is_busy_error(exc: BaseException) -> bool:
 
 
 def _execute_boundary_with_retry(conn: sqlite3.Connection, sql: str) -> None:
+    from hermes_cli.kanban_db_waits import deadline
+
     for attempt in range(_BUSY_MAX_RETRIES + 1):
+        end = deadline.get()
+        if end is not None:
+            remaining = int(1000 * (end - time.monotonic()))
+            if remaining <= 0:
+                raise sqlite3.OperationalError("database is busy")
+            current = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            conn.execute(f"PRAGMA busy_timeout={min(remaining, current)}")
         try:
             conn.execute(sql)
             return
         except sqlite3.OperationalError as exc:
             if not _is_busy_error(exc) or attempt == _BUSY_MAX_RETRIES:
                 raise
-            time.sleep(random.uniform(_BUSY_RETRY_MIN_S, _BUSY_RETRY_MAX_S))
+            delay = random.uniform(_BUSY_RETRY_MIN_S, _BUSY_RETRY_MAX_S)
+            if end is not None and time.monotonic() + delay >= end:
+                raise
+            time.sleep(delay)
 
 
 def _main_db_file(conn: sqlite3.Connection) -> Optional[str]:

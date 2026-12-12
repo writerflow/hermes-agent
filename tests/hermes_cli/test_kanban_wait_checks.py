@@ -1,0 +1,626 @@
+"""Behavioral coverage for local Kanban requirements and decision evidence."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from hermes_cli import kanban, kanban_parser
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
+
+
+@pytest.fixture
+def board(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    path = kb.kanban_db_path().resolve()
+    assert path.is_relative_to(tmp_path.resolve()) and not path.exists()
+    effects = []
+    monkeypatch.setattr(kb, "_fire_task_hook", lambda *args, **kw: effects.append(args[0]))
+    monkeypatch.setattr(kb, "notify_task_updated", lambda *args, **kw: effects.append("updated"))
+    kb.init_db(path)
+    with kbc.connect_closing(path) as conn:
+        yield conn, effects
+
+
+def command(*args):
+    parser = argparse.ArgumentParser()
+    kanban_parser.build_parser(parser.add_subparsers())
+    return kanban.kanban_command(parser.parse_args(["kanban", *args]))
+
+
+def snapshot(board):
+    conn, effects = board
+    tables = ("tasks", "task_links", "task_comments", "task_events", "task_runs", "kanban_notify_subs")
+    return {table: [tuple(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+            for table in tables} | {"effects": list(effects)}
+
+
+def pair(conn):
+    a = kb.create_task(conn, title="first", assignee="mark")
+    b = kb.create_task(conn, title="second", assignee="adrian", parents=[a])
+    return a, b
+
+
+def test_schedule_closes_parent_path(board, capsys):
+    a, b = pair(board[0])
+    old = snapshot(board)
+    rc = command("schedule", a, f"waits_for: {b}")
+    out = capsys.readouterr()
+    assert rc != 0, out.out
+    assert f"{a} -> {b} -> {a}" in out.err
+    assert f"edge {a} -> {b}" in out.err
+    assert snapshot(board) == old
+
+
+def test_clear_park_preserves_reason_and_event_order(board):
+    conn, _ = board
+    a, b = pair(conn)
+    assert command("schedule", b, f"waits_for: {a}") == 0
+    assert kb.get_task(conn, b).status == "scheduled"
+    assert [c.body for c in kb.list_comments(conn, b)] == [f"SCHEDULED: waits_for: {a}"]
+    assert [r[0] for r in conn.execute(
+        "SELECT kind FROM task_events WHERE task_id=? ORDER BY id", (b,)
+    )][-2:] == ["commented", "scheduled"]
+
+
+def test_vector_preimages():
+    root = Path(__file__).parents[1] / "fixtures/kanban/wait-evidence/v1"
+    for name, case in json.loads((root / "inputs.json").read_bytes()).items():
+        if "preimage" in case:
+            data = json.dumps(case["preimage"], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            envelope = json.loads((root / f"{name}.json").read_bytes())
+            assert hashlib.sha256(data.encode()).hexdigest() == envelope["token"]
+
+
+@pytest.mark.parametrize("suffix, allowed", [
+    (" until 2099-05-01T12:00:00Z", True),
+    (" until 2099-05-01T12:00:00", False),
+    (" until 2000-05-01T12:00:00+00:00", False),
+    (" until nonsense", False), ("; discuss until Friday", False),
+])
+def test_deadline_is_an_explicit_alternative(board, suffix, allowed, monkeypatch):
+    conn, _ = board
+    a, b = pair(conn)
+    old = snapshot(board)
+    monkeypatch.setattr("time.time", lambda: 1800000000)
+    rc = command("schedule", a, f"WAITS_FOR: {b}{suffix}")
+    if allowed:
+        assert rc == 0 and kb.get_task(conn, a).status == "scheduled"
+    else:
+        assert rc != 0
+        assert snapshot(board) == old
+
+
+def test_schedule_refusal_json(board, capsys):
+    a, b = pair(board[0])
+    old = snapshot(board)
+    rc = command("schedule", a, f"waits_for: {b}", "--json")
+    assert rc != 0
+    reply = json.loads(capsys.readouterr().out)
+    assert reply["verdict"] == "cycle" and reply["path"] == [a, b, a]
+    assert reply["edge"] == [a, b] and reply["card"] == a
+    assert reply["board"] == "default" and len(reply["token"]) == 64
+    assert snapshot(board) == old
+
+
+@pytest.mark.parametrize("mode", ["block", "schedule", "link"])
+def test_opposite_writers(board, mode):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    conn, _ = board
+    a, b = (kb.create_task(conn, title=name, assignee="mark") for name in ("a", "b"))
+    barrier = Barrier(2)
+
+    def attempt(src, dst, verb):
+        with kbc.connect_closing() as other:
+            barrier.wait(timeout=10)
+            try:
+                if verb == "link":
+                    kb.link_tasks(other, dst, src)
+                else:
+                    write = kb.block_task if verb == "block" else kb.schedule_task
+                    assert write(other, src, reason=f"waits_for: {dst}")
+            except ValueError as exc:
+                assert f"{src} -> {dst} -> {src}" in str(exc)
+                return False
+            return True
+
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(attempt, a, b, mode)
+        second = pool.submit(attempt, b, a, "block")
+        assert sorted((first.result(), second.result())) == [False, True]
+    assert conn.execute("SELECT count(*) FROM task_events WHERE kind IN ('blocked','scheduled','linked')").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("subject", [
+    "{a}", "{b}, {a}", "{b},", "{b} or {a}", "{b} waits_for: {a}", "t_1111111111111111",
+])
+def test_invalid_or_circular_wait_leaves_no_comment(board, subject):
+    a, b = pair(board[0])
+    old = snapshot(board)
+    assert command("block", a, "waits_for: " + subject.format(a=a, b=b)) != 0
+    assert snapshot(board) == old
+
+
+def test_external_person_context_and_optional_waits(board):
+    conn, _ = board
+    for example in ("adrian/operator — see {b}", "{b} or {free}", "PR 48"):
+        a, b = pair(conn)
+        free = kb.create_task(conn, title="free")
+        assert command("block", a, "waits_for: " + example.format(b=b, free=free)) == 0
+
+
+def test_refused_park_has_no_residue_or_effect_on_bulk_peer(board):
+    conn, _ = board
+    a, b = pair(conn)
+    peer = kb.create_task(conn, title="peer", assignee="mark")
+    assert command("block", a, f"waits_for: {b}", "--ids", peer) == 1
+    assert kb.get_task(conn, a).status == "ready" and not kb.list_comments(conn, a)
+    assert kb.get_task(conn, peer).status == "blocked"
+
+
+def read(card, capsys):
+    capsys.readouterr()
+    assert command("wait-check", card, "--json") == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def test_unmanaged_decision(board, capsys):
+    conn, _ = board
+    a = kb.create_task(conn, title="first", assignee="mark")
+    assert command("schedule", a, "waits_for: adrian/operator — context t_00000003") == 0
+    before = read(a, capsys)
+    assert before["request"]["resolver"] == "adrian" and not before["warnings"]
+    middle = kb.create_task(conn, title="middle", parents=[a])
+    b = kb.create_task(conn, title="second", assignee="adrian", parents=[middle])
+    after = read(a, capsys)
+    assert after["token"] != before["token"]
+    assert after["warnings"] == [{**before["request"], "dependents": [b], "action": "answer_on_requester"}]
+    assert command("wait-check", "--decisions", "--json") != 0
+    assert json.loads(capsys.readouterr().out)["error"] == "denied"
+    meta = kb.board_metadata_path("default")
+    meta.parent.mkdir(parents=True, exist_ok=True)
+    meta.write_text(json.dumps({"wait_operator": kanban._profile_author()}))
+    assert command("wait-check", "--decisions", "--json") == 0
+    assert json.loads(capsys.readouterr().out) == [after]
+    assert command("list") == 0
+    rendered = capsys.readouterr().out
+    assert "answer on " + a in rendered and b in rendered
+    kb.add_comment(conn, a, "adrian", "answer in free text")
+    assert read(a, capsys)["warnings"] == after["warnings"]
+    assert kb.assign_task(conn, b, "other")
+    assert read(a, capsys)["warnings"] == []
+    assert kb.unblock_task(conn, a)
+    assert read(a, capsys)["request"] is None
+
+
+def test_legacy_cycle_and_changed_upstream_without_local_event(board, capsys):
+    conn, _ = board
+    a, b = pair(conn)
+    c = kb.create_task(conn, title="consumer", parents=[b])
+    clear = read(c, capsys)
+    assert clear["verdict"] == "clear"
+    # A pre-existing scheduled park from a writer predating mixed-cycle checks.
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status='scheduled' WHERE id=?", (a,))
+        kb._append_event(conn, a, "scheduled", {"reason": f"waits_for: {b}"})
+    cycle = read(c, capsys)
+    assert cycle["verdict"] == "cycle" and cycle["path"] == [c, b, a, b]
+    assert cycle["edge"] is None and cycle["token"] != clear["token"]
+    old = snapshot(board)
+    with pytest.raises(ValueError, match="cycle"):
+        kb.create_task(conn, title="another", parents=[c])
+    assert snapshot(board) == old
+    kb.unblock_task(conn, a)
+    assert read(c, capsys)["verdict"] == "clear"
+
+
+def test_explicit_cycle_includes_ordered_witness(board):
+    conn, _ = board
+    a, b = pair(conn)
+    with pytest.raises(ValueError, match=f"{b} -> {a} -> {b}"):
+        kb.link_tasks(conn, b, a)
+
+
+def test_dependency_hook_follows_commit(board, monkeypatch):
+    conn, _ = board
+    seen = []
+    monkeypatch.setattr(kb, "_fire_task_hook", lambda *args, **kw: seen.append(conn.in_transaction))
+    a = kb.create_task(conn, title="first", assignee="mark")
+    b = kb.create_task(conn, title="second", assignee="adrian")
+    assert kb.claim_task(conn, a)
+    kb.link_tasks(conn, b, a, expected_child_run_id=kb.get_task(conn, a).current_run_id)
+    assert kb.block_task(conn, a, reason="requires input", kind="dependency")
+    assert seen[-1] is False
+
+
+def _write_in_process(path, root, src, dst, verb):
+    import time
+    from unittest.mock import patch
+
+    assert path.resolve().is_relative_to(root.resolve())
+    with kbc.connect_closing(path) as conn, patch.object(kb, "_fire_task_hook"):
+        (root / src).touch()
+        end = time.monotonic() + 20
+        while not (root / dst).exists():
+            if time.monotonic() > end:
+                raise TimeoutError("Other writer did not reach the barrier")
+            time.sleep(0.01)
+        try:
+            if verb == "link":
+                kb.link_tasks(conn, dst, src)
+            else:
+                assert kb.block_task(conn, src, reason=f"waits_for: {dst}")
+        except ValueError as exc:
+            assert f"{src} -> {dst} -> {src}" in str(exc)
+            return False
+        return True
+
+
+@pytest.mark.parametrize("verb", ["link", "block"])
+def test_one_winner_across_processes(board, tmp_path, verb):
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+
+    conn, _ = board
+    a, b = (kb.create_task(conn, title=n, assignee="mark") for n in ("a", "b"))
+    path = kb.kanban_db_path().resolve()
+    with ProcessPoolExecutor(2, mp_context=multiprocessing.get_context("spawn")) as pool:
+        left = pool.submit(_write_in_process, path, tmp_path, a, b, verb)
+        right = pool.submit(_write_in_process, path, tmp_path, b, a, "block")
+        assert sorted([left.result(timeout=45), right.result(timeout=45)]) == [False, True]
+    assert conn.execute("SELECT count(*) FROM task_events WHERE kind IN ('blocked','linked')").fetchone()[0] == 1
+
+
+def move(card, token, owner="adrian", mode="release", carry=None):
+    args = ("--carry-park", str(carry)) if carry else ()
+    return command("guarded-move", card, "--expect", token, "--owner", owner, "--mode", mode,
+                   "--reason", "return to owner", *args, "--json")
+
+
+def test_stale_move_and_blocked_assignment(board, capsys):
+    conn, _ = board
+    a, _ = pair(conn)
+    assert kb.schedule_task(conn, a, reason="pause")
+    token = read(a, capsys)["token"]
+    kb.add_comment(conn, a, "operator", "keep parked")
+    old = snapshot(board)
+    assert move(a, token) != 0
+    assert json.loads(capsys.readouterr().out) == {"version": 1, "error": "stale"}
+    assert snapshot(board) == old
+    new = read(a, capsys)
+    assert move(a, new["token"]) == 0
+    assert json.loads(capsys.readouterr().out) == read(a, capsys)
+    assert kb.get_task(conn, a).status == "ready"
+    assert kb.block_task(conn, a, reason="human", kind="needs_input")
+    current = read(a, capsys)
+    assert move(a, current["token"], "mark") != 0
+    assert move(a, current["token"], "mark", "assign") == 0
+    assert kb.get_task(conn, a).status == "blocked"
+    assert kb.get_task(conn, a).assignee == "mark"
+    current = read(a, capsys)
+    old = snapshot(board)
+    assert move(a, current["token"], "mark", "assign") == 0
+    assert snapshot(board) == old
+
+
+def test_carry_late_link_and_resolution(board, capsys):
+    conn, _ = board
+    a = kb.create_task(conn, title="waiting", assignee="mark")
+    assert kb.schedule_task(conn, a, reason="waits_for: adrian/operator")
+    current = read(a, capsys)
+    park = current["request"]["park"]
+    assert move(a, current["token"], carry=park) == 0
+    assert read(a, capsys)["request"] == current["request"]
+    b = kb.create_task(conn, title="dependent", assignee="adrian", parents=[a])
+    carried = read(a, capsys)
+    assert carried["warnings"][0]["dependents"] == [b]
+    assert kb.claim_task(conn, a)
+    assert read(a, capsys)["request"] == current["request"]
+    assert command("resolve-wait", a, "--park", str(park), "--expect", carried["token"], "--json") != 0
+    after = read(a, capsys)
+    assert command("resolve-wait", a, "--park", str(park), "--expect", after["token"], "--json") == 0
+    assert read(a, capsys)["request"] is None
+    assert kb.get_task(conn, a).status == "running"
+    assert not kb.list_comments(conn, a)
+    records = conn.execute("SELECT kind,payload FROM task_events WHERE kind LIKE 'wait_%' ORDER BY id")
+    assert [(kind, json.loads(payload)["park"]) for kind, payload in records] == [
+        ("wait_carried", park), ("wait_resolved", park)]
+
+
+def test_hold_and_owner_answer_do_not_release_another_stop(board, capsys):
+    conn, _ = board
+    task = kb.create_task(conn, title="stop", assignee="mark")
+    assert kb.block_task(conn, task, reason="waits_for: adrian/operator", kind="needs_input")
+    token = read(task, capsys)
+    park = token["request"]["park"]
+    assert command("resolve-wait", task, "--park", str(park), "--expect", token["token"], "--json") == 0
+    current = read(task, capsys)
+    assert current["request"] is None and kb.get_task(conn, task).status == "blocked"
+    meta = kb.board_metadata_path("default")
+    meta.parent.mkdir(parents=True, exist_ok=True)
+    meta.write_text(json.dumps({"wait_holder": "holder"}))
+    assert move(task, current["token"], "other", "hold") != 0
+    assert move(task, current["token"], "holder", "hold") == 0
+    assert kb.get_task(conn, task).status == "blocked" and kb.get_task(conn, task).assignee == "holder"
+
+
+@pytest.mark.parametrize("status", ["blocked", "scheduled"])
+def test_dashboard_refused_park_preserves_assignment(board, status):
+    from fastapi import HTTPException
+    from plugins.kanban.dashboard import plugin_api as dashboard
+
+    a, b = pair(board[0])
+    old = snapshot(board)
+    payload = dashboard.UpdateTaskBody(status=status, assignee="other", block_reason=f"waits_for: {b}")
+    with pytest.raises(HTTPException):
+        dashboard.update_task(a, payload, board="default")
+    assert snapshot(board) == old
+
+
+def test_reopen_does_not_reactivate_cycle(board):
+    from plugins.kanban.dashboard import plugin_api as dashboard
+
+    conn, _ = board
+    a, b = pair(conn)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status='done' WHERE id=?", (b,))
+        kb._append_event(conn, b, "completed")
+    assert kb.schedule_task(conn, a, reason=f"waits_for: {b}")
+    old = snapshot(board)
+    with pytest.raises(ValueError, match="cycle"):
+        dashboard._set_status_direct(conn, b, "todo")
+    assert snapshot(board) == old
+
+
+def test_busy_writer_is_bounded_and_restores_timeout(board):
+    import time
+    from threading import Event, Thread
+
+    conn, _ = board
+    a, b = pair(conn)
+    old = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    started, stop = Event(), Event()
+    path = kb.kanban_db_path()
+
+    def hold_lock():
+        with kbc.connect_closing(path) as other, kb.write_txn(other):
+            started.set()
+            stop.wait(7)
+
+    thread = Thread(target=hold_lock)
+    thread.start()
+    try:
+        assert started.wait(10)
+        start = time.monotonic()
+        with pytest.raises(ValueError, match="busy"):
+            kb.schedule_task(conn, b, reason=f"waits_for: {a}")
+        assert time.monotonic() - start < 5.5
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == old
+    finally:
+        stop.set()
+        thread.join(10)
+    assert kb.schedule_task(conn, b, reason=f"waits_for: {a}")
+
+
+def test_no_replacement_or_delegated_release(board, capsys, monkeypatch):
+    from agent import delegation_context
+
+    conn, _ = board
+    a, _ = pair(conn)
+    assert kb.schedule_task(conn, a, reason="waits_for: adrian/operator")
+    before = read(a, capsys)
+    assert kb.unblock_task(conn, a)
+    assert kb.schedule_task(conn, a, reason="waits_for: adrian/operator")
+    after = read(a, capsys)
+    old = snapshot(board)
+    assert move(a, after["token"], carry=before["request"]["park"]) != 0
+    assert snapshot(board) == old
+    monkeypatch.setattr(delegation_context, "kanban_path_is_fenced", lambda *_: True)
+    assert move(a, after["token"]) != 0
+    assert command("resolve-wait", a, "--park", str(after["request"]["park"]),
+                   "--expect", after["token"], "--json") != 0
+    assert snapshot(board) == old
+
+
+def test_scoped_group_request_is_not_a_proven_local_wait(board, capsys):
+    conn, _ = board
+    a, b = pair(conn)
+    reason = f"waits_for: {b} decision=verify result=plan revision=" + "a"*64
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status='scheduled' WHERE id=?", (a,))
+        kb._append_event(conn, a, "scheduled", {"reason": reason})
+    current = read(a, capsys)
+    assert current["verdict"] == "unknown" and current["reason"] == "ambiguous_wait"
+    old = snapshot(board)
+    assert move(a, current["token"]) != 0
+    assert snapshot(board) == old
+
+
+def test_conditional_release_regates_and_rejects_active_claim(board, capsys):
+    conn, _ = board
+    a, b = pair(conn)
+    assert kb.schedule_task(conn, b, reason="waiting for input")
+    assert move(b, read(b, capsys)["token"]) == 0
+    assert kb.get_task(conn, b).status == "todo"
+    assert kb.claim_task(conn, a)
+    running = read(a, capsys)
+    old = snapshot(board)
+    assert move(a, running["token"], mode="assign") != 0
+    assert json.loads(capsys.readouterr().out)["error"] == "busy"
+    assert snapshot(board) == old
+
+
+def test_dashboard_valid_park_assigns_after_validation(board):
+    from plugins.kanban.dashboard import plugin_api as dashboard
+
+    conn, _ = board
+    a, _ = pair(conn)
+    patch = dashboard.UpdateTaskBody(status="scheduled", assignee="other", block_reason="check with team")
+    dashboard.update_task(a, patch, board="default")
+    task = kb.get_task(conn, a)
+    assert (task.assignee, task.status) == ("other", "scheduled")
+
+
+@pytest.mark.parametrize("status", ["ready", "review"])
+def test_claim_with_unreadable_parent_cannot_open_run(board, status):
+    conn, _ = board
+    task = kb.create_task(conn, title="dangling", assignee="mark")
+    control = kb.create_task(conn, title="valid", assignee="owen")
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status=? WHERE id=?", (status, task))
+        conn.execute("INSERT INTO task_links VALUES (?,?)", ("t_ffffffffffff", task))
+    old = snapshot(board)
+    claim = kb.claim_task if status == "ready" else kb.claim_review_task
+    assert claim(conn, task) is None
+    assert snapshot(board) == old
+    assert kb.claim_task(conn, control)
+
+
+def test_decomposition_with_inherited_cycle_is_atomic(board):
+    from hermes_cli.kanban_db_graph import decompose_triage_task
+    conn, _ = board
+    root = kb.create_task(conn, title="root", triage=True)
+    dependency = kb.create_task(conn, title="waiting", assignee="other", parents=[root])
+    with kb.write_txn(conn):
+        conn.execute("INSERT INTO task_links VALUES (?,?)", (dependency, root))
+    old = snapshot(board)
+    with pytest.raises(ValueError, match="cycle"):
+        decompose_triage_task(conn, root, root_assignee=None, children=[{"title": "one"}, {"title": "two", "parents": [0]}])
+    assert snapshot(board) == old
+
+
+def test_native_future_deadline_preserves_wake(board):
+    conn, _ = board
+    a, b = pair(conn)
+    assert command("schedule", a, f"waits_for: {b}", "--until", "2099-01-01T00:00:00Z") == 0
+    assert kb.get_task(conn, a).scheduled_until is not None
+    assert kb.get_task(conn, a).status == "scheduled"
+
+
+def test_json_park_reads_one_snapshot(board, monkeypatch, capsys):
+    from hermes_cli import kanban_db_waits as waits
+
+    a, b = pair(board[0])
+    reads = []
+    observe = waits.evidence
+
+    def check_snapshot(conn, *args, **kwargs):
+        if kwargs.get("proposed") is None:
+            reads.append(conn.in_transaction)
+        return observe(conn, *args, **kwargs)
+
+    monkeypatch.setattr(waits, "evidence", check_snapshot)
+    assert command("schedule", b, f"waits_for: {a}", "--json") == 0
+    assert json.loads(capsys.readouterr().out)["verdict"] == "clear"
+    assert reads and all(reads)
+
+
+@pytest.mark.parametrize("mode, reason", [
+    ("assign", "bad\nreason"), ("assign", "x" + " " * 512), ("unsupported", "test"),
+])
+def test_invalid_move_preserves_owner(board, mode, reason, capsys):
+    from hermes_cli import kanban_park, kanban_db_waits as waits
+
+    conn, _ = board
+    a, _ = pair(conn)
+    assert kb.schedule_task(conn, a, reason="pause")
+    current = read(a, capsys)
+    old = snapshot(board)
+    args = argparse.Namespace(kanban_action="guarded-move", task_id=a, mode=mode, reason=reason,
+                              expect=current["token"], owner="adrian", carry_park=None)
+    with pytest.raises(waits.WaitRefused) as refused:
+        kanban_park.conditional_change(conn, args)
+    assert refused.value.envelope == {"version": 1, "error": "invalid"}
+    assert snapshot(board) == old
+
+
+def test_worker_refused_with_current_proof(board, monkeypatch, capsys):
+    import os
+    from hermes_cli import kanban_park, kanban_db_waits as waits
+
+    conn, _ = board
+    a, _ = pair(conn)
+    assert kb.schedule_task(conn, a, reason="waits_for: adrian/operator")
+    current = read(a, capsys)
+    token, park = current["token"], current["request"]["park"]
+    old = snapshot(board)
+    assert "HERMES_KANBAN_TASK" not in os.environ
+    monkeypatch.setenv("HERMES_KANBAN_TASK", a)
+    for action in ("guarded-move", "resolve-wait"):
+        args = argparse.Namespace(kanban_action=action, task_id=a, expect=token, park=park,
+                                  owner="adrian", mode="release", reason="return", carry_park=park)
+        with pytest.raises(waits.WaitRefused) as refused:
+            kanban_park.conditional_change(conn, args)
+        assert refused.value.envelope == {"version": 1, "error": "denied"}
+        rc = move(a, token, carry=park) if action == "guarded-move" else command(
+            action, a, "--park", str(park), "--expect", token, "--json")
+        assert rc != 0
+        assert json.loads(capsys.readouterr().out) == {"version": 1, "error": "denied"}
+        assert snapshot(board) == old
+
+
+def test_timed_question_stays_visible_and_replacement_invalidates_release(board, capsys):
+    conn, _ = board
+    a, b = pair(conn)
+    assert command("schedule", a, "waits_for: adrian/operator", "--until", "2099-01-01T00:00:00Z") == 0
+    before = read(a, capsys)
+    assert before["warnings"][0]["dependents"] == [b]
+    assert kb.unblock_task(conn, a)
+    assert kb.schedule_task(conn, a, reason="waits_for: adrian/operator")
+    after = read(a, capsys)
+    assert after["request"]["park"] != before["request"]["park"]
+    old = snapshot(board)
+    assert move(a, before["token"], carry=before["request"]["park"]) != 0
+    assert snapshot(board) == old
+
+
+def test_dashboard_reopen_with_assignment_refuses_both_changes(board):
+    from fastapi import HTTPException
+    from plugins.kanban.dashboard import plugin_api as dashboard
+
+    conn, _ = board
+    a, b = pair(conn)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status='done' WHERE id=?", (b,))
+        kb._append_event(conn, b, "completed")
+    assert kb.schedule_task(conn, a, reason=f"waits_for: {b}")
+    old = snapshot(board)
+    with pytest.raises(HTTPException):
+        dashboard.update_task(b, dashboard.UpdateTaskBody(status="todo", assignee="other"), board="default")
+    assert snapshot(board) == old
+
+
+def test_guarded_transfer_preserves_reason_attribution(board, capsys):
+    conn, _ = board
+    a, _ = pair(conn)
+    assert kb.schedule_task(conn, a, reason="pause")
+    assert move(a, read(a, capsys)["token"]) == 0
+    note = kb.list_comments(conn, a)[-1]
+    assert note.author == kanban._profile_author() and note.body == "UNBLOCK: return to owner"
+    metadata = kb.board_metadata_path("default")
+    metadata.parent.mkdir(parents=True, exist_ok=True)
+    metadata.write_text(json.dumps({"wait_holder": "holder"}))
+    assert move(a, read(a, capsys)["token"], "holder", "hold") == 0
+    note = kb.list_comments(conn, a)[-1]
+    assert note.author == kanban._profile_author() and note.body == "SCHEDULED: return to owner"
+
+
+def test_guarded_move_checks_the_original_tenant(board, capsys):
+    conn, _ = board
+    a, _ = pair(conn)
+    assert kb.schedule_task(conn, a, reason="pause")
+    token = read(a, capsys)["token"]
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET tenant='other' WHERE id=?", (a,))
+    before = snapshot(board)
+    assert move(a, token) != 0
+    assert json.loads(capsys.readouterr().out)["error"] == "stale"
+    assert snapshot(board) == before

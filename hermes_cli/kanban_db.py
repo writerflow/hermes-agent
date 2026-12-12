@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from hermes_cli import kanban_db_waits as waits
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from hermes_cli.kanban_db_project_link import board_project_link, lookup_project, project_from_source_task
 from tools.toolsets import get_toolset_names
@@ -1207,7 +1208,7 @@ def create_task(
         try:
             # allow_nested: graph builders compose create_task under one outer
             # commit so the dispatcher never sees a half-built graph.
-            with write_txn(conn, allow_nested=True):
+            with waits.writer(conn, allow_nested=True):
                 task_status, tenant = initial_task_state(conn, parents, initial_status, triage, tenant)
                 # Project worktree: fresh dir under the repo + deterministic
                 # branch, instead of the random ``wt/<id>`` worker fallback.
@@ -1239,8 +1240,7 @@ def create_task(
                         1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract,
                     ),
                 )
-                for pid in parents:
-                    _link(conn, pid, task_id)
+                waits.link_parents(conn, task_id, parents)
                 _append_event(
                     conn,
                     task_id,
@@ -1415,31 +1415,41 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
     """Assign/reassign; raises RuntimeError while the task is running under a claim."""
     profile = _canonical_assignee(profile)
     with write_txn(conn):
-        row = conn.execute(
-            "SELECT status, claim_lock, assignee FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone()
-        if not row:
+        if not _assign_locked(conn, task_id, profile):
             return False
-        if row["claim_lock"] is not None and row["status"] == "running":
-            raise RuntimeError(
-                f"cannot reassign {task_id}: currently running (claimed). "
-                "Wait for completion or reclaim the stale lock first."
-            )
-        if row["assignee"] != profile:
-            # The failure streak is per task/profile; a new profile starts fresh.
-            conn.execute(
-                "UPDATE tasks SET assignee = ?, consecutive_failures = 0, "
-                "last_failure_error = NULL WHERE id = ?", (profile, task_id),
-            )
-        else:
-            conn.execute("UPDATE tasks SET assignee = ? WHERE id = ?", (profile, task_id))
-        # ``from`` lets the respawn guard tell a real handoff (dev→closer) from
-        # a no-op re-assign or an unassign, which must not lift ``active_pr``.
-        _append_event(
-            conn, task_id, "assigned", {"assignee": profile, "from": row["assignee"]},
-        )
     # Observer fires AFTER commit so subscribers see durable state.
     notify_task_updated(conn, task_id, ("assignee",))
+    return True
+
+
+validate_task_wait = waits.check
+park_and_assign_task = waits.park_and_assign
+
+
+def _assign_locked(conn, task_id, profile) -> bool:
+    row = conn.execute(
+        "SELECT status, claim_lock, assignee FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    if not row:
+        return False
+    if row["claim_lock"] is not None and row["status"] == "running":
+        raise RuntimeError(
+            f"cannot reassign {task_id}: currently running (claimed). "
+            "Wait for completion or reclaim the stale lock first."
+        )
+    if row["assignee"] != profile:
+        # The failure streak is per task/profile; a new profile starts fresh.
+        conn.execute(
+            "UPDATE tasks SET assignee = ?, consecutive_failures = 0, "
+            "last_failure_error = NULL WHERE id = ?", (profile, task_id),
+        )
+    else:
+        conn.execute("UPDATE tasks SET assignee = ? WHERE id = ?", (profile, task_id))
+    # ``from`` lets the respawn guard tell a real handoff (dev→closer) from
+    # a no-op re-assign or an unassign, which must not lift ``active_pr``.
+    _append_event(
+        conn, task_id, "assigned", {"assignee": profile, "from": row["assignee"]},
+    )
     return True
 
 
@@ -1509,7 +1519,7 @@ def link_tasks(
     if parent_id == child_id:
         raise ValueError("a task cannot depend on itself")
     gated = False
-    with write_txn(conn):
+    with waits.writer(conn):
         missing = _missing_task_ids(conn, [parent_id, child_id])
         if missing:
             raise ValueError(f"unknown task(s): {', '.join(missing)}")
@@ -1527,6 +1537,7 @@ def link_tasks(
             raise ValueError(
                 f"linking {parent_id} -> {child_id} would create a cycle: {format_cycle_path(cycle)}"
             )
+        waits.check(conn, child_id, added=(parent_id,))
         _link(conn, parent_id, child_id)
         # If child was ready but parent is not yet terminal, demote child to todo
         # (archived counts as terminal, matching _parents_satisfied/recompute_ready).
@@ -2075,6 +2086,10 @@ def _claim_and_open_run(
 ) -> Optional[int]:
     """CAS ``source_status -> running`` (and still ``expect_assignee``'s, when given), open a
     run row, emit ``claimed``; None when the CAS lost. Caller holds the txn."""
+    try:
+        waits.check(conn, task_id)
+    except waits.WaitRefused:
+        return None
     cur = conn.execute(
         f"""
         UPDATE tasks
@@ -3073,6 +3088,7 @@ def edit_task(
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
+    comment_author: Optional[str] = None,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
@@ -3090,74 +3106,85 @@ def block_task(
     """
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
-    with write_txn(conn):
-        cur_row = conn.execute(
-            "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
-        ).fetchone()
-        if cur_row is None:
-            return False
-        # The breaker (``_record_task_failure``) parks cards ``blocked`` with no
-        # ``block_kind`` and no ``blocked`` event -- the policy is the
-        # supervisor's, not the kernel's -- but the transition guard below only
-        # matches running/ready, so that policy could never be attached later
-        # (#117363). Classify in place; never re-type or flap status. A caller
-        # asserting run ownership (``expected_run_id``) cannot own a parked
-        # card -- its run is over -- so it is refused like any stale worker.
-        if cur_row["status"] == "blocked":
-            if kind is None or expected_run_id is not None or _row_get(cur_row, "block_kind") is not None:
-                return False
-            classified = conn.execute(
-                "UPDATE tasks SET block_kind = ?, block_recurrences = 1 "
-                "WHERE id = ? AND status = 'blocked' AND block_kind IS NULL "
-                "AND current_run_id IS NULL",
-                (kind, task_id),
-            ).rowcount
-            if classified != 1:
-                return False
-            _append_event(conn, task_id, "blocked", {
-                "kind": kind, "reason": reason, "classified_in_place": True,
-            })
-            return True
-        source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
-        requested_kind = kind
-        rekind_reason = None
-        # ``dependency`` only waits on incomplete parents. A worker filing that
-        # kind with none open would park in ``todo`` and ``recompute_ready``
-        # would promote+respawn it context-free on the next tick. Re-kind to
-        # ``needs_input`` so it is sticky until a human unblocks.
-        if kind == "dependency" and _parents_satisfied(conn, task_id):
-            kind = "needs_input"
-            rekind_reason = "no_open_parent"
-        new_status, event_kind, set_sql, params, payload = _route_block(
-            kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
-            prev_recurrences=int(_row_get(cur_row, "block_recurrences") or 0),
-        )
-        if rekind_reason:
-            payload["requested_kind"] = requested_kind
-            payload["rekind_reason"] = rekind_reason
-        sql = f"""
-                UPDATE tasks
-                   SET status        = '{new_status}',
-                       claim_lock    = NULL,
-                       claim_expires = NULL,
-                       worker_pid    = NULL,
-                       {set_sql}
-                 WHERE id = ?
-                   AND status IN ('running', 'ready')
-                """
-        params = (*params, task_id)
-        if expected_run_id is not None:
-            sql += " AND current_run_id = ?"
-            params = (*params, int(expected_run_id))
-        if conn.execute(sql, params).rowcount != 1:
-            return False
-        run_id = _end_or_synthesize_run(
-            conn, task_id, outcome="blocked", status="blocked", summary=reason, synthesize=bool(reason),
-        )
-        _append_event(conn, task_id, event_kind, payload, run_id=run_id)
-        blocked_task = get_task(conn, task_id)
-    _fire_task_hook("kanban_task_blocked", blocked_task, task_id, run_id, reason=reason)
+    with waits.writer(conn):
+        result = _block_locked(conn, task_id, reason, kind, expected_run_id, comment_author)
+    if result is None:
+        return False
+    blocked_task, run_id = result
+    if blocked_task:
+        _fire_task_hook("kanban_task_blocked", blocked_task, task_id, run_id, reason=reason)
     return True
+
+
+def _block_locked(conn, task_id, reason, kind, expected_run_id, comment_author):
+    cur_row = conn.execute(
+        "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    if cur_row is None:
+        return None
+    # The breaker (``_record_task_failure``) parks cards ``blocked`` with no
+    # ``block_kind`` and no ``blocked`` event -- the policy is the
+    # supervisor's, not the kernel's -- but the transition guard below only
+    # matches running/ready, so that policy could never be attached later
+    # (#117363). Classify in place; never re-type or flap status. A caller
+    # asserting run ownership (``expected_run_id``) cannot own a parked
+    # card -- its run is over -- so it is refused like any stale worker.
+    if cur_row["status"] == "blocked":
+        if kind is None or expected_run_id is not None or _row_get(cur_row, "block_kind") is not None:
+            return None
+        classified = conn.execute(
+            "UPDATE tasks SET block_kind = ?, block_recurrences = 1 "
+            "WHERE id = ? AND status = 'blocked' AND block_kind IS NULL "
+            "AND current_run_id IS NULL",
+            (kind, task_id),
+        ).rowcount
+        if classified != 1:
+            return None
+        waits.validate_park(conn, task_id, reason, comment_author, "BLOCKED")
+        _append_event(conn, task_id, "blocked", {
+            "kind": kind, "reason": reason, "classified_in_place": True,
+        })
+        return (None, None)
+    source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
+    requested_kind = kind
+    rekind_reason = None
+    # ``dependency`` only waits on incomplete parents. A worker filing that
+    # kind with none open would park in ``todo`` and ``recompute_ready``
+    # would promote+respawn it context-free on the next tick. Re-kind to
+    # ``needs_input`` so it is sticky until a human unblocks.
+    if kind == "dependency" and _parents_satisfied(conn, task_id):
+        kind = "needs_input"
+        rekind_reason = "no_open_parent"
+    new_status, event_kind, set_sql, params, payload = _route_block(
+        kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
+        prev_recurrences=int(_row_get(cur_row, "block_recurrences") or 0),
+    )
+    if rekind_reason:
+        payload["requested_kind"] = requested_kind
+        payload["rekind_reason"] = rekind_reason
+    sql = f"""
+            UPDATE tasks
+               SET status        = '{new_status}',
+                   claim_lock    = NULL,
+                   claim_expires = NULL,
+                   worker_pid    = NULL,
+                   {set_sql}
+             WHERE id = ?
+               AND status IN ('running', 'ready')
+            """
+    params = (*params, task_id)
+    if expected_run_id is not None:
+        sql += " AND current_run_id = ?"
+        params = (*params, int(expected_run_id))
+    if conn.execute(sql, params).rowcount != 1:
+        return None
+    waits.validate_park(conn, task_id, reason, comment_author, "BLOCKED")
+    run_id = _end_or_synthesize_run(
+        conn, task_id, outcome="blocked", status="blocked", summary=reason, synthesize=bool(reason),
+    )
+    _append_event(conn, task_id, event_kind, payload, run_id=run_id)
+    blocked_task = get_task(conn, task_id)
+    return blocked_task, run_id
 
 
 def _route_block(
@@ -3507,43 +3534,7 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
     when that is where it left off), closing any leaked run first."""
     now = int(time.time())
     with write_txn(conn):
-        resume_status = (
-            _resume_status_from_events(conn, task_id)
-            if _task_status(conn, task_id) == "blocked"
-            else "ready"
-        )
-        _reclaim_dangling_run(
-            conn, task_id, statuses=("blocked", "scheduled"), now=now,
-            note="invariant recovery on unblock",
-        )
-        # Re-gate on parent completion before restoring the source phase.
-        landing_status = _landing_status_after_parents(conn, task_id)
-        new_status = (
-            "review"
-            if landing_status == "ready" and resume_status == "review"
-            else landing_status
-        )
-        # ``block_kind``/``block_recurrences`` deliberately survive the unblock:
-        # resetting them is the amnesia that let cron-unblock <-> re-block loop
-        # unbounded; only complete_task clears them. ``consecutive_failures``
-        # (the dispatcher's spawn/crash counter) IS reset — a deliberate unblock
-        # is a fresh start for the retry budget.
-        cur = conn.execute(
-            "UPDATE tasks SET status = ?, current_run_id = NULL, scheduled_until = NULL, "
-            "consecutive_failures = 0, last_failure_error = NULL "
-            "WHERE id = ? AND status IN ('blocked', 'scheduled')", (new_status, task_id),
-        )
-        if cur.rowcount != 1:
-            return False
-        _append_event(
-            conn, task_id, "unblocked",
-            (
-                {"status": new_status, "resume_status": resume_status}
-                if new_status != "ready" or resume_status != "ready"
-                else None
-            ),
-        )
-        return True
+        return waits.unblock_locked(conn, task_id, now)
 
 
 def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
