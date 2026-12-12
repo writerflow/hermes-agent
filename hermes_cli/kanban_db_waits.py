@@ -84,11 +84,15 @@ def parse_wait(reason: str | None, now: float, *, proposal=False) -> Wait:
 def _park(conn, card, phase, now):
     if phase not in _PARKS.values():
         return None, Wait()
+    # Dashboard edits can repeat the current phase. A different intervening
+    # phase retires the old wait, even if the card later returns to this phase.
     event = conn.execute(
         """SELECT id, kind, payload FROM task_events WHERE task_id=?
            AND kind IN ('blocked','scheduled','dependency_wait','block_loop_detected',
                         'unblocked','promoted','completed','archived','specified','review_reopened','status')
-           ORDER BY id DESC LIMIT 1""", (card,)
+           AND NOT (kind='status' AND CASE WHEN json_valid(payload)
+               THEN coalesce(json_extract(payload, '$.status') = ?, 0) ELSE 0 END)
+           ORDER BY id DESC LIMIT 1""", (card, phase)
     ).fetchone()
     if not event or _PARKS.get(event["kind"]) != phase:
         return None, Wait()
@@ -172,13 +176,17 @@ def _native(conn, card):
     )}
 
 
-def _snapshot(conn, root, proposed, added, now, *, include=()):
+def _snapshot(conn, root, proposed, added, now, members):
     facts, choices, errors = {}, {}, {}
-    queue = deque([root, *include])
+    queue = deque([root])
     count = 0
     end = deadline.get() or time.monotonic() + 5
-    while queue:
-        card = queue.popleft()
+    # Warning members contribute facts to the token. Their own dependencies
+    # are advisory unless also reachable from the requester's prerequisites.
+    advisory = deque(members)
+    while queue or advisory:
+        required = bool(queue)
+        card = queue.popleft() if required else advisory.popleft()
         if card in facts:
             continue
         if len(facts) >= _LIMIT_CARDS or time.monotonic() >= end:
@@ -205,10 +213,11 @@ def _snapshot(conn, root, proposed, added, now, *, include=()):
         if count > _LIMIT_EDGES:
             raise WaitRefused("Too many requirements", {"version": 1, "error": "incomplete"})
         fact["requires"] = sorted(parents)
-        queue.extend(fact["requires"])
-        queue.extend(wait.alternatives)
+        if required:
+            queue.extend(fact["requires"])
+            queue.extend(wait.alternatives)
     for fact in facts.values():
-        fact["requires"] = [p for p in fact["requires"] if facts[p]["phase"] not in _TERMINAL]
+        fact["requires"] = [p for p in fact["requires"] if p not in facts or facts[p]["phase"] not in _TERMINAL]
     return facts, choices, errors
 
 
@@ -231,7 +240,7 @@ def evidence(conn, card, *, proposed=None, added=(), index=None, original=None):
                        else _local_members(conn, card, request["resolver"], now))
             if members:
                 warnings = [dict(request, dependents=members, action="answer_on_requester")]
-    facts, choices, errors = _snapshot(conn, card, proposed, added, now, include=members)
+    facts, choices, errors = _snapshot(conn, card, proposed, added, now, members)
     graph = {k: f["requires"] for k, f in facts.items()}
     path = _cycle(graph, card)
     edge = path[:2] if path and path[-1] == card and (proposed is not None or added) else None
@@ -484,12 +493,12 @@ def writer(conn, *, allow_nested=False):
         conn.execute(f"PRAGMA busy_timeout={original}")
 
 
-def schedule_locked(conn, task_id, reason, comment_author, expected_run_id, *, until=None) -> bool:
+def schedule_locked(conn, task_id, reason, comment_author, expected_run_id, *, until=None, native_timer=True) -> bool:
     from hermes_cli import kanban_db as kb
 
     from hermes_cli.kanban_db_schedule import resolve_deadline
 
-    wake = resolve_deadline(reason, until)
+    wake = resolve_deadline(reason, until) if native_timer else None
     original = _row(conn, task_id)
     params: list = [wake, task_id]
     sql = """

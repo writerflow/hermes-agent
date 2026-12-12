@@ -134,7 +134,9 @@ def _move_locked(conn, args, before):
         if args.carry_park is None:
             kb.add_comment(conn, card, kanban._profile_author(), f"UNBLOCK: {args.reason}")
     elif args.mode == "hold" and status in ("todo", "ready"):
-        if not waits.schedule_locked(conn, card, args.reason, kanban._profile_author(), None):
+        # The controller releases this hold explicitly. Its explanatory text
+        # must not opt the card into native timer scheduling.
+        if not waits.schedule_locked(conn, card, args.reason, kanban._profile_author(), None, native_timer=False):
             _reject("stale")
     return changed
 

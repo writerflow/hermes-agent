@@ -851,3 +851,60 @@ def test_dashboard_drag_does_not_reactivate_a_superseded_park(board, capsys):
     assert kb.schedule_task(conn, b, reason=f"waits_for: {a}")
     dashboard.update_task(a, dashboard.UpdateTaskBody(status="triage"), board="default")
     assert read(a, capsys)["verdict"] == "clear"
+
+
+def test_same_phase_dashboard_update_preserves_pending_prerequisite(board):
+    from fastapi import HTTPException
+    from plugins.kanban.dashboard import plugin_api as dashboard
+
+    conn, _ = board
+    a = kb.create_task(conn, title="first")
+    b = kb.create_task(conn, title="second")
+    for attempt in range(kb.BLOCK_RECURRENCE_LIMIT):
+        if attempt:
+            assert kb.unblock_task(conn, a)
+        assert kb.block_task(conn, a, reason=f"waits_for: {b}", kind="needs_input")
+    assert kb.get_task(conn, a).status == "triage"
+    closing = dashboard.UpdateTaskBody(status="scheduled", block_reason=f"waits_for: {a}")
+    with pytest.raises(HTTPException):
+        dashboard.update_task(b, closing, board="default")
+    change = dashboard.UpdateTaskBody(status="triage", priority=7)
+    dashboard.update_task(a, change, board="default")
+    assert kb.get_task(conn, a).priority == 7
+    old = snapshot(board)
+    with pytest.raises(HTTPException) as exc:
+        dashboard.update_task(b, closing, board="default")
+    assert a in str(exc.value.detail) and b in str(exc.value.detail)
+    assert snapshot(board) == old
+
+
+def test_warning_member_missing_its_own_target_does_not_block_requester(board, capsys):
+    conn, _ = board
+    a, b = pair(conn)
+    assert kb.schedule_task(conn, a, reason="waits_for: adrian/operator")
+    initial = read(a, capsys)
+    assert move(a, initial["token"], carry=initial["request"]["park"]) == 0
+    target = kb.create_task(conn, title="later removed")
+    assert kb.schedule_task(conn, b, reason=f"waits_for: {target}")
+    assert kb.delete_task(conn, target)
+    after = read(a, capsys)
+    assert after["verdict"] == "clear"
+    assert after["warnings"][0]["dependents"] == [b]
+    assert command("wait-check", b, "--json") != 0
+    assert kb.claim_task(conn, a)
+
+
+@pytest.mark.parametrize("marker", ["2020-01-01T00:00:00Z", "2099-01-01T00:00:00Z"])
+def test_guarded_hold_reason_cannot_arm_a_native_timer(board, capsys, marker):
+    conn, _ = board
+    a, _ = pair(conn)
+    metadata = kb.board_metadata_path("default")
+    metadata.parent.mkdir(parents=True, exist_ok=True)
+    metadata.write_text(json.dumps({"wait_holder": "holder"}))
+    reason = f"waiting for approval; old reminder SCHEDULED_UNTIL={marker}"
+    assert command("guarded-move", a, "--expect", read(a, capsys)["token"], "--owner", "holder",
+                   "--mode", "hold", "--reason", reason, "--json") == 0
+    kb.recompute_ready(conn)
+    held = kb.get_task(conn, a)
+    assert held.status == "scheduled" and held.scheduled_until is None
+    assert kb.claim_task(conn, a) is None
