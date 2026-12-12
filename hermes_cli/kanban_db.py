@@ -3117,6 +3117,7 @@ def block_task(
 
 
 def _block_locked(conn, task_id, reason, kind, expected_run_id, comment_author):
+    original = waits._row(conn, task_id)
     cur_row = conn.execute(
         "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
@@ -3140,7 +3141,7 @@ def _block_locked(conn, task_id, reason, kind, expected_run_id, comment_author):
         ).rowcount
         if classified != 1:
             return None
-        waits.validate_park(conn, task_id, reason, comment_author, "BLOCKED")
+        waits.validate_park(conn, task_id, reason, comment_author, "BLOCKED", original=original)
         _append_event(conn, task_id, "blocked", {
             "kind": kind, "reason": reason, "classified_in_place": True,
         })
@@ -3178,7 +3179,7 @@ def _block_locked(conn, task_id, reason, kind, expected_run_id, comment_author):
         params = (*params, int(expected_run_id))
     if conn.execute(sql, params).rowcount != 1:
         return None
-    waits.validate_park(conn, task_id, reason, comment_author, "BLOCKED")
+    waits.validate_park(conn, task_id, reason, comment_author, "BLOCKED", original=original)
     run_id = _end_or_synthesize_run(
         conn, task_id, outcome="blocked", status="blocked", summary=reason, synthesize=bool(reason),
     )
@@ -3660,6 +3661,9 @@ def invalidate_descendants_for_parent_reopen(
                 f"(will resume via '{resume_status}').", now,
             )
             invalidated.append(entry)
+        for entry in invalidated:
+            if entry["prior_status"] == "done":
+                waits.check(conn, entry["id"])
     if not caller_owns_txn:
         # Standalone: committed above, audit trail durable, safe to kill now.
         # Composed calls leave this to the caller post-commit.

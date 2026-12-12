@@ -117,7 +117,12 @@ def _validate_children_graph(children: list) -> None:
             if in_deg[nb] == 0:
                 queue.append(nb)
     if seen != len(children):
-        raise ValueError("cyclic dependency detected in decomposed children list")
+        from hermes_cli.kanban_db_waits import _cycle
+
+        graph = {i: child.get("parents") or [] for i, child in enumerate(children)}
+        path = _cycle(graph, next(i for i, count in enumerate(in_deg) if count))
+        witness = " -> ".join(f"child[{i}]" for i in path)
+        raise ValueError(f"cyclic dependency detected in decomposed children list: {witness}")
 
 
 def decompose_triage_task(

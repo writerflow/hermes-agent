@@ -13,6 +13,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 
+park_reply: ContextVar[tuple | None] = ContextVar("kanban_park_reply", default=None)
 deadline: ContextVar[float | None] = ContextVar("kanban_wait_deadline", default=None)
 _TERMINAL = {"done", "archived"}
 _PARKS = {"blocked": "blocked", "scheduled": "scheduled",
@@ -41,6 +42,9 @@ class Wait:
 
 def _future(value, now):
     try:
+        if not re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", value):
+            return False
         stamp = datetime.fromisoformat(value)
         return stamp.tzinfo is not None and stamp.timestamp() > now
     except (ValueError, OSError, OverflowError):
@@ -83,7 +87,7 @@ def _park(conn, card, phase, now):
     event = conn.execute(
         """SELECT id, kind, payload FROM task_events WHERE task_id=?
            AND kind IN ('blocked','scheduled','dependency_wait','block_loop_detected',
-                        'unblocked','promoted','completed','archived','specified','review_reopened')
+                        'unblocked','promoted','completed','archived','specified','review_reopened','status')
            ORDER BY id DESC LIMIT 1""", (card,)
     ).fetchone()
     if not event or _PARKS.get(event["kind"]) != phase:
@@ -96,7 +100,10 @@ def _park(conn, card, phase, now):
         return None, Wait(error="invalid_history")
     wait = parse_wait(payload.get("reason"), now)
     if phase == "scheduled" and payload.get("scheduled_until") is not None:
-        # A timed wake ends a mandatory dependency, not the operator's question.
+        timer = payload["scheduled_until"]
+        actual = conn.execute("SELECT scheduled_until FROM tasks WHERE id=?", (card,)).fetchone()
+        if type(timer) is not int or timer <= 0 or not actual or timer != actual[0]:
+            return None, Wait(error="invalid_history")
         wait = Wait(person=wait.person)
     return event["id"], wait
 
@@ -165,9 +172,9 @@ def _native(conn, card):
     )}
 
 
-def _snapshot(conn, root, proposed, added, now):
+def _snapshot(conn, root, proposed, added, now, *, include=()):
     facts, choices, errors = {}, {}, {}
-    queue = deque([root])
+    queue = deque([root, *include])
     count = 0
     end = deadline.get() or time.monotonic() + 5
     while queue:
@@ -209,33 +216,49 @@ def canonical(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
 
 
-def evidence(conn, card, *, proposed=None, added=(), index=None):
+def evidence(conn, card, *, proposed=None, added=(), index=None, original=None):
     from hermes_cli import kanban_db as kb
 
-    facts, choices, errors = _snapshot(conn, card, proposed, added, time.time())
+    now = time.time()
+    request, warnings, members = None, [], []
+    if proposed is None and not added:
+        row = _row(conn, card)
+        if not row:
+            raise WaitRefused("Required card unavailable")
+        request = _request(conn, card, row["phase"])
+        if request:
+            members = (index.members(card, request["resolver"]) if index is not None
+                       else _local_members(conn, card, request["resolver"], now))
+            if members:
+                warnings = [dict(request, dependents=members, action="answer_on_requester")]
+    facts, choices, errors = _snapshot(conn, card, proposed, added, now, include=members)
     graph = {k: f["requires"] for k, f in facts.items()}
     path = _cycle(graph, card)
     edge = path[:2] if path and path[-1] == card and (proposed is not None or added) else None
     reason = None
     if not path and (choices or errors) and card not in _solvable(graph, choices, errors):
         reason = errors.get(card, "unresolved_wait")
-    request, warnings = None, []
-    if proposed is None and not added:
-        request = _request(conn, card, facts[card]["phase"])
-        if request:
-            index = index if index is not None else _dependents(conn)
-            members = index.members(card, request["resolver"])
-            if members:
-                warnings = [dict(request, dependents=members, action="answer_on_requester")]
+    if (path or reason) and original is not None:
+        # A refused proposal describes the candidate edge separately. Its
+        # token covers the original root and the inspected prerequisites.
+        fact = dict(original)
+        if fact["tenant"] is None:
+            del fact["tenant"]
+        wait = _current_wait(conn, card, fact["phase"], now)
+        parents = _native(conn, card) | set(wait.required)
+        fact["requires"] = sorted(p for p in parents if p not in facts or facts[p]["phase"] not in _TERMINAL)
+        if wait.alternatives:
+            fact["alternatives"] = list(wait.alternatives)
+        facts[card] = fact
     data = dict(board=kb.get_current_board(), card=card, request=request, warnings=warnings)
     token = hashlib.sha256(canonical(dict(data, facts=facts))).hexdigest()
     verdict = "cycle" if path else "unknown" if reason else "clear"
     return dict(data, version=1, token=token, verdict=verdict, reason=reason, path=path, edge=edge)
 
 
-def check(conn, card, *, park=False, reason=None, added=()):
+def check(conn, card, *, park=False, reason=None, added=(), original=None):
     wait = parse_wait(reason, time.time(), proposal=True) if park else None
-    result = evidence(conn, card, proposed=wait, added=added)
+    result = evidence(conn, card, proposed=wait, added=added, original=original)
     if result["verdict"] == "cycle":
         edge = result["edge"]
         label = f"edge {edge[0]} -> {edge[1]} closes a cycle" if edge else "reachable cycle"
@@ -244,13 +267,13 @@ def check(conn, card, *, park=False, reason=None, added=()):
         raise WaitRefused(f"Cannot verify local wait ({result['reason']})", result)
 
 
-def validate_park(conn, card, reason, author, label, *, deadline=None):
+def validate_park(conn, card, reason, author, label, *, deadline=None, original=None):
     """After the run/status CAS, before events, hooks or leaving the write transaction."""
     from hermes_cli import kanban_db as kb
 
-    if deadline is not None and deadline <= time.time():
+    if deadline is not None and deadline <= time.time() and _MARKER.match((reason or "").lstrip()):
         raise WaitRefused("The wait deadline has passed")
-    check(conn, card, park=True, reason=None if deadline is not None else reason)
+    check(conn, card, park=True, reason=None if deadline is not None else reason, original=original)
     if author and reason:
         kb.add_comment(conn, card, author, f"{label}: {reason}")
 
@@ -261,7 +284,10 @@ def _request(conn, card, phase):
     latest = conn.execute(
         """SELECT kind, payload FROM task_events WHERE task_id=?
            AND kind IN ('blocked','scheduled','dependency_wait','block_loop_detected',
-                        'wait_carried','wait_resolved','completed','archived') ORDER BY id DESC LIMIT 1""",
+                        'wait_carried','wait_resolved','completed','archived')
+           AND NOT (kind='dependency_wait' AND CASE WHEN json_valid(payload)
+               THEN coalesce(json_extract(payload, '$.demoted'), 0) ELSE 0 END = 1)
+           ORDER BY id DESC LIMIT 1""",
         (card,),
     ).fetchone()
     if latest and latest["kind"] == "wait_carried":
@@ -292,6 +318,37 @@ class _Index:
         return sorted(c for c in seen - {root} if self.owners[c] == resolver)
 
 
+def _local_members(conn, root, resolver, now):
+    """Follow reverse dependencies from this question. Ready peers are unrelated."""
+    reverse = {}
+    stop = deadline.get() or time.monotonic() + 5
+    for row in conn.execute("SELECT id, status FROM tasks WHERE status IN ('scheduled','blocked','todo','triage')"):
+        if time.monotonic() >= stop:
+            raise WaitRefused("Decision coverage incomplete", {"version": 1, "error": "incomplete"})
+        for parent in _current_wait(conn, row["id"], row["status"], now).required:
+            reverse.setdefault(parent, set()).add(row["id"])
+    seen, todo, members = {root}, [root], []
+    edges = 0
+    while todo:
+        parent = todo.pop()
+        children = conn.execute("SELECT child_id FROM task_links WHERE parent_id=? LIMIT ?",
+                                (parent, _LIMIT_EDGES + 1))
+        linked = {r[0] for r in children} | reverse.get(parent, set())
+        edges += len(linked)
+        if edges > _LIMIT_EDGES or time.monotonic() >= stop:
+            raise WaitRefused("Decision coverage incomplete", {"version": 1, "error": "incomplete"})
+        for child in linked - seen:
+            seen.add(child)
+            if len(seen) > _LIMIT_CARDS:
+                raise WaitRefused("Decision coverage incomplete", {"version": 1, "error": "incomplete"})
+            row = _row(conn, child)
+            if row and row["phase"] not in _TERMINAL:
+                todo.append(child)
+                if row["owner"] == resolver:
+                    members.append(child)
+    return sorted(members)
+
+
 def _dependents(conn):
     """Build the reverse mandatory graph once per operator listing."""
     rows = conn.execute(
@@ -307,6 +364,8 @@ def _dependents(conn):
     for row in rows:
         card = row["id"]
         wait = _current_wait(conn, card, row["status"], now)
+        if wait.error == "invalid_history":
+            raise WaitRefused("Decision coverage incomplete", {"version": 1, "error": "incomplete"})
         for parent in (_native(conn, card) | set(wait.required)) & owners.keys():
             count += 1
             if count > _LIMIT_EDGES:
@@ -410,6 +469,12 @@ def writer(conn, *, allow_nested=False):
     try:
         with kb.write_txn(conn, allow_nested=allow_nested):
             yield
+            if pending := park_reply.get():
+                target, output = pending
+                encoded = canonical(evidence(conn, target))
+                if len(encoded) >= 1024 * 1024:
+                    raise WaitRefused("Incomplete reply", {"version": 1, "error": "incomplete"})
+                output.append(encoded.decode())
     except sqlite3.OperationalError as exc:
         if kbc._is_busy_error(exc):
             raise WaitRefused("Board busy", {"version": 1, "error": "busy"}) from exc
@@ -419,13 +484,17 @@ def writer(conn, *, allow_nested=False):
         conn.execute(f"PRAGMA busy_timeout={original}")
 
 
-def schedule_locked(conn, task_id, reason, comment_author, expected_run_id) -> bool:
+def schedule_locked(conn, task_id, reason, comment_author, expected_run_id, *, until=None) -> bool:
     from hermes_cli import kanban_db as kb
 
-    params: list = [task_id]
+    from hermes_cli.kanban_db_schedule import resolve_deadline
+
+    wake = resolve_deadline(reason, until)
+    original = _row(conn, task_id)
+    params: list = [wake, task_id]
     sql = """
         UPDATE tasks
-           SET status       = 'scheduled',
+           SET status       = 'scheduled', scheduled_until = ?,
                claim_lock   = NULL,
                claim_expires= NULL,
                worker_pid   = NULL
@@ -437,9 +506,10 @@ def schedule_locked(conn, task_id, reason, comment_author, expected_run_id) -> b
         params.append(int(expected_run_id))
     if conn.execute(sql, params).rowcount != 1:
         return False
-    validate_park(conn, task_id, reason, comment_author, "SCHEDULED")
+    validate_park(conn, task_id, reason, comment_author, "SCHEDULED", deadline=wake, original=original)
     run_id = kb._end_or_synthesize_run(
         conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
     )
-    kb._append_event(conn, task_id, "scheduled", {"reason": reason}, run_id=run_id)
+    extra = {"scheduled_until": wake} if wake is not None else {}
+    kb._append_event(conn, task_id, "scheduled", {"reason": reason, **extra}, run_id=run_id)
     return True

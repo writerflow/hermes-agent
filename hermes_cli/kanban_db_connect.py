@@ -59,13 +59,41 @@ def _resolve_busy_timeout_ms() -> int:
     return _kb._env_int("HERMES_KANBAN_BUSY_TIMEOUT_MS", DEFAULT_BUSY_TIMEOUT_MS, minimum=1)
 
 
+def _remaining_seconds(limit):
+    from hermes_cli.kanban_db_waits import deadline
+
+    end = deadline.get()
+    if end is None:
+        return limit
+    left = end - time.monotonic()
+    if left <= 0:
+        raise sqlite3.OperationalError("database is busy")
+    return min(limit, left)
+
+
+@contextlib.contextmanager
+def _init_guard():
+    from hermes_cli.kanban_db_waits import deadline
+
+    if deadline.get() is None:
+        with _INIT_LOCK:
+            yield
+        return
+    if not _INIT_LOCK.acquire(timeout=_remaining_seconds(threading.TIMEOUT_MAX)):
+        raise sqlite3.OperationalError("database is busy")
+    try:
+        yield
+    finally:
+        _INIT_LOCK.release()
+
+
 def _sqlite_connect(path: Path) -> sqlite3.Connection:
     """Open a Kanban SQLite connection via ``connect_tracked``: while registered,
     byte-level probes of the file are refused because an ``open()``/``close()``
     would cancel this process's POSIX advisory locks (see ``sqlite_safe_read``)."""
     from hermes_cli.sqlite_safe_read import connect_tracked
 
-    busy_timeout_ms = _resolve_busy_timeout_ms()
+    busy_timeout_ms = max(1, int(1000 * _remaining_seconds(_resolve_busy_timeout_ms() / 1000)))
     conn = connect_tracked(
         path,
         connect_fn=sqlite3.connect,
@@ -142,7 +170,8 @@ def _cross_process_init_lock(path: Path):
             except OSError:
                 return False
 
-        acquired = poll_until(_try_lock, _INIT_LOCK_TIMEOUT_SECONDS, _INIT_LOCK_POLL_SECONDS)
+        acquired = poll_until(_try_lock, _remaining_seconds(_INIT_LOCK_TIMEOUT_SECONDS), _INIT_LOCK_POLL_SECONDS)
+        _remaining_seconds(_INIT_LOCK_TIMEOUT_SECONDS)
         if not acquired:
             _kb._log.warning(
                 "kanban init lock for %s not acquired within %.0fs — proceeding "
@@ -605,7 +634,7 @@ def repair_db(db_path: Optional[Path] = None, *, board: Optional[str] = None) ->
         repaired, post = _attempt_index_reindex_repair(resolved, index_names)
         # The file changed on disk; force the next connect() in this process
         # to re-probe instead of trusting the stale healthy-path cache.
-        with _INIT_LOCK:
+        with _init_guard():
             _INITIALIZED_PATHS.discard(str(resolved))
         return RepairResult(
             status="repaired" if repaired else "corrupt",
@@ -661,7 +690,7 @@ def _open_configured(path: Path, under_lock) -> tuple[sqlite3.Connection, Any]:
     try:
         conn.row_factory = sqlite3.Row
         conn.text_factory = _kb._lossy_text
-        with _INIT_LOCK:
+        with _init_guard():
             # WAL doesn't work on network filesystems; the helper falls back to
             # DELETE with one ERROR log (see sqlite_support._WAL_INCOMPAT_MARKERS).
             from sqlite_support import apply_wal_with_fallback
@@ -771,7 +800,7 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> s
         # "no such table: tasks" (empty re-create) or "no such table: task_runs" (an older board)
         # for the rest of the process's life. Drop the stale entry and re-init.
         conn.close()
-        with _INIT_LOCK:
+        with _init_guard():
             # Drop the stale cache entry and fall through to the full init path, which re-runs the header
             # and integrity probes and the schema script under the cross-process lock. See #83445.
             _INITIALIZED_PATHS.discard(resolved)
@@ -834,7 +863,7 @@ def init_db(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> P
     _refuse_dead_board_resurrection(path, board)
     path.parent.mkdir(parents=True, exist_ok=True)
     # Clear the cache entry so connect() re-runs schema + migrations.
-    with _INIT_LOCK:
+    with _init_guard():
         _INITIALIZED_PATHS.discard(str(path.resolve()))
     with contextlib.closing(connect(path)):
         pass

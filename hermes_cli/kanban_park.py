@@ -11,6 +11,8 @@ def apply_parks(conn, ids, as_json, park, success, failure):
         raise ValueError("--json requires a single task")
     failed = False
     for card in ids:
+        output = []
+        capture = waits.park_reply.set((card, output) if as_json else None)
         try:
             if not park(card):
                 raise waits.WaitRefused(failure(card))
@@ -22,9 +24,11 @@ def apply_parks(conn, ids, as_json, park, success, failure):
             failed = True
         else:
             if as_json:
-                print(waits.canonical(observe(conn, card)).decode())
+                print(output[0])
             else:
                 print(success(card))
+        finally:
+            waits.park_reply.reset(capture)
     return int(failed)
 
 

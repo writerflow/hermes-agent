@@ -166,31 +166,7 @@ def schedule_task(
     ``unblock_task`` is the only exit. Raises ``ValueError`` for a non-blank
     ``until`` or a ``SCHEDULED_UNTIL`` marker that does not parse, before any
     write, so the caller learns its park would have had no timer."""
-    from hermes_cli import kanban_db as _kb
-
-    deadline = resolve_deadline(reason, until)
     from hermes_cli import kanban_db_waits as waits
+
     with waits.writer(conn):
-        params: list[Any] = [deadline, task_id]
-        sql = """
-            UPDATE tasks
-               SET status       = 'scheduled',
-                   claim_lock   = NULL,
-                   claim_expires= NULL,
-                   worker_pid   = NULL,
-                   scheduled_until = ?
-             WHERE id = ?
-               AND status IN ('todo', 'ready', 'running', 'blocked')
-        """
-        if expected_run_id is not None:
-            sql += " AND current_run_id = ?"
-            params.append(int(expected_run_id))
-        if conn.execute(sql, params).rowcount != 1:
-            return False
-        waits.validate_park(conn, task_id, reason, comment_author, "SCHEDULED", deadline=deadline)
-        run_id = _kb._end_or_synthesize_run(
-            conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
-        )
-        extra = {"scheduled_until": deadline} if deadline is not None else {}
-        _kb._append_event(conn, task_id, "scheduled", {"reason": reason, **extra}, run_id=run_id)
-        return True
+        return waits.schedule_locked(conn, task_id, reason, comment_author, expected_run_id, until=until)

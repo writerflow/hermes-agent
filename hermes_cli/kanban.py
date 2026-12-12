@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import sqlite3
 import os
 import shlex
 import sys
@@ -139,7 +140,28 @@ def _check_dispatcher_presence(hermes_home: Optional[Path] = None) -> tuple[bool
 
 def kanban_command(args: argparse.Namespace) -> int:
     """Entry point from ``hermes kanban …``; returns a shell-style exit code."""
+    from hermes_cli.kanban_db_waits import deadline
+
     action = getattr(args, "kanban_action", None)
+    if action not in ("block", "schedule", "link", "create", "guarded-move", "resolve-wait", "wait-check"):
+        return _run_kanban(args, action)
+    budget = deadline.set(deadline.get() or time.monotonic() + 5)
+    try:
+        return _run_kanban(args, action)
+    finally:
+        deadline.reset(budget)
+
+
+def _command_error(args, exc, prefix="kanban"):
+    if getattr(args, "json", False) and args.kanban_action in (
+            "block", "schedule", "guarded-move", "resolve-wait", "wait-check"):
+        code = "busy" if kbc._is_busy_error(exc) else "invalid" if isinstance(exc, ValueError) else "internal"
+        print(json.dumps({"version": 1, "error": code}))
+        return 1
+    return _err(f"{prefix}: {exc}")
+
+
+def _run_kanban(args, action):
     if not action:
         parser = getattr(args, "_kanban_parser", None)
         if parser is not None:
@@ -192,16 +214,16 @@ def kanban_command(args: argparse.Namespace) -> int:
         # "no such table: tasks" on first use from a fresh HERMES_HOME.
         try:
             kb.init_db()
-        except Exception as exc:
-            return _err(f"kanban: could not initialize database: {exc}")
+        except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+            return _command_error(args, exc, "kanban: could not initialize database")
 
         handler = _HANDLERS.get(action)
         if not handler:
             return _err(f"kanban: unknown action {action!r}", 2)
         try:
             return int(handler(args) or 0)
-        except (ValueError, RuntimeError, PermissionError) as exc:
-            return _err(f"kanban: {exc}")
+        except (ValueError, RuntimeError, PermissionError, sqlite3.OperationalError) as exc:
+            return _command_error(args, exc)
 
 
 # --- Handlers ---
@@ -1024,7 +1046,7 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
         # Validate before any write so a bad --until never half-applies a bulk park.
         resolve_deadline(reason, until)
     except ValueError as e:
-        return _err(f"kanban schedule: {e}")
+        return _command_error(args, e, "kanban schedule")
     author = _profile_author()
     ids = _bulk_ids(args)
     suffix = f": {reason}" if reason else ""

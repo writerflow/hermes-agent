@@ -624,3 +624,230 @@ def test_guarded_move_checks_the_original_tenant(board, capsys):
     assert move(a, token) != 0
     assert json.loads(capsys.readouterr().out)["error"] == "stale"
     assert snapshot(board) == before
+
+
+@pytest.mark.parametrize("name", [
+    "clear", "cycle", "unknown", "request", "warning", "carried", "resolved", "refused",
+])
+def test_producer_matches_published_evidence(board, name, monkeypatch):
+    from hermes_cli import kanban_db_waits as waits
+
+    root = Path(__file__).parents[1] / "fixtures/kanban/wait-evidence/v1"
+    case = json.loads((root / "inputs.json").read_bytes())[name]
+    seed = case["preimage"]
+    monkeypatch.setattr(kb, "get_current_board", lambda: seed["board"])
+    conn, _ = board
+    a, b = seed["card"], "t_00000002"
+    with kb.write_txn(conn):
+        for cid, fact in seed["facts"].items():
+            conn.execute("INSERT INTO tasks(id, title, status, assignee, created_at) VALUES (?, ?, ?, ?, 1)",
+                         (cid, cid, fact["phase"], fact["owner"]))
+            person = ("scheduled", {"reason": "waits_for: adrian/operator"})
+            events = {
+                "cycle": ("scheduled", {"reason": f"waits_for: {b}"}),
+                "unknown": ("scheduled", {"reason": case.get("proposal")}),
+                "request": person, "warning": person,
+                "carried": ("wait_carried", seed["request"]),
+                "resolved": ("wait_resolved", {"park": 17}),
+            }
+            kind, payload = events.get(name if cid == a else None, ("created", {}))
+            conn.execute("INSERT INTO task_events(id, task_id, kind, payload, created_at) VALUES (?, ?, ?, ?, 1)",
+                         (fact["event"], cid, kind, json.dumps(payload)))
+        if b in seed["facts"]:
+            kb._link(conn, a, b)
+    before = snapshot(board)
+    if name == "refused":
+        with pytest.raises(waits.WaitRefused) as rejected:
+            kb.schedule_task(conn, a, reason=case["proposal"])
+        result = rejected.value.envelope
+    else:
+        result = waits.evidence(conn, a)
+    assert before == snapshot(board)
+    assert waits.canonical(result) == (root / f"{name}.json").read_bytes()
+
+
+def test_reopen_rolls_back_reactivated_descendant_cycle(board):
+    from fastapi import HTTPException
+    from plugins.kanban.dashboard import plugin_api as dashboard
+
+    conn, _ = board
+    parent = kb.create_task(conn, title="done")
+    assert kb.complete_task(conn, parent, summary="parent work recorded")
+    child = kb.create_task(conn, title="dependent", parents=[parent])
+    assert kb.complete_task(conn, child, summary="child work recorded")
+    other = kb.create_task(conn, title="waiting")
+    kb.link_tasks(conn, other, child)
+    assert kb.schedule_task(conn, other, reason=f"waits_for: {child}")
+    old = snapshot(board)
+    with pytest.raises(HTTPException) as exc:
+        dashboard.update_task(parent, dashboard.UpdateTaskBody(status="todo"), board="default")
+    assert child in str(exc.value.detail) and other in str(exc.value.detail)
+    assert snapshot(board) == old
+
+
+@pytest.mark.parametrize("value", ["2099-03-12T12:00:00Z", "bad", "2001-01-01T00:00:00Z"])
+def test_combined_assignment_preserves_native_schedule(board, value):
+    from fastapi import HTTPException
+    from hermes_cli.kanban_db_schedule import resolve_deadline
+    from plugins.kanban.dashboard import plugin_api as dashboard
+
+    conn, _ = board
+    card = kb.create_task(conn, title="deadline", assignee="mark")
+    reason = f"waits_for: adrian/operator; SCHEDULED_UNTIL={value}"
+    patch = dashboard.UpdateTaskBody(status="scheduled", assignee="other", block_reason=reason)
+    old = snapshot(board)
+    if value.startswith("2099"):
+        dashboard.update_task(card, patch, board="default")
+        expected = resolve_deadline(reason, None)
+        assert expected and kb.get_task(conn, card).scheduled_until == expected
+        event = conn.execute("SELECT payload FROM task_events WHERE kind='scheduled' AND task_id=?", (card,)).fetchone()
+        assert json.loads(event[0])["scheduled_until"] == expected
+    else:
+        with pytest.raises(HTTPException):
+            dashboard.update_task(card, patch, board="default")
+        assert snapshot(board) == old
+
+
+def test_parent_demotion_retains_carried_question(board, capsys):
+    conn, _ = board
+    a, b = pair(conn)
+    assert kb.schedule_task(conn, a, reason="waits_for: adrian/operator")
+    before = read(a, capsys)
+    assert move(a, before["token"], carry=before["request"]["park"]) == 0
+    parent = kb.create_task(conn, title="new parent")
+    assert kb.link_tasks(conn, parent, a)
+    after = read(a, capsys)
+    assert after["request"] == before["request"]
+    assert after["warnings"][0]["dependents"] == [b]
+    assert kb.schedule_task(conn, a, reason="new request")
+    assert read(a, capsys)["request"] is None
+
+
+def test_cli_busy_includes_initialization(board, capsys):
+    import time
+    from threading import Event, Thread
+
+    conn, _ = board
+    a, _ = pair(conn)
+    before = snapshot(board)
+    ready, release = Event(), Event()
+    path = kb.kanban_db_path()
+
+    def busy():
+        with kbc.connect_closing(path) as peer, kb.write_txn(peer):
+            ready.set()
+            release.wait(7)
+
+    worker = Thread(target=busy)
+    worker.start()
+    try:
+        assert ready.wait(10)
+        start = time.monotonic()
+        assert command("schedule", a, "pause", "--json") != 0
+        assert time.monotonic() - start < 5.5
+        assert json.loads(capsys.readouterr().out) == {"version": 1, "error": "busy"}
+        assert snapshot(board) == before
+    finally:
+        release.set()
+        worker.join(10)
+    assert command("schedule", a, "pause", "--json") == 0
+
+
+def test_invalid_until_returns_a_structured_error(board, capsys):
+    a, _ = pair(board[0])
+    old = snapshot(board)
+    assert command("schedule", a, "test", "--until", "bad", "--json") != 0
+    assert json.loads(capsys.readouterr().out) == {"version": 1, "error": "invalid"}
+    assert snapshot(board) == old
+
+
+def test_question_ignores_disconnected_cards(board, capsys):
+    from hermes_cli.kanban_db_waits import _LIMIT_CARDS
+
+    conn, _ = board
+    a, b = pair(conn)
+    with kb.write_txn(conn):
+        conn.executemany(
+            "INSERT INTO tasks(id, title, status, created_at) VALUES (?, 'other', 'ready', 1)",
+            [(f"other_{i}",) for i in range(_LIMIT_CARDS + 1)],
+        )
+    assert command("schedule", a, "waits_for: adrian/operator", "--json") == 0
+    assert json.loads(capsys.readouterr().out)["warnings"][0]["dependents"] == [b]
+    assert read(a, capsys)["warnings"][0]["dependents"] == [b]
+
+
+def test_incomplete_json_park_evidence_rolls_back(board, monkeypatch, capsys):
+    from hermes_cli import kanban_db_waits as waits
+    a, _ = pair(board[0])
+    old = snapshot(board)
+    observe = waits.evidence
+
+    def unavailable(conn, *args, **kwargs):
+        if kwargs.get("proposed") is None:
+            raise waits.WaitRefused("Incomplete", {"version": 1, "error": "incomplete"})
+        return observe(conn, *args, **kwargs)
+
+    monkeypatch.setattr(waits, "evidence", unavailable)
+    assert command("schedule", a, "pause", "--json") != 0
+    assert snapshot(board) == old
+    assert json.loads(capsys.readouterr().out)["error"] == "incomplete"
+
+
+def test_decompose_identifies_ordered_sibling_loop(board):
+    from hermes_cli.kanban_db_graph import decompose_triage_task
+
+    conn, _ = board
+    root = kb.create_task(conn, title="root", triage=True)
+    old = snapshot(board)
+    children = [{"title": "first", "parents": [1]}, {"title": "second", "parents": [0]}]
+    with pytest.raises(ValueError) as exc:
+        decompose_triage_task(conn, root, root_assignee=None, children=children)
+    assert "child[0] -> child[1] -> child[0]" in str(exc.value)
+    assert snapshot(board) == old
+
+
+def test_impossible_offset_is_not_a_deadline(board):
+    a, b = pair(board[0])
+    old = snapshot(board)
+    with pytest.raises(ValueError):
+        kb.schedule_task(board[0], a, reason=f"waits_for: {b} until 2099-01-01T00:00:00+00:99")
+    assert snapshot(board) == old
+
+
+def test_unbacked_timer_does_not_break_a_cycle(board, capsys):
+    conn, _ = board
+    a, b = pair(conn)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status='scheduled' WHERE id=?", (a,))
+        kb._append_event(conn, a, "scheduled", {"reason": f"waits_for: {b}", "scheduled_until": "bad"})
+    assert read(a, capsys)["verdict"] in ("cycle", "unknown")
+
+
+def test_decision_list_discloses_damaged_history(board, capsys):
+    conn, _ = board
+    a, _ = pair(conn)
+    assert kb.schedule_task(conn, a, reason="waits_for: adrian/operator")
+    with kb.write_txn(conn):
+        conn.execute("UPDATE task_events SET payload='{' WHERE kind='scheduled' AND task_id=?", (a,))
+    meta = kb.board_metadata_path("default")
+    meta.parent.mkdir(parents=True, exist_ok=True)
+    meta.write_text(json.dumps({"wait_operator": kanban._profile_author()}))
+    assert command("wait-check", "--decisions", "--json") != 0
+    assert json.loads(capsys.readouterr().out)["error"] == "incomplete"
+
+
+def test_dashboard_drag_does_not_reactivate_a_superseded_park(board, capsys):
+    from plugins.kanban.dashboard import plugin_api as dashboard
+
+    conn, _ = board
+    a = kb.create_task(conn, title="first")
+    b = kb.create_task(conn, title="second")
+    for attempt in range(kb.BLOCK_RECURRENCE_LIMIT):
+        if attempt:
+            assert kb.unblock_task(conn, a)
+        assert kb.block_task(conn, a, reason=f"waits_for: {b}", kind="needs_input")
+    assert kb.get_task(conn, a).status == "triage"
+    dashboard.update_task(a, dashboard.UpdateTaskBody(status="ready"), board="default")
+    assert kb.schedule_task(conn, b, reason=f"waits_for: {a}")
+    dashboard.update_task(a, dashboard.UpdateTaskBody(status="triage"), board="default")
+    assert read(a, capsys)["verdict"] == "clear"
