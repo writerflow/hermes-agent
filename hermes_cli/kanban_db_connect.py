@@ -18,6 +18,7 @@ import threading
 import time
 from dataclasses import dataclass
 from dataclasses import field
+from functools import partial
 from agent.deadline import poll_until
 from hermes_cli.kanban_db_schedule import backfill_scheduled_deadlines
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing
@@ -96,8 +97,7 @@ def _sqlite_connect(path: Path, *, existing_only: bool = False) -> sqlite3.Conne
     busy_timeout_ms = max(1, int(1000 * _remaining_seconds(_resolve_busy_timeout_ms() / 1000)))
     conn = connect_tracked(
         path.resolve().as_uri() + "?mode=rw" if existing_only else path,
-        **({"uri": True} if existing_only else {}),
-        connect_fn=sqlite3.connect,
+        connect_fn=partial(sqlite3.connect, uri=True) if existing_only else sqlite3.connect,
         isolation_level=None,
         timeout=busy_timeout_ms / 1000.0,
     )

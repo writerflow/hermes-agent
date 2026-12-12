@@ -9,6 +9,8 @@
   },
   "card": "t_0123456789abcdef",
   "completed_event": {
+    "created_at": 1797060004,
+    "id": 2,
     "kind": "completed",
     "payload": {
       "guarded_completion": {
@@ -19,7 +21,8 @@
       },
       "result_len": 0,
       "summary": "conveyor-finish f01f01f01f01f01f01f01f01f01f01ab OPS-593 done"
-    }
+    },
+    "run_id": 1
   },
   "holder": "conveyor",
   "refusals": [
@@ -51,6 +54,8 @@
   "summary": "conveyor-finish f01f01f01f01f01f01f01f01f01f01ab OPS-593 done",
   "tenant": "conveyor",
   "verified_worker_park": {
+    "created_at": 1797060004,
+    "id": 4,
     "kind": "scheduled",
     "payload": {
       "reason": "implement done",

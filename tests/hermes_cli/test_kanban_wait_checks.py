@@ -1010,6 +1010,7 @@ def test_guarded_completion_rolls_back_when_completion_event_cannot_be_written(b
 @pytest.mark.parametrize("worker", [True, False])
 def test_schedule_proves_run_only_when_the_caller_supplies_its_run(board, capsys, monkeypatch, worker):
     conn, _ = board
+    monkeypatch.setattr(kb.time, "time", lambda: 1797060004)
     card = kb.create_task(conn, title="Card", assignee="adrian")
     claim = kb.claim_task(conn, card, expect_assignee="adrian")
     assert claim is not None and claim.current_run_id is not None
@@ -1025,7 +1026,9 @@ def test_schedule_proves_run_only_when_the_caller_supplies_its_run(board, capsys
     if worker:
         root = Path(__file__).resolve().parents[1] / "fixtures/kanban/guarded-completion/v1"
         expected = json.loads((root / "example.json").read_bytes())["verified_worker_park"]
-        assert {"kind": park.kind, "run_id": park.run_id, "payload": park.payload} == expected
+        assert command("show", card, "--json") == 0
+        [event] = [row for row in json.loads(capsys.readouterr().out)["events"] if row["kind"] == "scheduled"]
+        assert event == expected
     else:
         assert "verified_run" not in park.payload
 
@@ -1043,6 +1046,7 @@ def test_guarded_completion_refuses_a_worker_invocation(board, capsys, monkeypat
 
 def test_guarded_completion_uses_the_shared_revision_bytes(board, capsys, monkeypatch):
     conn, _ = board
+    monkeypatch.setattr(kb.time, "time", lambda: 1797060004)
     root = Path(__file__).resolve().parents[1] / "fixtures/kanban/guarded-completion/v1"
     preimage = (root / "revision-preimage.json").read_bytes()
     projection = json.loads(preimage)
@@ -1060,8 +1064,9 @@ def test_guarded_completion_uses_the_shared_revision_bytes(board, capsys, monkey
                    "--revision", fixture["revision"], "--attempt", fixture["attempt"],
                    "--summary", fixture["summary"], "--json") == 0
     assert json.loads(capsys.readouterr().out) == fixture["success"]
-    [event] = [event for event in kb.list_events(conn, task) if event.kind == "completed"]
-    assert {"kind": event.kind, "payload": event.payload} == fixture["completed_event"]
+    assert command("show", task, "--json") == 0
+    [event] = [row for row in json.loads(capsys.readouterr().out)["events"] if row["kind"] == "completed"]
+    assert event == fixture["completed_event"]
 
 
 @pytest.mark.parametrize("change", ["claim", "unsatisfied-parent", "oversize"])
@@ -1219,3 +1224,25 @@ def test_guarded_completion_refuses_a_carried_decision(board, capsys):
     expected = json.loads((root / "example.json").read_bytes())["active_decision_refusal"]
     assert json.loads(capsys.readouterr().out) == expected
     assert snapshot(board) == before
+
+
+def test_guarded_completion_refuses_legacy_event_ids_without_migrating(board, capsys):
+    from hermes_cli import kanban_db_waits as waits
+
+    conn, _ = board
+    card = kb.create_task(conn, title="Card", assignee="conveyor", tenant="conveyor")
+    args, _, _ = guarded_completion_request(conn, card, capsys)
+    with kbc.write_txn(conn):
+        conn.execute("ALTER TABLE task_events RENAME TO modern_events")
+        conn.execute("CREATE TABLE task_events (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, "
+                     "run_id INTEGER, kind TEXT NOT NULL, payload TEXT, created_at INTEGER NOT NULL)")
+        conn.execute("INSERT INTO task_events SELECT * FROM modern_events")
+        conn.execute("DROP TABLE modern_events")
+    token = waits.evidence(conn, card)["token"]
+    args = (*args[:3], token, *args[4:])
+    schema = conn.execute("SELECT sql FROM sqlite_master WHERE name='task_events'").fetchone()[0]
+    before = snapshot(board)
+    assert command(*args) == 1
+    assert json.loads(capsys.readouterr().out) == {"version": 1, "error": "incomplete"}
+    assert snapshot(board) == before
+    assert conn.execute("SELECT sql FROM sqlite_master WHERE name='task_events'").fetchone()[0] == schema

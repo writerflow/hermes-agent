@@ -43,6 +43,18 @@ def _revision(conn, card, title, body):
     return hashlib.sha256(canonical).hexdigest()
 
 
+def _has_ordered_events(conn):
+    columns = conn.execute("PRAGMA table_info(task_events)").fetchall()
+    primary_key = [(column["name"], column["type"].upper())
+                   for column in columns if column["pk"]]
+    schema = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'task_events'"
+    ).fetchone()
+    return primary_key == [("id", "INTEGER")] and bool(
+        schema and re.search(r"\bAUTOINCREMENT\b", schema[0], flags=re.IGNORECASE)
+    )
+
+
 def complete(conn, args):
     if not re.fullmatch(r"[0-9a-f]{64}", args.expect) or not re.fullmatch(r"[0-9a-f]{64}", args.revision):
         _refuse("invalid")
@@ -58,6 +70,8 @@ def complete(conn, args):
     applied = False
     try:
         with waits.writer(conn):
+            if not _has_ordered_events(conn):
+                _refuse("incomplete")
             task = kb.get_task(conn, card)
             if (not task or task.status != "ready" or task.tenant != args.tenant
                     or task.assignee != "conveyor" or task.claim_lock is not None
