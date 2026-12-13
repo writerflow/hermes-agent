@@ -1033,6 +1033,34 @@ def test_schedule_proves_run_only_when_the_caller_supplies_its_run(board, capsys
         assert "verified_run" not in park.payload
 
 
+@pytest.mark.parametrize("invalid", ["already-ended", "missing", "other-task", "ignored-update"])
+def test_worker_schedule_requires_closing_its_own_run(board, capsys, monkeypatch, invalid):
+    conn, _ = board
+    card = kb.create_task(conn, title="Card", assignee="adrian")
+    claim = kb.claim_task(conn, card, expect_assignee="adrian")
+    assert claim is not None and claim.current_run_id is not None
+    run = claim.current_run_id
+    other = kb.create_task(conn, title="Other card", assignee="adrian")
+    with kbc.write_txn(conn):
+        if invalid == "already-ended":
+            conn.execute("UPDATE task_runs SET ended_at = 1797060004 WHERE id = ?", (run,))
+        elif invalid == "missing":
+            conn.execute("DELETE FROM task_runs WHERE id = ?", (run,))
+        elif invalid == "other-task":
+            conn.execute("UPDATE task_runs SET task_id = ? WHERE id = ?", (other, run))
+        else:
+            conn.execute(
+                "CREATE TRIGGER skip_close BEFORE UPDATE OF ended_at ON task_runs "
+                "BEGIN SELECT RAISE(IGNORE); END"
+            )
+    monkeypatch.setenv("HERMES_KANBAN_TASK", card)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run))
+    before = snapshot(board)
+    assert command("schedule", card, "implement done") == 1
+    capsys.readouterr()
+    assert snapshot(board) == before
+
+
 def test_guarded_completion_refuses_a_worker_invocation(board, capsys, monkeypatch):
     conn, _ = board
     card = kb.create_task(conn, title="Card", tenant="conveyor", assignee="conveyor")

@@ -1815,7 +1815,7 @@ def _end_run(
     error: Optional[str] = None, metadata: Optional[dict] = None, status: Optional[str] = None,
 ) -> Optional[int]:
     """Close the active run (``status`` defaults to ``outcome``) and clear
-    ``current_run_id``; None when no run was active (never-claimed task).
+    ``current_run_id``; return the ID only if this task’s run was closed.
 
     ``worker_pid`` / ``worker_started_at`` / ``claim_lock`` stay on the closed
     row: they are the only evidence left of the OS process once the task row
@@ -1825,7 +1825,7 @@ def _end_run(
     run_id = _current_run_id(conn, task_id)
     if run_id is None:
         return None
-    conn.execute(
+    closed = conn.execute(
         """
         UPDATE task_runs
            SET status        = ?,
@@ -1835,13 +1835,13 @@ def _end_run(
                metadata      = ?,
                ended_at      = ?,
                claim_expires = NULL
-         WHERE id = ?
+         WHERE id = ? AND task_id = ?
            AND ended_at IS NULL
         """,
-        (status or outcome, outcome, summary, error, _json_or_null(metadata), now, run_id),
+        (status or outcome, outcome, summary, error, _json_or_null(metadata), now, run_id, task_id),
     )
     conn.execute("UPDATE tasks SET current_run_id = NULL WHERE id = ?", (task_id,))
-    return run_id
+    return run_id if closed.rowcount == 1 else None
 
 
 def _first_line(text: Optional[str], limit: int) -> str:

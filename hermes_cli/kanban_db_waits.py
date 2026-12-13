@@ -516,11 +516,16 @@ def schedule_locked(conn, task_id, reason, comment_author, expected_run_id, *, u
     if conn.execute(sql, params).rowcount != 1:
         return False
     validate_park(conn, task_id, reason, comment_author, "SCHEDULED", deadline=wake, original=original)
+    # Only a worker needs proof of an actual close. A synthetic run cannot provide it.
     run_id = kb._end_or_synthesize_run(
-        conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
+        conn, task_id, outcome="scheduled", status="scheduled", summary=reason,
+        synthesize=expected_run_id is None and bool(reason),
     )
     extra = {"scheduled_until": wake} if wake is not None else {}
-    if expected_run_id is not None and run_id == int(expected_run_id):
+    if expected_run_id is not None:
+        if run_id is None or run_id <= 0 or run_id != int(expected_run_id):
+            # Raise inside writer() so the task, claim and any park comment roll back together.
+            raise WaitRefused("Cannot close the expected worker run", {"version": 1, "error": "stale"})
         extra["verified_run"] = run_id
     kb._append_event(conn, task_id, "scheduled", {"reason": reason, **extra}, run_id=run_id)
     return True
