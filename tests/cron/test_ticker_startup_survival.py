@@ -71,6 +71,38 @@ def test_multiplex_ticker_survives_a_raising_gate_without_ticking_ungated(tmp_pa
     assert ticks == [], "a raising gate must not tick the ungated home list"
 
 
+def test_raising_gate_at_startup_fails_the_startup_pass_closed(tmp_path, caplog):
+    """A gate that raises while the startup pass runs must not recover, heartbeat or register
+    anything (fail closed), and the ticker thread survives to keep failing its cycles (OPS-616)."""
+    from cron.scheduler_provider import InProcessCronScheduler
+
+    home = tmp_path / "default"
+    (home / "cron").mkdir(parents=True)
+    recovered, beats, registered = [], [], []
+    stop = threading.Event()
+
+    def broken_gate(name, h):
+        raise RuntimeError("gate boom")
+
+    with patch("cron.scheduler.tick", side_effect=lambda **kw: None), \
+            patch("cron.executions.recover_interrupted_executions",
+                  side_effect=lambda: recovered.append(1) or 0), \
+            patch("cron.jobs.record_ticker_heartbeat", side_effect=lambda *a, **k: beats.append(1)), \
+            patch("cron.scheduler_ownership.register_ticked_homes", side_effect=registered.append), \
+            caplog.at_level("ERROR"):
+        thread = _run_ticker(InProcessCronScheduler(), stop,
+                             profile_homes=[("default", home)], profile_gate=broken_gate)
+        _wait_until(lambda: sum("gate boom" in r.getMessage() for r in caplog.records) >= 2)
+        alive = thread.is_alive()
+        stop.set()
+        thread.join(timeout=5)
+    assert alive, "ticker thread died when the startup gate raised"
+    assert recovered == [], "a raising gate must not run startup recovery"
+    assert beats == [], "a raising gate must not heartbeat"
+    assert all(call == [] for call in registered), registered
+    assert not (home / "cron" / "ticker_heartbeat").exists()
+
+
 def test_housekeeping_restarts_a_dead_ticker(monkeypatch):
     """The supervisor is the outer layer: a ticker that ended without a stop request is respawned
     on the next housekeeping tick; one that ended BECAUSE of the stop request is not."""

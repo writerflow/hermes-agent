@@ -226,10 +226,12 @@ def test_gated_out_fail_open_tick_leaves_the_gateway_store_status_alone(tmp_path
     monkeypatch.setattr(profiles, "profiles_to_serve", _enumeration_fails)
     monkeypatch.setattr(profiles, "_check_gateway_running", lambda _home: True)
     monkeypatch.setattr("cron.scheduler_provider.resolve_cron_scheduler", InProcessCronScheduler)
-    ticked, beats, cleared = [], [], []
+    ticked, beats, cleared, recovered = [], [], [], []
     monkeypatch.setattr("cron.scheduler.tick", lambda **_kw: ticked.append(True))
     monkeypatch.setattr(jobs, "record_ticker_heartbeat", lambda success=False: beats.append(success))
     monkeypatch.setattr(jobs, "clear_ticker_error", lambda: cleared.append(True))
+    monkeypatch.setattr(
+        "cron.executions.recover_interrupted_executions", lambda: recovered.append(True) or 0)
     stop = threading.Event()
     # One real scheduler cycle, with no wall-clock wait.
     monkeypatch.setattr(stop, "wait", lambda _timeout: stop.set())
@@ -237,5 +239,6 @@ def test_gated_out_fail_open_tick_leaves_the_gateway_store_status_alone(tmp_path
     web_server._start_desktop_cron_ticker(stop, interval=0)
 
     assert ticked == []
-    assert True not in beats  # at most the startup liveness beat, never a success
+    assert beats == []  # the store is gateway-owned: no startup beat, no cycle beat
+    assert recovered == []  # and no startup recovery sweep either
     assert cleared == []
