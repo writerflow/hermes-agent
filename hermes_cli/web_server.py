@@ -148,7 +148,8 @@ def _start_desktop_cron_ticker(stop_event: threading.Event, interval: int = 60) 
 
                 enable_profile_log_routing(initial_profile_homes)
                 _log.info(
-                    "Desktop cron scheduler will tick %d profile(s): %s",
+                    "Desktop cron scheduler serving %d profile(s) (gateway-owned ones are skipped "
+                    "each cycle; the scheduler logs the gated counts): %s",
                     len(initial_profile_homes),
                     [name for name, _home in initial_profile_homes],
                 )
@@ -157,7 +158,8 @@ def _start_desktop_cron_ticker(stop_event: threading.Event, interval: int = 60) 
             _log.exception("Desktop cron: profile enumeration failed; ticking active profile only")
         if "profile_homes" not in start_kwargs:
             # Fail open to this backend's own store behind the same gate. A gated-out profile is
-            # neither ticked nor heartbeated, so Desktop never marks the gateway's store healthy.
+            # not ticked, not heartbeated and not recovered at startup either, so Desktop never
+            # marks the gateway's store healthy or writes into it.
             start_kwargs["profile_homes"] = lambda: [(own_name, own_home)]
             start_kwargs["profile_gate"] = profile_gate
     else:

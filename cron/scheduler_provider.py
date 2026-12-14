@@ -115,6 +115,21 @@ def routed_profile_fire(home=None) -> bool:
     return hermes_home_key(target) != hermes_home_key(get_routing_process_hermes_home())
 
 
+def _gate_homes(profile_homes, profile_gate) -> tuple[int, list]:
+    """Enumerate the served homes and apply ``profile_gate``: ``(served_count, passing)``.
+
+    ``passing`` holds ``(name, home)`` pairs the gate accepted. This is the ONE place the gate is
+    applied, for the startup pass and every cycle alike, so the startup pass can never touch a
+    store the per-cycle gate stands down for (OPS-616), and callers log counts from this result
+    instead of probing a second time. A gate that raises propagates: the caller fails that pass
+    closed, never open (#100489, #111010).
+    """
+    enumerated = [_profile_entry(e) for e in _existing_profile_homes(profile_homes)]
+    if profile_gate is None:
+        return len(enumerated), enumerated
+    return len(enumerated), [(name, home) for name, home in enumerated if profile_gate(name, home)]
+
+
 @contextlib.contextmanager
 def _profile_cron_scope(home):
     """Scope the calling thread to one profile's home + cron store for the block."""
@@ -654,8 +669,8 @@ class InProcessCronScheduler(CronScheduler):
         profile_bot_platforms=None,
     ):
         """Tick every profile's store, each scoped via ``_profile_cron_scope``. ``profile_gate(name,
-        home)``, when given, is consulted every cycle; a rejected profile is neither ticked nor
-        heartbeated."""
+        home)``, when given, is consulted by the startup pass and every cycle; a rejected profile is
+        neither ticked, heartbeated, registered nor recovered."""
         from cron.scheduler import tick as cron_tick
         from cron.scheduler import CronTickYielded, _is_fd_exhaustion
         from cron.jobs import clear_ticker_error, record_ticker_error, record_ticker_heartbeat
@@ -663,12 +678,25 @@ class InProcessCronScheduler(CronScheduler):
         from cron.dispatch_hold import note_dispatching, note_held_profiles
         from cron.scheduler_preflight import primary_routes_pass
 
-        initial_homes = _existing_profile_homes(profile_homes)
-        register_ticked_homes([_profile_entry(entry)[1] for entry in initial_homes])
+        # The startup pass goes through the same gate as every cycle: a profile the gate stands
+        # down for (a gateway owns its store) is not registered as "ticked here", not recovered and
+        # not heartbeated. Its dead-owner claims are recovered by the tick-path reap
+        # (``_maybe_reap_dead_owners``, throttled per home) on the first cycle that ticks it after
+        # the gate frees it, so takeover recovery is that much later than a startup sweep, never
+        # skipped. This also covers a restart where the old gateway still holds the home: the home
+        # is gated out now and picked up on the cycle after the old owner exits. A gate that
+        # raises fails this pass closed: nothing is registered or written.
+        try:
+            served_count, initial_homes = _gate_homes(profile_homes, profile_gate)
+        except BaseException as e:
+            logger.error("Cron startup gate error; startup pass skipped: %s", e, exc_info=True)
+            served_count, initial_homes = 0, []
+        register_ticked_homes([home for _name, home in initial_homes])
         logger.info(
-            "Multiplex cron scheduler started for %d profile(s): %s%s",
-            len(initial_homes),
-            [p[0] if isinstance(p, tuple) else p for p in initial_homes],
+            "Multiplex cron scheduler started: %d served, %d gated out (not ticked, not touched), "
+            "%d ticking: %s%s",
+            served_count, served_count - len(initial_homes), len(initial_homes),
+            [name for name, _home in initial_homes],
             " (re-enumerated every cycle)" if callable(profile_homes) else "",
         )
 
@@ -704,8 +732,7 @@ class InProcessCronScheduler(CronScheduler):
         # Recovery + heartbeat per profile; one broken store must not abort startup for the others.
         # A profile may have been deleted since this snapshot was taken; never recreate a deleted home's
         # cron workspace via the heartbeat below (#47368).
-        for entry in initial_homes:
-            _, home = _profile_entry(entry)
+        for _name, home in initial_homes:
             try:
                 with _profile_cron_scope(home):
                     recovered = self.recover_interrupted()
@@ -735,9 +762,7 @@ class InProcessCronScheduler(CronScheduler):
             # tick the ungated set — the exact stand-down the Desktop gate exists for (#100489).
             cycle_homes: list = []
             try:
-                enumerated = [_profile_entry(e) for e in _existing_profile_homes(profile_homes)]
-                if profile_gate is not None:
-                    enumerated = [(name, home) for name, home in enumerated if profile_gate(name, home)]
+                _, enumerated = _gate_homes(profile_homes, profile_gate)
                 cycle_homes = enumerated
                 # Republish the owned set BEFORE any tick: the per-profile yield gate asks
                 # "do I own cron for this home?" and a profile added or gated out this cycle
