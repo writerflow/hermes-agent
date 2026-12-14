@@ -29,7 +29,9 @@ jobs:
     name: Tag, draft, and start the canary build
     runs-on: ubuntu-latest
     # A dispatch from a feature branch would tag unmerged code as the canary.
-    if: github.ref_name == github.event.repository.default_branch
+    # Forks have no release channel of their own: the protected channel they
+    # would read belongs to NousResearch/hermes-agent and fails the authority check.
+    if: github.repository == 'NousResearch/hermes-agent' && github.ref_name == github.event.repository.default_branch
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
