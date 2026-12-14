@@ -1575,11 +1575,30 @@ class StoreHolder:
 
     def list_meta_prefix(self, prefix: str) -> list[tuple[str, str]]:
         """``[(key, value), ...]`` for state_meta keys starting with the literal
-        ``prefix`` (LIKE wildcards escaped) — e.g. ``loop:<session_id>`` rows."""
+        ``prefix`` (LIKE wildcards escaped) — e.g. ``loop:<session_id>`` rows.
+
+        LIKE folds ASCII case, so SQLite cannot search the ``key`` index with it alone. The first character
+        is therefore also bounded as ``key >= c AND key < successor(c)`` (both cases when it is an ASCII
+        letter) so the planner searches the index; LIKE ... ESCAPE stays as the exact filter, and
+        ``ORDER BY rowid`` keeps table order. A first character with no successor (U+10FFFF, or a step
+        into the surrogate range) falls back to the LIKE-only query."""
         if not prefix:
             return []
+        first = prefix[0]
+        starts = [first.upper(), first.lower()] if first.isascii() and first.isalpha() else [first]
+        bounds: list[str] = []
+        for char in starts:
+            successor = ord(char) + 1
+            if successor > 0x10FFFF or 0xD800 <= successor <= 0xDFFF:
+                bounds = []  # no usable upper bound: LIKE-only
+                break
+            bounds += [char, chr(successor)]
+        like = "key LIKE ? ESCAPE '\\'"
+        ranges = " OR ".join("(key >= ? AND key < ?)" for _ in bounds[::2])
+        where = f"({ranges}) AND {like}" if bounds else like
         rows = self._read_all(
-            "SELECT key, value FROM state_meta WHERE key LIKE ? ESCAPE '\\'", (_escape_like(prefix) + "%",),
+            f"SELECT key, value FROM state_meta WHERE {where} ORDER BY rowid",
+            (*bounds, _escape_like(prefix) + "%"),
         )
         return [(row[0], row[1]) for row in rows]
 
