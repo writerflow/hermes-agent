@@ -1274,3 +1274,27 @@ def test_guarded_completion_refuses_legacy_event_ids_without_migrating(board, ca
     assert json.loads(capsys.readouterr().out) == {"version": 1, "error": "incomplete"}
     assert snapshot(board) == before
     assert conn.execute("SELECT sql FROM sqlite_master WHERE name='task_events'").fetchone()[0] == schema
+
+
+def test_resolve_wait_records_who_resolved_it(board, capsys, monkeypatch):
+    conn, _ = board
+    monkeypatch.setattr(kanban, "_profile_author", lambda: "claude-code-seth")
+    task = kb.create_task(conn, title="stop", assignee="mark")
+    assert kb.block_task(conn, task, reason="waits_for: adrian/operator", kind="needs_input")
+    token = read(task, capsys)
+    park = token["request"]["park"]
+    assert command("resolve-wait", task, "--park", str(park), "--expect", token["token"], "--json") == 0
+    payloads = [json.loads(p) for (p,) in conn.execute(
+        "SELECT payload FROM task_events WHERE task_id=? AND kind='wait_resolved'", (task,))]
+    assert payloads == [{"park": park, "actor": "claude-code-seth"}]
+
+
+def test_refused_resolve_wait_records_no_event(board, capsys, monkeypatch):
+    conn, _ = board
+    monkeypatch.setattr(kanban, "_profile_author", lambda: "claude-code-seth")
+    task = kb.create_task(conn, title="stop", assignee="mark")
+    assert kb.block_task(conn, task, reason="waits_for: adrian/operator", kind="needs_input")
+    token = read(task, capsys)
+    assert command("resolve-wait", task, "--park", str(token["request"]["park"] + 1),
+                   "--expect", token["token"], "--json") != 0
+    assert not conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND kind='wait_resolved'", (task,)).fetchone()

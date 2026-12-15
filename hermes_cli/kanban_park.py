@@ -168,7 +168,8 @@ def conditional_change(conn, args):
             _reject("stale")
         if args.kanban_action == "resolve-wait":
             _match_park(before, args.park)
-            kb._append_event(conn, card, "wait_resolved", {"park": args.park})
+            from hermes_cli import kanban
+            kb._append_event(conn, card, "wait_resolved", {"park": args.park, "actor": kanban._profile_author()})
         elif args.kanban_action == "guarded-move":
             changed = _move_locked(conn, args, before)
         else:
