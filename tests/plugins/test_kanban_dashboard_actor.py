@@ -20,7 +20,6 @@ from hermes_cli import kanban_db_connect as kbc
 
 API = "/api/plugins/kanban"
 FUTURE = "2099-01-01T00:00:00+00:00"
-LIVE_HOLD_DDL = Path(__file__).resolve().parents[1] / "hermes_cli" / "fixtures" / "live_hold_ddl.sql"
 
 
 def _plugin_module():

@@ -232,6 +232,16 @@ def _own_task_env(task_id: str, var: str) -> Optional[str]:
     """``$var`` only when this worker is scoped to ``task_id``; else None."""
     return os.environ.get(var) if task_id and owned_kanban_task() == task_id else None
 
+def _worker_actor(task_id: str) -> str:
+    """Actor recorded on a board transition made by a worker tool: ``worker:<profile>`` plus
+    ``:run<id>`` when this worker owns ``task_id``'s run (so it reads differently from a person)."""
+    from hermes_cli.profiles import current_profile_name
+
+    base = f"worker:{current_profile_name('worker') or 'worker'}"
+    run_id = _worker_run_id(task_id)
+    return f"{base}:run{run_id}" if run_id else base
+
+
 def _worker_run_id(task_id: str) -> Optional[int]:
     """This worker's dispatcher run id when it is scoped to task_id."""
     raw = _own_task_env(task_id, "HERMES_KANBAN_RUN_ID")
@@ -862,7 +872,9 @@ def _handle_block(args: dict, **kw) -> str:
                f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). If the task is actually "
                f"finished or cannot proceed for another reason, call kanban_complete instead — "
                f"the completion judge will evaluate it.")
-        ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
+        ok = kb.block_task(
+            conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid),
+            actor=_worker_actor(tid), via="tool")
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
         landed_kind = kb.get_task(conn, tid).block_kind
         extra: dict = {"block_kind": landed_kind}
@@ -1305,7 +1317,8 @@ def _handle_unblock(args: dict, **kw) -> str:
     tid = str(tid)
     _enforce_worker_task_ownership(tid)
     with _board(args.get("board")) as (kb, conn):
-        _check(kb.unblock_task(conn, tid), f"could not unblock {tid} (not blocked or unknown)")
+        _check(kb.unblock_task(conn, tid, actor=_worker_actor(tid), via="tool"),
+               f"could not unblock {tid} (not blocked or unknown)")
         return _ok(task_id=tid, **_fields(kb.get_task(conn, tid), ("status",)))
 
 

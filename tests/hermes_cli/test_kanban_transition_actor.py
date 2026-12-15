@@ -117,7 +117,7 @@ def test_cli_promote_records_actor_and_a_refusal_writes_nothing(kanban_home):
         assert kb.archive_task(conn, parent, actor="x")
         conn.execute("UPDATE tasks SET status='todo' WHERE id=?", (tid,))
         conn.commit()
-    kc.run_slash(f"promote {tid} --reason testing")
+    kc.run_slash(f"promote {tid} testing")
     with kbc.connect() as conn:
         ev = _assert_one_receipt(conn, tid, "promote", "promoted_manual", "ops-tester")
         assert ev.payload["reason"] == "testing"
@@ -287,28 +287,22 @@ def test_archive_with_live_shaped_hold_tables_and_triggers_does_not_fail_after_c
     ``dashboard_triage_hold_task_update`` aborts a status change of a held task, and
     that aborts ``recompute_ready``'s WHOLE transaction, not only the held child."""
     with kbc.connect() as conn:
+        # The live tasks table carries three columns this tree's SCHEMA_SQL does not
+        # (pragma_table_info('tasks') on the live board, read-only); the hold triggers read them.
+        for ddl in ("ALTER TABLE tasks ADD COLUMN block_identity TEXT",
+                    "ALTER TABLE tasks ADD COLUMN block_identity_state TEXT NOT NULL DEFAULT 'none'",
+                    "ALTER TABLE tasks ADD COLUMN dispatch_admission_id TEXT"):
+            conn.execute(ddl)
         conn.executescript(LIVE_HOLD_DDL.read_text())
         parent = kb.create_task(conn, title="P", assignee="w")
         held = kb.create_task(conn, title="held-child", assignee="w", parents=[parent])
         free = kb.create_task(conn, title="free-child", assignee="w", parents=[parent])
-        cols = [r["name"] for r in conn.execute("PRAGMA table_info(dashboard_triage_holds)")]
-        assert "task_id" in cols and "ended_by" in cols
-        # An open hold on `held` (ended_by NULL). Fill remaining NOT NULL columns generically.
-        vals = {}
-        for r in conn.execute("PRAGMA table_info(dashboard_triage_holds)"):
-            if r["name"] == "ended_by":
-                continue
-            if r["name"] == "task_id":
-                vals["task_id"] = held
-            elif r["notnull"] and r["dflt_value"] is None and not r["pk"] == 1:
-                vals[r["name"]] = 1 if (r["type"] or "").upper().startswith("INT") else "x"
-            elif r["pk"] and (r["type"] or "").upper().startswith("INT"):
-                continue
-            elif r["notnull"] and r["dflt_value"] is None:
-                vals[r["name"]] = "x"
+        assert free
+        # One open hold (ended_by NULL) on `held`; columns per live pragma_table_info.
         conn.execute(
-            f"INSERT INTO dashboard_triage_holds ({', '.join(vals)}) VALUES ({', '.join('?' * len(vals))})",
-            tuple(vals.values()))
+            "INSERT INTO dashboard_triage_holds (hold_id, task_id, board_instance, resolver_provider, "
+            "resolver_issuer, resolver_org_id, resolver_user_id, planning_wait, enrolled_generation, "
+            "decision_id) VALUES ('h1', ?, 'b', 'p', 'i', 'o', 'u', 'w', 1, 'd')", (held,))
         conn.commit()
         held_status = kb.get_task(conn, held).status
         # The archive must complete and the receipt must exist even though the held

@@ -435,6 +435,26 @@ def test_block_happy_path(worker_env):
         conn.close()
 
 
+def test_block_records_the_worker_actor_and_a_receipt(worker_env):
+    """OPS-638: a worker's kanban_block names ``worker:<profile>:run<id>``, with one receipt."""
+    import os
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    assert json.loads(kt._handle_block({"reason": "need clarification"}))["ok"] is True
+    conn = kbc.connect()
+    try:
+        ev = [e for e in kb.list_events(conn, worker_env) if e.kind == "blocked"][-1]
+        assert ev.payload["actor"] == f"worker:test-worker:run{os.environ['HERMES_KANBAN_RUN_ID']}"
+        assert ev.payload["via"] == "tool"
+        rows = conn.execute(
+            "SELECT operation_kind, event_id FROM task_transition_receipts WHERE task_id = ?",
+            (worker_env,)).fetchall()
+        assert [(r["operation_kind"]) for r in rows] == ["block"]
+    finally:
+        conn.close()
+
+
 def test_schedule_parks_current_worker_with_reason(worker_env):
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
