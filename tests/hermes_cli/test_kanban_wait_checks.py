@@ -1298,3 +1298,69 @@ def test_refused_resolve_wait_records_no_event(board, capsys, monkeypatch):
     assert command("resolve-wait", task, "--park", str(token["request"]["park"] + 1),
                    "--expect", token["token"], "--json") != 0
     assert not conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND kind='wait_resolved'", (task,)).fetchone()
+
+
+PERSON_STYLE = ("waits_for: adrian: D-1 \u2014 where to publish. writerflow/hermes-agent is public and no branch "
+                "has the live head. Recommend: push the carry base. Plan and runbook are with Theo ({card}).")
+
+
+def _park_by_events(board, card, kind, reason):
+    """Park a card the way a pre-install board holds it: raw events, no new-code validation."""
+    conn, _ = board
+    status = {"blocked": "blocked", "scheduled": "scheduled"}[kind]
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status=? WHERE id=?", (status, card))
+        kb._append_event(conn, card, kind, {"reason": reason})
+
+
+def test_usual_person_wait_wording_is_accepted_when_it_names_a_card(board):
+    conn, _ = board
+    other = kb.create_task(conn, title="review", assignee="theo")
+    reason = PERSON_STYLE.format(card=other)
+    blocked = kb.create_task(conn, title="blocked", assignee="owen")
+    assert kb.block_task(conn, blocked, reason=reason, kind="needs_input")
+    scheduled = kb.create_task(conn, title="scheduled", assignee="owen")
+    assert kb.schedule_task(conn, scheduled, reason=reason)
+
+
+def test_card_wait_with_a_parenthetical_note_is_accepted(board, capsys):
+    conn, _ = board
+    dep = kb.create_task(conn, title="dep", assignee="maya")
+    card = kb.create_task(conn, title="waiting", assignee="owen")
+    assert kb.schedule_task(conn, card, reason=f"waits_for: {dep} (re-check on the reworded head)")
+    current = read(card, capsys)
+    assert dep in current["path"] or current["verdict"] != "unknown", current
+
+
+@pytest.mark.parametrize("clause", ["{a} and {b}", "{a} {b}", "{a} (then {b})"])
+def test_card_list_that_hides_a_second_card_is_still_refused(board, clause):
+    conn, _ = board
+    a = kb.create_task(conn, title="a", assignee="maya")
+    b = kb.create_task(conn, title="b", assignee="maya")
+    card = kb.create_task(conn, title="waiting", assignee="owen")
+    with pytest.raises(Exception) as refused:
+        assert kb.schedule_task(conn, card, reason="waits_for: " + clause.format(a=a, b=b))
+    assert "ambiguous_wait" in str(refused.value) or "ambiguous" in repr(getattr(refused.value, "envelope", ""))
+
+
+def test_card_parked_in_person_wording_before_install_accepts_children_and_links(board):
+    conn, _ = board
+    other = kb.create_task(conn, title="review", assignee="theo")
+    parked = kb.create_task(conn, title="parked", assignee="owen")
+    _park_by_events(board, parked, "blocked", PERSON_STYLE.format(card=other))
+    child = kb.create_task(conn, title="child", assignee="mark", parents=[parked])
+    assert child
+    late = kb.create_task(conn, title="late", assignee="mark")
+    assert kb.link_tasks(conn, parked, late) is not False
+
+
+def test_unreadable_wait_text_stops_only_its_own_card(board, capsys):
+    conn, _ = board
+    a = kb.create_task(conn, title="a", assignee="maya")
+    b = kb.create_task(conn, title="b", assignee="maya")
+    parked = kb.create_task(conn, title="parked", assignee="owen")
+    _park_by_events(board, parked, "blocked", f"waits_for: {a} and {b}")
+    assert read(parked, capsys)["verdict"] == "unknown"
+    child = kb.create_task(conn, title="child", assignee="mark", parents=[parked])
+    assert child
+    assert read(child, capsys)["verdict"] in ("clear", "wait")

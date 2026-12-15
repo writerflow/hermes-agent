@@ -21,6 +21,7 @@ _PARKS = {"blocked": "blocked", "scheduled": "scheduled",
 _MARKER = re.compile(r"waits_for:", re.IGNORECASE)
 _CARD = re.compile(r"t_[a-f0-9]{8,}")
 _PERSON = re.compile(r"([a-zA-Z0-9_-]+)/([a-zA-Z0-9_-]+)(?=\s|$)")
+_NOTE = re.compile(r"(.+?)\s+\(([^()]*)\)\.?", re.DOTALL)
 _DEADLINE = re.compile(r"(.+?)\s+until\s+(.+)", re.IGNORECASE)
 _LIMIT_CARDS = 4096
 _LIMIT_EDGES = 16384
@@ -64,8 +65,14 @@ def parse_wait(reason: str | None, now: float, *, proposal=False) -> Wait:
         return Wait(person=(person[1].lower(), person[2].lower()))
     deadline = _DEADLINE.fullmatch(clause)
     subject = deadline[1].strip() if deadline else clause
-    if not re.search(r"\bt_", subject, re.IGNORECASE):
+    # Only a clause that opens with a card id is a card list. Any other wording
+    # ("adrian: <decision> ... t_x") is plain text, as it was before wait checks.
+    if not _CARD.match(subject):
         return Wait()
+    # A closing parenthetical that names no card is a note, not a second requirement.
+    note = _NOTE.fullmatch(subject)
+    if note and not _CARD.search(note[2]):
+        subject = note[1]
     parts = re.split(r"\s+or\s+", subject, flags=re.IGNORECASE)
     ids = [s.strip() for s in (parts if len(parts) > 1 else subject.split(","))]
     if not all(_CARD.fullmatch(s) for s in ids):
@@ -204,7 +211,9 @@ def _snapshot(conn, root, proposed, added, now, members):
         parents = _native(conn, card) | set(wait.required)
         if card == root:
             parents.update(added)
-        if wait.error:
+        # Wording that cannot be read stops the card it is on, not the cards that
+        # depend on it: they get no requirement from it, as before wait checks.
+        if wait.error and card == root:
             errors[card] = wait.error
         if wait.alternatives:
             choices[card] = wait.alternatives
