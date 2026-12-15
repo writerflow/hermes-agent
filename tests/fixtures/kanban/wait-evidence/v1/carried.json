@@ -1,0 +1,1 @@
+{"board":"scratch","card":"t_00000001","edge":null,"path":[],"reason":null,"request":{"park":17,"resolver":"adrian","topic":"operator"},"token":"d24529c4238482d30c93479fbd38d1091c49484ce0f5098bc87f60939a0b4506","verdict":"clear","version":1,"warnings":[{"action":"answer_on_requester","dependents":["t_00000002"],"park":17,"resolver":"adrian","topic":"operator"}]}

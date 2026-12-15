@@ -739,14 +739,23 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
 @router.patch("/tasks/{task_id}")
 def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn):
-        _require_task(conn, task_id)
+        task = _require_task(conn, task_id)
         # For a combined assignee+review patch, request_review must capture the
         # current implementer before the task is routed to the reviewer.
         review_assignee_deferred = payload.status == "review" and payload.assignee is not None
-        if payload.assignee is not None and not review_assignee_deferred:
+        combined = payload.assignee is not None and payload.status in ("scheduled", "blocked")
+        reopening = (task.status in ("done", "archived") and payload.assignee is not None
+                     and payload.status in ("ready", "todo", "triage"))
+        if reopening:
+            with _map_errors(409, ValueError, RuntimeError):
+                _require_ok(_set_status_direct(conn, task_id, payload.status, reopen_owner=payload.assignee))
+        elif combined:
+            with _map_errors(409, ValueError, RuntimeError):
+                kanban_db.park_and_assign_task(conn, task_id, payload.assignee or None, payload.status, payload.block_reason)
+        elif payload.assignee is not None and not review_assignee_deferred:
             with _map_errors(409, RuntimeError):
                 _require_ok(kanban_db.assign_task(conn, task_id, payload.assignee or None))
-        if payload.status is not None:
+        if payload.status is not None and not (combined or reopening):
             _patch_status(conn, task_id, payload, review_assignee_deferred)
         for wanted, apply, _refused in _OVERRIDE_OPS:
             if wanted(payload):
@@ -786,7 +795,8 @@ def _parents_blocking_ready(conn: sqlite3.Connection, task_id: str) -> list:
     return [{"id": r["id"], "title": r["title"], "status": r["status"]} for r in rows]
 
 
-def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) -> bool:
+def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str, *,
+                       reopen_owner: str | None = None) -> bool:
     """Direct status write for drag-drop moves without a structured verb (todo<->ready,
     running<->ready) + a ``status`` event. Leaving ``running`` closes the run as 'reclaimed'
     so attempt history isn't orphaned; the worker is killed only AFTER the txn commits."""
@@ -797,6 +807,8 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
             "SELECT status, current_run_id, worker_pid, claim_lock, worker_started_at FROM tasks WHERE id = ?",
             (task_id,)).fetchone()
         if prev is None:
+            return False
+        if reopen_owner is not None and prev["status"] not in {"done", "archived"}:
             return False
         if prev["status"] == "running" and new_status == "ready":
             resume_status = kanban_db._retry_status_for_run(conn, task_id, prev["current_run_id"])
@@ -827,12 +839,18 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
             "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, ?, 'status', ?, ?)",
             (task_id, run_id, json.dumps({"status": effective_status, "requested_status": new_status}), int(time.time())))
         if reopening_satisfied_parent:
+            kanban_db.validate_task_wait(conn, task_id)
+            if reopen_owner is not None:
+                owner = kanban_db._canonical_assignee(reopen_owner or None)
+                _require_ok(kanban_db._assign_locked(conn, task_id, owner))
             # Domain-layer invalidation composes via a savepoint inside our txn and hands
             # back worker terminations to perform post-commit.
             result = kanban_db.invalidate_descendants_for_parent_reopen(conn, task_id, author="dashboard")
             terminations.extend(result["terminations"])
     for pid, claim_lock, started_at in terminations:
         kanban_db._terminate_reclaimed_worker(pid, claim_lock, started_at=started_at)
+    if reopen_owner is not None:
+        kanban_db.notify_task_updated(conn, task_id, ("assignee",))
     # Re-opening something may have made children stale.
     if effective_status in {"done", "ready", "review"}:
         kanban_db.recompute_ready(conn)

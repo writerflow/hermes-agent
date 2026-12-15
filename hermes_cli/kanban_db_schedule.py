@@ -155,6 +155,7 @@ def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
 
 def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
+    comment_author: Optional[str] = None,
     expected_run_id: Optional[int] = None, until: Optional[str] = None,
 ) -> bool:
     """Park in ``scheduled`` (waiting on time, not a human; not dispatchable).
@@ -165,29 +166,7 @@ def schedule_task(
     ``unblock_task`` is the only exit. Raises ``ValueError`` for a non-blank
     ``until`` or a ``SCHEDULED_UNTIL`` marker that does not parse, before any
     write, so the caller learns its park would have had no timer."""
-    from hermes_cli import kanban_db as _kb
+    from hermes_cli import kanban_db_waits as waits
 
-    deadline = resolve_deadline(reason, until)
-    with _kb.write_txn(conn):
-        params: list[Any] = [deadline, task_id]
-        sql = """
-            UPDATE tasks
-               SET status       = 'scheduled',
-                   claim_lock   = NULL,
-                   claim_expires= NULL,
-                   worker_pid   = NULL,
-                   scheduled_until = ?
-             WHERE id = ?
-               AND status IN ('todo', 'ready', 'running', 'blocked')
-        """
-        if expected_run_id is not None:
-            sql += " AND current_run_id = ?"
-            params.append(int(expected_run_id))
-        if conn.execute(sql, params).rowcount != 1:
-            return False
-        run_id = _kb._end_or_synthesize_run(
-            conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
-        )
-        extra = {"scheduled_until": deadline} if deadline is not None else {}
-        _kb._append_event(conn, task_id, "scheduled", {"reason": reason, **extra}, run_id=run_id)
-        return True
+    with waits.writer(conn):
+        return waits.schedule_locked(conn, task_id, reason, comment_author, expected_run_id, until=until)

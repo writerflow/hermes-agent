@@ -117,7 +117,12 @@ def _validate_children_graph(children: list) -> None:
             if in_deg[nb] == 0:
                 queue.append(nb)
     if seen != len(children):
-        raise ValueError("cyclic dependency detected in decomposed children list")
+        from hermes_cli.kanban_db_waits import _cycle
+
+        graph = {i: child.get("parents") or [] for i, child in enumerate(children)}
+        path = _cycle(graph, next(i for i, count in enumerate(in_deg) if count))
+        witness = " -> ".join(f"child[{i}]" for i in path)
+        raise ValueError(f"cyclic dependency detected in decomposed children list: {witness}")
 
 
 def decompose_triage_task(
@@ -134,8 +139,10 @@ def decompose_triage_task(
     """
     from hermes_cli.kanban_db import (
         _canonical_assignee, _link, _append_event, _insert_comment,
-        write_txn, recompute_ready,
+        recompute_ready,
     )
+
+    from hermes_cli import kanban_db_waits as waits
 
     if not children:
         return None
@@ -146,7 +153,7 @@ def decompose_triage_task(
     # ONE txn so the fan-out is atomic; helpers that open their own write_txn
     # (create_task, link_tasks, add_comment) must not be called in here.
     now = int(time.time())
-    with write_txn(conn):
+    with waits.writer(conn):
         root_row = conn.execute(
             "SELECT id, status, tenant, workspace_kind, workspace_path "
             "FROM tasks WHERE id = ?", (task_id,),
@@ -170,8 +177,8 @@ def decompose_triage_task(
                 parent_id, child_id = child_ids[p_idx], child_ids[idx]
                 _link(conn, parent_id, child_id)
                 _append_event(conn, child_id, "linked", {"parent": parent_id, "child": child_id})
-        # Root waits for the whole graph: link it under EVERY child (simpler
-        # than computing leaves; cycle-free since the root is only ever a child).
+        # Provisional sibling edges and existing root dependencies share this snapshot.
+        waits.check(conn, task_id, park=True, added=child_ids)
         for cid in child_ids:
             _link(conn, cid, task_id)
         # Flip the root triage -> todo, assignee -> orchestrator.

@@ -312,10 +312,29 @@ _SPECS = [
         _arg("--result", help="Backfilled task result text for a done task"),
         *_STEP_HANDOFF,
     ], help="Edit task fields or recovery fields on an already-completed task"),
+    _cmd("guarded-move", [
+        _TASK_ID, _arg("--expect", required=True), _arg("--owner", required=True),
+        _arg("--mode", required=True, choices=("assign", "release", "hold")),
+        _arg("--reason", required=True), _arg("--carry-park", type=int), _json_flag(),
+    ], help="Local orchestrator move conditional on current evidence and eligibility"),
+    _cmd("guarded-complete", [
+        _TASK_ID, _arg("--expect", required=True), _arg("--revision", required=True),
+        _arg("--tenant", required=True), _arg("--attempt", required=True),
+        _arg("--summary", required=True), _arg("--json", action="store_true", required=True),
+    ], help="Complete a managed card if its revision and wait evidence still match"),
+    _cmd("resolve-wait", [
+        _TASK_ID, _arg("--expect", required=True), _arg("--park", required=True, type=int), _json_flag(),
+    ], help="Trusted writer attests a verified answer for one park. Other holds remain."),
+    _cmd("wait-check", [
+        _arg("task_id", nargs="?"),
+        _arg("--decisions", action="store_true", help="List current requests for the board's wait_operator"),
+        _json_flag(),
+    ], help="Read local dependency and wait evidence as JSON"),
     _cmd("block", [
         _TASK_ID,
         _arg("reason", nargs="*", help="Reason (also appended as a comment)"),
         _bulk_ids("block"),
+        _json_flag(help="Return wait evidence for a single park"),
         _arg("--kind", choices=sorted(kb.VALID_BLOCK_KINDS),
              help="Typed block reason. 'dependency' waits in todo (auto-promoted when "
                   "parents finish, no human); 'needs_input'/'capability' go to "
@@ -330,6 +349,7 @@ _SPECS = [
              help="Wake deadline (ISO8601, e.g. 2026-10-14T09:30+03:00); the dispatcher "
                   "auto-promotes the task when it passes. No offset = the configured Hermes timezone."),
         _bulk_ids("schedule"),
+        _json_flag(help="Return wait evidence for a single park"),
     ], help="Park one or more tasks in Scheduled (waiting on time, not human input)"),
     _cmd("unblock", [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),
