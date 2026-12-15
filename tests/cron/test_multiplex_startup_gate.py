@@ -35,7 +35,7 @@ def _run_one_cycle(provider, homes, gate):
 def quiet_world(monkeypatch):
     """Real loop with ``tick`` replaced by a recorder; recovery/heartbeat/registration recorded."""
     import cron.executions as ex
-    import cron.jobs as jobs
+    from cron import jobs
     import cron.scheduler as cs
     import cron.scheduler_ownership as ownership
     import hermes_constants
@@ -103,7 +103,7 @@ def test_gateway_gate_startup_unchanged_for_owned_and_skips_foreign_owned(
     the same case as C: that profile's recovery waits for its first ticking cycle.)"""
     import gateway.run as gateway_run
     import gateway.run_sessions_only as rso
-    import gateway.status as status
+    from gateway import status
     from cron.scheduler_provider import InProcessCronScheduler
 
     homes = _homes(tmp_path)

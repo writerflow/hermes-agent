@@ -21,7 +21,7 @@ class _OwnedWorld:
 
     def __init__(self, monkeypatch, tmp_path):
         import cron.executions as ex
-        import cron.jobs as jobs
+        from cron import jobs
         import cron.scheduler as cs
         import cron.scheduler_ownership as ownership
         import cron.scheduler_provider as sp
