@@ -52,6 +52,9 @@ _BOARD_Q = Query(None, description="Kanban board slug (omit for current)")
 #: (``plugins/dashboard_auth/session_token``: ``HERMES_DASHBOARD_SESSION_TOKEN``).
 _NON_PERSON_LOGIN_PROVIDERS = frozenset({"session-token"})
 
+#: ``via`` recorded beside the actor on a board transition made through this API.
+_DASHBOARD_VIA = "dashboard"
+
 
 def _dashboard_author(request: Request, client_author: Optional[str] = None) -> str:
     """Author for a write made through the dashboard API.
@@ -623,34 +626,35 @@ class _StatusRejected(Exception):
 _RUNNING_DIRECT_MSG = "Cannot set status to 'running' directly; use the dispatcher/claim path"
 
 
-def _drag_to(conn, task_id: str, s: str) -> bool:
+def _drag_to(conn, task_id: str, s: str, actor: Optional[str] = None) -> bool:
     """Drag-drop into ready/todo/triage: blocked/scheduled -> ready re-opens via ``unblock_task``;
     leaving ``review`` goes through ``reopen_review_task`` (stale-run recovery, parent re-gate,
     ``review_reopened`` event) instead of a raw write; ``triage`` needs no current-state query."""
     current = kanban_db.get_task(conn, task_id) if s != "triage" else None
     if s == "ready" and current and current.status in ("blocked", "scheduled"):
-        return kanban_db.unblock_task(conn, task_id)
+        return kanban_db.unblock_task(conn, task_id, actor=actor, via=_DASHBOARD_VIA)
     if current is not None and current.status == "review":
         return kanban_db.reopen_review_task(conn, task_id)
-    return _set_status_direct(conn, task_id, s)
+    return _set_status_direct(conn, task_id, s, actor)
 
 
 # Status verb dispatch shared by PATCH /tasks/{id} and POST /tasks/bulk: (conn, task_id,
 # payload) -> ok. ``review`` uses request_review (never a block, so it can't trip unblock-loop
 # detection) and ``done`` pass ``force=True``: a dashboard action is a human override of a live worker claim.
 _STATUS_HANDLERS: dict[str, Any] = {
-    "done": lambda conn, tid, p: kanban_db.complete_task(
+    "done": lambda conn, tid, p, actor=None: kanban_db.complete_task(
         conn, tid, result=p.result, summary=p.summary, metadata=p.metadata, force=True),
-    "blocked": lambda conn, tid, p: kanban_db.block_task(conn, tid, reason=getattr(p, "block_reason", None)),
-    "scheduled": lambda conn, tid, p: kanban_db.schedule_task(conn, tid, reason=getattr(p, "block_reason", None)),
-    "review": lambda conn, tid, p: kanban_db.request_review(
+    "blocked": lambda conn, tid, p, actor=None: kanban_db.block_task(
+        conn, tid, reason=getattr(p, "block_reason", None), actor=actor, via=_DASHBOARD_VIA),
+    "scheduled": lambda conn, tid, p, actor=None: kanban_db.schedule_task(conn, tid, reason=getattr(p, "block_reason", None)),
+    "review": lambda conn, tid, p, actor=None: kanban_db.request_review(
         conn, tid, summary=p.summary, metadata=p.metadata, reviewer=(p.assignee or None), force=True),
-    "ready": lambda conn, tid, p: _drag_to(conn, tid, "ready"),
-    "todo": lambda conn, tid, p: _drag_to(conn, tid, "todo"),
-    "triage": lambda conn, tid, p: _drag_to(conn, tid, "triage")}
+    "ready": lambda conn, tid, p, actor=None: _drag_to(conn, tid, "ready", actor),
+    "todo": lambda conn, tid, p, actor=None: _drag_to(conn, tid, "todo", actor),
+    "triage": lambda conn, tid, p, actor=None: _drag_to(conn, tid, "triage", actor)}
 
 
-def _apply_status(conn, task_id: str, s: str, p, unknown_detail: str) -> bool:
+def _apply_status(conn, task_id: str, s: str, p, unknown_detail: str, actor: Optional[str] = None) -> bool:
     """Dispatch a status verb; raises ``_StatusRejected`` (user-facing message)
     for ``running`` or an unknown status (``unknown_detail``)."""
     if s == "running":
@@ -658,7 +662,7 @@ def _apply_status(conn, task_id: str, s: str, p, unknown_detail: str) -> bool:
     handler = _STATUS_HANDLERS.get(s)
     if handler is None:
         raise _StatusRejected(unknown_detail)
-    return handler(conn, task_id, p)
+    return handler(conn, task_id, p, actor)
 
 
 def _set_priority(conn, task_id: str, priority: int, board: Optional[str]) -> None:
@@ -682,15 +686,17 @@ _OVERRIDE_OPS = (
 )
 
 
-def _patch_status(conn, task_id: str, payload: UpdateTaskBody, review_assignee_deferred: bool) -> None:
+def _patch_status(
+    conn, task_id: str, payload: UpdateTaskBody, review_assignee_deferred: bool, actor: Optional[str] = None,
+) -> None:
     """PATCH status phase: 400 on a rejected verb, 409 when the transition is refused
     (naming the blocking parent(s) for ``ready``/``done``/``review`` so the UI renders an actionable toast)."""
     s = payload.status
     if s == "archived":
-        ok = kanban_db.archive_task(conn, task_id)
+        ok = kanban_db.archive_task(conn, task_id, actor=actor, via=_DASHBOARD_VIA)
     else:
         with _map_errors(400, _StatusRejected, ValueError):
-            ok = _apply_status(conn, task_id, s, payload, f"unknown status: {s}")
+            ok = _apply_status(conn, task_id, s, payload, f"unknown status: {s}", actor)
         if s == "review" and ok and review_assignee_deferred and not payload.assignee:
             ok = kanban_db.assign_task(conn, task_id, None)
     if ok:
@@ -737,7 +743,9 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
 
 
 @router.patch("/tasks/{task_id}")
-def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Query(None)):
+def update_task(
+    task_id: str, payload: UpdateTaskBody, request: Request, board: Optional[str] = Query(None),
+):
     with _board_conn(board) as (board, conn):
         _require_task(conn, task_id)
         # For a combined assignee+review patch, request_review must capture the
@@ -747,7 +755,7 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
             with _map_errors(409, RuntimeError):
                 _require_ok(kanban_db.assign_task(conn, task_id, payload.assignee or None))
         if payload.status is not None:
-            _patch_status(conn, task_id, payload, review_assignee_deferred)
+            _patch_status(conn, task_id, payload, review_assignee_deferred, _dashboard_author(request))
         for wanted, apply, _refused in _OVERRIDE_OPS:
             if wanted(payload):
                 with _map_errors(400, ValueError, RuntimeError):
@@ -786,7 +794,9 @@ def _parents_blocking_ready(conn: sqlite3.Connection, task_id: str) -> list:
     return [{"id": r["id"], "title": r["title"], "status": r["status"]} for r in rows]
 
 
-def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) -> bool:
+def _set_status_direct(
+    conn: sqlite3.Connection, task_id: str, new_status: str, actor: Optional[str] = None,
+) -> bool:
     """Direct status write for drag-drop moves without a structured verb (todo<->ready,
     running<->ready) + a ``status`` event. Leaving ``running`` closes the run as 'reclaimed'
     so attempt history isn't orphaned; the worker is killed only AFTER the txn commits."""
@@ -823,13 +833,26 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
                 conn, task_id, outcome="reclaimed", status="reclaimed",
                 summary=f"status changed to {effective_status} (dashboard/direct)")
             terminations.append((prev["worker_pid"], prev["claim_lock"], prev["worker_started_at"]))
-        conn.execute(
+        status_event = conn.execute(
             "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, ?, 'status', ?, ?)",
-            (task_id, run_id, json.dumps({"status": effective_status, "requested_status": new_status}), int(time.time())))
+            (task_id, run_id, json.dumps({
+                "status": effective_status, "requested_status": new_status,
+                **kanban_db._actor_fields(actor, _DASHBOARD_VIA)}), int(time.time())))
+        # Receipt kinds: todo/triage -> ready is a manual promotion, blocked/scheduled -> todo/triage
+        # an unblock; anything else (reopen from archived/done, ...) is a plain ``status`` move.
+        # The receipt points at THIS raw insert's rowid (not _append_event's).
+        if prev["status"] in ("todo", "triage") and effective_status == "ready":
+            receipt_kind = "promote"
+        elif prev["status"] in ("blocked", "scheduled") and effective_status in ("todo", "triage"):
+            receipt_kind = "unblock"
+        else:
+            receipt_kind = "status"
+        kanban_db._record_receipt(conn, task_id, receipt_kind, actor, status_event.lastrowid)
         if reopening_satisfied_parent:
             # Domain-layer invalidation composes via a savepoint inside our txn and hands
             # back worker terminations to perform post-commit.
-            result = kanban_db.invalidate_descendants_for_parent_reopen(conn, task_id, author="dashboard")
+            result = kanban_db.invalidate_descendants_for_parent_reopen(
+                conn, task_id, author=(actor or kanban_db.UNATTRIBUTED_ACTOR))
             terminations.extend(result["terminations"])
     for pid, claim_lock, started_at in terminations:
         kanban_db._terminate_reclaimed_worker(pid, claim_lock, started_at=started_at)
@@ -874,14 +897,16 @@ def delete_link(parent_id: str = Query(...), child_id: str = Query(...), board: 
         return {"ok": bool(kanban_db.unlink_tasks(conn, parent_id, child_id))}
 
 
-def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str], entry: dict) -> None:
+def _bulk_apply_one(
+    conn, tid: str, payload: BulkTaskBody, board: Optional[str], entry: dict, actor: Optional[str] = None,
+) -> None:
     """Apply the bulk patch to one task, recording refusals in ``entry`` without aborting the
     remaining ops — except a rejected status verb (``_StatusRejected`` propagates)."""
-    if payload.archive and not kanban_db.archive_task(conn, tid):
+    if payload.archive and not kanban_db.archive_task(conn, tid, actor=actor, via=_DASHBOARD_VIA):
         entry.update(ok=False, error="archive refused")
     if payload.status is not None and not payload.archive:
         s = payload.status
-        if not _apply_status(conn, tid, s, payload, f"unknown status {s!r}"):
+        if not _apply_status(conn, tid, s, payload, f"unknown status {s!r}", actor):
             entry.update(ok=False, error=_open_parent_refusal(conn, tid, s) or f"transition to {s!r} refused")
     if payload.assignee is not None:
         try:
@@ -903,13 +928,14 @@ def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str],
 
 
 @router.post("/tasks/bulk")
-def bulk_update(payload: BulkTaskBody, board: Optional[str] = Query(None)):
+def bulk_update(payload: BulkTaskBody, request: Request, board: Optional[str] = Query(None)):
     """Apply the same patch to every id. Independent iteration — per-task
     failures don't abort siblings; returns per-id outcome for partials."""
     ids = [i for i in (payload.ids or []) if i]
     if not ids:
         raise HTTPException(status_code=400, detail="ids is required")
     results: list[dict] = []
+    actor = _dashboard_author(request)
     with _board_conn(board) as (board, conn):
         for tid in ids:
             entry: dict[str, Any] = {"id": tid, "ok": True}
@@ -917,7 +943,7 @@ def bulk_update(payload: BulkTaskBody, board: Optional[str] = Query(None)):
                 if kanban_db.get_task(conn, tid) is None:
                     entry.update(ok=False, error="not found")
                 else:
-                    _bulk_apply_one(conn, tid, payload, board, entry)
+                    _bulk_apply_one(conn, tid, payload, board, entry, actor)
             except Exception as e:  # one bad id shouldn't kill the batch (incl. _StatusRejected)
                 entry.update(ok=False, error=str(e))
             results.append(entry)

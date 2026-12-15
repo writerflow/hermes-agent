@@ -15,6 +15,7 @@ locks). Schema: tasks, task_links, task_comments, task_events, task_runs, attach
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -906,6 +907,25 @@ CREATE TABLE IF NOT EXISTS task_events (
     created_at INTEGER NOT NULL
 );
 
+-- One row per operator transition (archive, block, unblock, promote, ...),
+-- written in the same txn as the status flip and its event; ``event_id`` is
+-- that event's task_events.id. The actor itself lives in the event payload.
+-- Identical to the live board's table (older boards add the last two
+-- columns by ALTER), so ``CREATE TABLE IF NOT EXISTS`` is a no-op there.
+CREATE TABLE IF NOT EXISTS task_transition_receipts (
+    operation_id   TEXT PRIMARY KEY,
+    task_id        TEXT NOT NULL,
+    operation_kind TEXT NOT NULL,
+    request_hash   TEXT NOT NULL,
+    outcome_code   TEXT NOT NULL,
+    event_id       INTEGER,
+    committed_at   INTEGER NOT NULL,
+    operation_version INTEGER NOT NULL DEFAULT 1,
+    tuple_version INTEGER NOT NULL DEFAULT 1,
+    result_tuple_hash TEXT,
+    result_identity_state TEXT
+);
+
 -- Historical attempt record. Each time the dispatcher claims a task, a
 -- new row is created here; claim state, PID, heartbeat, runtime cap,
 -- and structured summary all live on the run, not the task. Multiple
@@ -1791,11 +1811,48 @@ def _insert_comment(
 def _append_event(
     conn: sqlite3.Connection, task_id: str, kind: str, payload: Optional[dict] = None, *,
     run_id: Optional[int] = None,
-) -> None:
-    """Insert an event row inside the caller's txn; ``run_id`` groups it by attempt (NULL = task-scoped)."""
-    conn.execute(
+) -> int:
+    """Insert an event row inside the caller's txn; ``run_id`` groups it by attempt (NULL = task-scoped).
+    Returns the new ``task_events.id`` (what a transition receipt points at)."""
+    cur = conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
         "VALUES (?, ?, ?, ?, ?)", (task_id, run_id, kind, _json_or_null(payload), int(time.time())),
+    )
+    return int(cur.lastrowid)
+
+
+#: Recorded when a caller names nobody, so the gap is visible and never silent.
+UNATTRIBUTED_ACTOR = "unattributed"
+
+
+def _actor_fields(actor: Optional[str], via: Optional[str]) -> dict:
+    """``actor`` (and ``via``) keys for a transition event payload."""
+    fields: dict = {"actor": (actor or "").strip() or UNATTRIBUTED_ACTOR}
+    if via:
+        fields["via"] = via
+    return fields
+
+
+def _record_receipt(
+    conn: sqlite3.Connection, task_id: str, operation_kind: str, actor: Optional[str],
+    event_id: Optional[int],
+) -> None:
+    """One ``task_transition_receipts`` row for the transition just made, in the
+    caller's txn (a failure here rolls the whole transition back).
+
+    ``operation_kind`` uses the live board's vocabulary: ``archive``, ``block``,
+    ``unblock``, ``classify_block`` already exist there; ``promote`` and
+    ``status`` are new kinds."""
+    who = (actor or "").strip() or UNATTRIBUTED_ACTOR
+    request_hash = hashlib.sha256(
+        json.dumps({"task_id": task_id, "kind": operation_kind, "actor": who}, sort_keys=True).encode()
+    ).hexdigest()
+    conn.execute(
+        "INSERT INTO task_transition_receipts "
+        "(operation_id, task_id, operation_kind, request_hash, outcome_code, event_id, committed_at) "
+        "VALUES (?, ?, ?, ?, 'committed', ?, ?)",
+        (f"{operation_kind}:{task_id}:{event_id}", task_id, operation_kind, request_hash,
+         event_id, int(time.time())),
     )
 
 
@@ -3073,6 +3130,7 @@ def edit_task(
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
+    actor: Optional[str] = None, via: Optional[str] = None,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
@@ -3114,9 +3172,11 @@ def block_task(
             ).rowcount
             if classified != 1:
                 return False
-            _append_event(conn, task_id, "blocked", {
+            cls_event_id = _append_event(conn, task_id, "blocked", {
                 "kind": kind, "reason": reason, "classified_in_place": True,
+                **_actor_fields(actor, via),
             })
+            _record_receipt(conn, task_id, "classify_block", actor, cls_event_id)
             return True
         source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
         requested_kind = kind
@@ -3135,6 +3195,7 @@ def block_task(
         if rekind_reason:
             payload["requested_kind"] = requested_kind
             payload["rekind_reason"] = rekind_reason
+        payload.update(_actor_fields(actor, via))
         sql = f"""
                 UPDATE tasks
                    SET status        = '{new_status}',
@@ -3154,7 +3215,8 @@ def block_task(
         run_id = _end_or_synthesize_run(
             conn, task_id, outcome="blocked", status="blocked", summary=reason, synthesize=bool(reason),
         )
-        _append_event(conn, task_id, event_kind, payload, run_id=run_id)
+        block_event_id = _append_event(conn, task_id, event_kind, payload, run_id=run_id)
+        _record_receipt(conn, task_id, "block", actor, block_event_id)
         blocked_task = get_task(conn, task_id)
     _fire_task_hook("kanban_task_blocked", blocked_task, task_id, run_id, reason=reason)
     return True
@@ -3425,7 +3487,7 @@ def request_changes(
 
 def promote_task(
     conn: sqlite3.Connection, task_id: str, *, actor: str, reason: Optional[str] = None,
-    dry_run: bool = False,
+    dry_run: bool = False, via: Optional[str] = None,
 ) -> tuple[bool, Optional[str]]:
     """Operator promotion ``todo``/``blocked`` -> ``ready`` with an audit event.
     Refused while a parent is unfinished; ``dry_run`` only validates.
@@ -3467,7 +3529,10 @@ def promote_task(
         )
         if upd.rowcount != 1:
             return False, f"task {task_id} status changed during promotion"
-        _append_event(conn, task_id, "promoted_manual", {"actor": actor, "reason": reason})
+        promoted_event_id = _append_event(
+            conn, task_id, "promoted_manual", {"actor": actor, "reason": reason, **({"via": via} if via else {})},
+        )
+        _record_receipt(conn, task_id, "promote", actor, promoted_event_id)
 
     return True, None
 
@@ -3502,7 +3567,9 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
     return "ready" if _parents_satisfied(conn, task_id) else "todo"
 
 
-def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def unblock_task(
+    conn: sqlite3.Connection, task_id: str, *, actor: Optional[str] = None, via: Optional[str] = None,
+) -> bool:
     """``blocked``/``scheduled`` -> its resumable phase (parent re-gated; ``review``
     when that is where it left off), closing any leaked run first."""
     now = int(time.time())
@@ -3535,14 +3602,18 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         )
         if cur.rowcount != 1:
             return False
-        _append_event(
+        unblock_event_id = _append_event(
             conn, task_id, "unblocked",
-            (
-                {"status": new_status, "resume_status": resume_status}
-                if new_status != "ready" or resume_status != "ready"
-                else None
-            ),
+            {
+                **(
+                    {"status": new_status, "resume_status": resume_status}
+                    if new_status != "ready" or resume_status != "ready"
+                    else {}
+                ),
+                **_actor_fields(actor, via),
+            },
         )
+        _record_receipt(conn, task_id, "unblock", actor, unblock_event_id)
         return True
 
 
@@ -3703,7 +3774,10 @@ def specify_triage_task(
     return receipt.released
 
 
-def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> bool:
+def archive_task(
+    conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
+    actor: Optional[str] = None, via: Optional[str] = None,
+) -> bool:
     """Archive a task; a *running* task's host-local worker is terminated.
 
     Clearing ``worker_pid`` in the DB alone left the OS process running past its
@@ -3738,13 +3812,28 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
             conn, task_id, outcome="reclaimed", status="reclaimed",
             summary="task archived with run still active",
         )
-        _append_event(conn, task_id, "archived", None, run_id=run_id)
+        archived_event_id = _append_event(
+            conn, task_id, "archived", _actor_fields(actor, via), run_id=run_id,
+        )
+        _record_receipt(conn, task_id, "archive", actor, archived_event_id)
     if was_running:
         termination = _terminate_reclaimed_worker(prev_pid, prev_lock, signal_fn=signal_fn, started_at=prev_started)
         with write_txn(conn):
-            _append_event(conn, task_id, "archive_worker_termination", termination, run_id=run_id)
-    # ``archived`` parents no longer block children; promote them now.
-    recompute_ready(conn)
+            _append_event(
+                conn, task_id, "archive_worker_termination", {**termination, **_actor_fields(actor, via)},
+                run_id=run_id,
+            )
+    # ``archived`` parents no longer block children; promote them now. The archive
+    # has committed; a hold trigger aborting the (whole) recompute txn must not turn
+    # a successful archive into an error (the held child stays held; see
+    # tests/hermes_cli/test_kanban_transition_actor.py, live-shaped hold fixture).
+    try:
+        recompute_ready(conn)
+    except sqlite3.IntegrityError as exc:
+        if "dashboard_triage_hold_active" not in str(exc):
+            raise
+        logging.getLogger(__name__).warning(
+            "archive of %s committed; recompute_ready aborted by an open hold: %s", task_id, exc)
     # Reap the workspace on archive too (never-completed tasks kept it forever).
     _cleanup_workspace(conn, task_id)
     return True
