@@ -54,9 +54,8 @@ jobs:
   bundled-e2e:
     name: macOS packaged bundle (open-app-update)
     if: inputs.install-method == 'packaged-app' && inputs.update-method == 'open-app-update'
-    # Stays on the fast Blacksmith Mac by default (#155283: the OLD app's 120 s update window);
-    # repository variable MACOS_E2E_RUNNER moves it while that fleet is unhealthy.
-    runs-on: ${{ vars.MACOS_E2E_RUNNER || 'blacksmith-12vcpu-macos-15' }}
+    # Defaults to GitHub-hosted macos-15; repository variable MACOS_E2E_RUNNER moves it.
+    runs-on: ${{ vars.MACOS_E2E_RUNNER || 'macos-15' }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:
       - name: Reject an unsupported bundle architecture
@@ -69,7 +68,7 @@ jobs:
             exit 1
           fi
 
-      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           ref: ${{ inputs.tested-commit || inputs.commit || github.sha }}
 

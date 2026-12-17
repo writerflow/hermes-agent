@@ -36,7 +36,7 @@ def _ancestors(jobs: dict, name: str) -> set[str]:
 
 
 def _checks_out_the_input(job: dict) -> bool:
-    return any("actions/checkout" in str(step.get("uses", "")) or "useblacksmith/checkout" in str(step.get("uses", ""))
+    return any("actions/checkout" in str(step.get("uses", ""))
                for step in job.get("steps", []))
 
 

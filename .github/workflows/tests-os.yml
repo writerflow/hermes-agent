@@ -11,8 +11,8 @@ name: OS-specific tests
 # reproducing any of the OS behaviour that branch exists for. This workflow
 # is where those markers actually execute:
 #
-#   macos    → ``-m platforms``    on blacksmith-12vcpu-macos-latest
-#   windows  → ``-m platforms``    on blacksmith-16vcpu-windows-2025 and windows-latest-16-core-arm
+#   macos    → ``-m platforms``    on macos-latest
+#   windows  → ``-m platforms``    on windows-latest and windows-11-arm
 #
 # (tests/conftest.py's ``pytest_collection_modifyitems`` hook skips
 # foreign-OS ``platforms(...)`` markers on each host, so one shared ``-m
@@ -90,26 +90,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # One job: on 12 vCPU the whole lane takes ~3.4 min (two slices took ~2.5 min
-          # each, and every slice bills its own setup and rounded-up minute).
-          # 16 workers on 12 vCPU: with 12 the VM idles ~22% (files wait on child
-          # processes and sockets); 16 cut the test step 162 -> 139 s (median of 7 runs
-          # each), and 20 was no faster (3 runs).
+          # One job on the standard macOS runner (3 workers, one per vCPU; 3 vCPU assumed); the 30-minute
+          # limit is unchanged and not yet measured on this runner (OPS-620).
           - name: macOS-only tests
-            runner: blacksmith-12vcpu-macos-latest
+            runner: macos-latest
             marker: macos
-            workers: '16'
-          # 16 vCPU (16 workers, as on 32): the job takes ~4 min instead of ~3.2, still
-          # ~2 min ahead of the slowest required jobs, for half the price per minute.
-          # Not more workers than cores: these files spawn nested PowerShell trees, and
-          # CPU-count parallelism already starves cold child startup before the
-          # fixture's idle deadline.
+            workers: '3'
+          # Standard 4-vCPU Windows runner, 2 workers: these files spawn nested
+          # PowerShell trees, and more workers starve cold child startup before the
+          # fixture's idle deadline. The lower parallelism needs the longer limit.
           - name: Windows-only tests
-            runner: blacksmith-16vcpu-windows-2025
+            runner: windows-latest
             marker: windows
-            workers: '16'
+            workers: '2'
+            timeout: 60
     steps:
-      # macOS has no Blacksmith git mirror (Linux and Windows do), so a plain checkout
+      # A plain checkout on macOS
       # downloads the whole depth-1 tree from GitHub: 12-80 s, ~20 s typical. Seeding
       # the workspace with a pack of a recent main commit first lets the checkout's
       # fetch name that commit as a "have" and download only the difference (measured
@@ -153,7 +149,7 @@ jobs:
           rm -rf "$seed"
 
       - name: Checkout code
-        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           ref: ${{ inputs.commit }}
 
@@ -328,6 +324,8 @@ jobs:
         env:
           # Per row: see the matrix comments.
           HERMES_TEST_WORKERS: ${{ matrix.workers }}
+          # Never empty: an empty value crashes the float parse. macOS keeps the default.
+          HERMES_TEST_FILE_TIMEOUT: ${{ matrix.marker == 'windows' && '600' || '300' }}
           # Belt-and-suspenders with tests/conftest.py's env blanking: no
           # test may reach a real provider API.
           OPENROUTER_API_KEY: ''
@@ -351,24 +349,20 @@ jobs:
         uses: ./.github/actions/check-clean-worktree
 
   os-tests-win-arm64:
-    # One 16-core job (16 workers). Each of the two slices it replaced spent ~170 s
-    # of its ~330 s on checkout, native build deps and setup-pm, and GitHub bills
-    # every job's minutes rounded up: one job pays that setup, one runner queue and
-    # one rounding instead of two. Not 32 cores: the step is CPU-bound (32 workers on
-    # 16 cores doubled the summed file time), but at 32 cores
-    # test_install_ps1_pinned_git_extract.py alone (~115-130 s, one test) sets the
-    # step's length, so the job got ~90 s shorter for ~1.6x the price per run. Not 8
-    # cores: there test_failed_setup_never_runs_child_and_releases_handles
-    # (tests/hermes_cli/test_local_runtime_processes.py) failed in 2 of 7 runs.
+    # One job on the standard windows-11-arm runner (4 vCPU), 2 workers. On 8 cores
+    # test_failed_setup_never_runs_child_and_releases_handles
+    # (tests/hermes_cli/test_local_runtime_processes.py) failed in 2 of 7 runs, so the
+    # lower core count carries that risk; the 60-minute limit and a 600 s per-file
+    # timeout cover the slower runner.
     # Separated from os-tests so pull requests outside ARM64 paths skip it while
     # push, dispatch, and release runs still execute it.
     name: Windows-only tests (arm64)
     if: inputs.windows_arm64
-    runs-on: windows-latest-16-core-arm
+    runs-on: windows-11-arm
     timeout-minutes: 60
     steps:
       - name: Checkout code
-        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           ref: ${{ inputs.commit }}
 
@@ -429,7 +423,8 @@ jobs:
             -m "platforms and not integration" \
             -v --tb=short
         env:
-          HERMES_TEST_WORKERS: '16'
+          HERMES_TEST_WORKERS: '2'
+          HERMES_TEST_FILE_TIMEOUT: '600'
           OPENROUTER_API_KEY: ''
           OPENAI_API_KEY: ''
           NOUS_API_KEY: ''
@@ -472,13 +467,12 @@ jobs:
     name: Windows E2E (real processes)
     if: inputs.e2e
     # Seven files, six at a time, each spawning process trees; on the 4-vCPU image the
-    # suite step took 153-171 s (job 4.7-5.6 min), on 32 cores 124 s (job 3.1 min). 8 cores
-    # measured as fast as 32 (job 3.4 vs 3.45 min).
-    runs-on: blacksmith-8vcpu-windows-2025
+    # suite step took 153-171 s (job 4.7-5.6 min).
+    runs-on: windows-latest
     timeout-minutes: 25
     steps:
       - name: Checkout code
-        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           ref: ${{ inputs.commit }}
 

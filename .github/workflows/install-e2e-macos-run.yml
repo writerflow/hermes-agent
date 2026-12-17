@@ -70,7 +70,7 @@ on:
         type: string
         default: ''
       bundle-arch:
-        description: 'Architecture of the bundled pair. Only arm64 (blacksmith-12vcpu-macos-15) runs: there is no Intel macOS leg.'
+        description: 'Architecture of the bundled pair. Only arm64 (macos-15) runs: there is no Intel macOS leg.'
         required: false
         type: string
         default: arm64
@@ -109,7 +109,7 @@ jobs:
     if: >-
       inputs.install-method == 'desktop-installer@latest' && inputs.tag-has-desktop
       && contains(fromJSON('["open-app-update", "hermes-desktop-app-update", "hermes-update", "installer-script", "installer-script+desktop"]'), inputs.update-method)
-    runs-on: blacksmith-12vcpu-macos-latest
+    runs-on: macos-latest
     timeout-minutes: ${{ inputs.timeout-minutes }}
 
     steps:
@@ -121,7 +121,7 @@ jobs:
 
       # Full history: the driver bare-clones this checkout as the repo the
       # installer/updater talk to.
-      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           ref: ${{ inputs.tested-commit || inputs.commit || github.sha }}
           fetch-depth: 0
@@ -168,7 +168,7 @@ jobs:
           path: ${{ runner.temp }}/e2e-inputs
 
       # Only OLD -> HEAD legs: there the default tools are a side effect of the update (on
-      # Blacksmith macOS their downloads hit 75 s connect timeouts, 7-11 min per leg in run
+      # the previous third-party macOS runner their downloads hit 75 s connect timeouts, 7-11 min per leg in run
       # 48685515261). HEAD -> NEXT legs keep the fresh install's real download. The archives are
       # pm.store's fetch-<sha256>/<file> entries; the driver copies them into the product's own
       # store, <HERMES_HOME>/tools (never this job's HERMES_RUNTIME_DIR, which the product does not

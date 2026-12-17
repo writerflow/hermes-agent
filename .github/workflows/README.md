@@ -71,7 +71,7 @@ Verified stable advance (either publisher) → canary-release.yml (catch_up=true
 
 A reusable workflow does not show up as its own run in the Actions tab. Its
 jobs appear inside the caller's run, under the caller's job name (for example
-`Python tests / Run tests (1/6)`).
+`Python tests / Run tests (1/8)`).
 
 ### The `commit` input
 
@@ -151,21 +151,12 @@ starts no `workflow_run` workflow when it completes. This is why:
 
 ### Runners
 
-`blacksmith-*` labels are Blacksmith runners (`2vcpu`/`4vcpu` for small jobs,
-`8vcpu`/`16vcpu`/`32vcpu` for test suites and builds, `-arm` for native arm64). For the
-CI jobs measured when right-sizing, a halving of the cores was kept only where the job got
-less than 15% slower (a second halving, 16 → 8, was tried only for jobs under 10% at the
-first); `catalog-tests` and `docs-site-checks` moved anyway (each added under a minute).
-The only GitHub-hosted
-labels are the org-created Windows arm64 larger runners (`windows-latest-8-core-arm`,
-`windows-latest-16-core-arm`, `windows-latest-32-arm-core`): Blacksmith has no Windows arm64
-runners. The arm64 OS tests run on 16 cores and the arm64 PM bundle on 8: most of their time
-is setup or a native build that does not scale with cores.
-No workflow runs on Intel macOS. Jobs that only run `docker buildx imagetools`
-(manifest lists, alias promotion) set up buildx with `docker/setup-buildx-action`
-and `driver: docker`, never `useblacksmith/setup-docker-builder`: its no-`cache-key`
-fallback builder marks docker.io plain-HTTP, so the manifest PUT is redirected into a
-GET and the commit 404s.
+All workflows use standard GitHub-hosted runners: `ubuntu-latest`,
+`ubuntu-24.04-arm`, `windows-latest`, `windows-11-arm`, `macos-latest`, and
+`macos-15`.
+No workflow uses paid or self-hosted runner labels, and no workflow runs on
+Intel macOS. Jobs that only run `docker buildx imagetools` (manifest lists, alias
+promotion) set up buildx with `docker/setup-buildx-action` and `driver: docker`.
 
 ---
 
@@ -231,7 +222,7 @@ of every suite that reads it.
 |---|---|---|---|
 | Detect affected areas | inline | always | never |
 | Python tests | `tests.yml` | `python` or `e2e` or `e2e_upgrade` | none of those lanes |
-| ↳ `Run tests (1/6 … 6/6)` | | always inside `tests.yml` | |
+| ↳ `Run tests (1/8 … 8/8)` | | always inside `tests.yml` | |
 | ↳ `e2e` | | `e2e` lane (release or dispatch) | every PR and every push to `main` |
 | ↳ `e2e-upgrade-plan`, `e2e-upgrade (shard)` | | `e2e_upgrade` lane (release or dispatch) | every PR and every push |
 | OS-specific tests | `tests-os.yml` | `python` or `desktop_updater` or `windows_arm64` or `e2e` or `e2e_upgrade` | none of those |
@@ -408,7 +399,7 @@ workflow never overwrites a tag it finds (see L11 for the remaining race). A run
 | `admit` | `actions: read` | Decides whether another admitted run of the PR is still unfinished (ignored) or whether it cannot tell (could not start). One decision per PR at a time (group `docker-preview-admit-pr-<N>`, never cancelled); its own success is what the next decision looks for. |
 | `ack`, `notify`, `finish` | `issues: write` | Post the "started" comment, post the "ignored", "could not start" or "not started" (with the PR's current head) reply, and edit the "started" comment (by the id `ack` returned) when the run ends. |
 | `plan` | `contents: read` | Base, version and tags from git data of the head; which variants the registry does not hold yet. |
-| `build` | nothing | Runs the release pipeline's profile-export check (`scripts/ci/check_profile_archive_boundary.py` of the trusted checkout) on the PR tree, then builds each missing variant with BuildKit on `blacksmith-8vcpu-ubuntu-2404` into an OCI archive (a run artifact kept 1 day). Skipped on a re-run. |
+| `build` | nothing | Runs the release pipeline's profile-export check (`scripts/ci/check_profile_archive_boundary.py` of the trusted checkout) on the PR tree, then builds each missing variant with BuildKit on `ubuntu-latest` into an OCI archive (a run artifact kept 1 day). Skipped on a re-run. |
 | `publish` | environment `container-publish` (the release Docker Hub credentials), `contents: read`, `pull-requests: read` | Validates the archives offline, then per variant checks the PR is open at the same head, pushes the image by digest with no tag (`skopeo copy --preserve-digests`, digest verified), checks again that the PR is open at the same head and that the tag is absent, and only then writes this run's preview tag on that manifest (digest verified). A tag that already exists is never overwritten: it is `existing` when it holds the manifest digest this run built, or, for a variant this run did not build, when its platform and its six build metadata values (revision, source, version, PR, variant and base) are this head's (a metadata match, not a byte comparison); anything else is `conflict`. |
 | `report` | `contents: read` | Job summary and the `preview-result` artifact; red unless both images are published. |
 

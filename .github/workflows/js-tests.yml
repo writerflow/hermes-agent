@@ -16,7 +16,8 @@ on:
 jobs:
   check:
     name: JS & TS checks (${{ matrix.shard }}/${{ strategy.job-total }})
-    # Two 16-core shards. One 16-core job replaced a 14-leg matrix of 4-core
+    # Two shards on the standard runner (OPS-620); the 60-minute limit covers the
+    # smaller runner. One job replaced a 14-leg matrix of 4-core
     # runners, which paid about 371s of repeated setup (14 checkouts, node
     # installs and node_modules restores) for about 612s of check payload.
     # That one job then ran CPU-bound for its whole check step (83-93% of 16
@@ -34,10 +35,10 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2]
-    runs-on: blacksmith-16vcpu-ubuntu-2404
-    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
-      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           ref: ${{ inputs.commit }}
           # Parent commit (HEAD^1) lets diff-scoped oxlint warning checks compare PR/push diffs.
