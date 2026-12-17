@@ -630,22 +630,25 @@ def test_budget_spent_before_the_ddl_transaction_attempts_no_ddl(tmp_path, monke
     budget: a budget already gone when the pragmas return refuses with BrowseBudgetExceeded and never
     starts the transaction or the DDL (the lock is not held a pragma's time on top of the budget, which
     outlasted a booting gateway's wait on the hosted macOS runner). Platform-independent: the pragmas are
-    stood in for by a sleep."""
-    import time
-
-    import persistence.sqlite._state.repair as repair
+    stand-in: the pragmas are replaced by a step that moves the budget's deadline into the past."""
+    from persistence.sqlite._state import repair
     from persistence.sqlite.admin import _reconcile
 
     path = _lagging_store_with_history(_profile_home(tmp_path), rows=10)
     before = _file_state(path)
+    budget = _reconcile._Budget(30.0)
     monkeypatch.setattr(_reconcile, "_BUDGET_PROGRESS_OPS", progress_ops)
-    monkeypatch.setattr(repair, "_reapply_durability_barriers", lambda conn: time.sleep(0.5) or True)
+
+    def spend_the_budget(conn):
+        budget.deadline -= 60.0  # the pragmas took longer than the whole budget
+        return True
+    monkeypatch.setattr(repair, "_reapply_durability_barriers", spend_the_budget)
     attempted = []
     real_apply = _reconcile.apply_declared_schema
     monkeypatch.setattr(_reconcile, "apply_declared_schema", lambda *a, **kw: attempted.append(a) or real_apply(*a, **kw))
 
     with pytest.raises(_reconcile.BrowseBudgetExceeded):
-        _reconcile._apply_additive_schema(path, _reconcile._Budget(0.2))
+        _reconcile._apply_additive_schema(path, budget)
     assert attempted == [], "DDL ran after the budget was spent"
     assert _file_state(path) == before
     assert "last_read_at" not in _session_columns(path)
