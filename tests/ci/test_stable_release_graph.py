@@ -833,7 +833,7 @@ def test_macos_smoke_runs_without_a_receipt_outside_the_candidate_phase(arch):
     assert gate(smoke, {**inputs, "release-phase": "candidate"}, staged)
 
 
-def test_docker_alias_steps_use_docker_driver_buildx_not_blacksmith_builder():
+def test_docker_alias_steps_use_docker_driver_buildx_not_a_vendor_builder():
     """Docker Hub imagetools steps must use docker/setup-buildx-action with driver: docker:
     useblacksmith/setup-docker-builder breaks Docker Hub manifest list commits (and a commit SHA
     in buildx-version 404s its release download on every run)."""

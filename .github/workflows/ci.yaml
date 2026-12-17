@@ -73,7 +73,7 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────
   detect:
     name: Detect affected areas
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 3
     outputs:
       python: ${{ steps.gate-lanes.outputs.python }}
@@ -97,10 +97,8 @@ jobs:
       e2e_desktop_update: ${{ steps.gate-lanes.outputs.e2e_desktop_update }}
       event_name: ${{ github.event_name }}
     steps:
-      # Upstream checkout, not Blacksmith's: Blacksmith's post step refreshes its git mirror
-      # (ls-remote of ~3,800 refs, then a repack), 1-38 s with a 9 s mean, and this job sits
-      # in front of every lane. A depth-1 blobless sparse fetch of four paths gains nothing
-      # from the mirror.
+      # Upstream sparse checkout of four paths: a depth-1 blobless fetch is already cheap, and
+      # this job sits in front of every lane.
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           ref: ${{ inputs.commit }}
@@ -361,13 +359,12 @@ jobs:
     permissions:
       contents: read
       actions: read
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
       needs-json: ${{ steps.evaluate.outputs.needs-json }}
     steps:
-      # Upstream sparse checkout of the gate's scripts, for the same reason as detect's: the
-      # Blacksmith checkout's post step (1-49 s, 9 s mean) ran last and held this check open.
+      # Upstream sparse checkout of the gate's scripts, for the same reason as detect's.
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           ref: ${{ inputs.commit || github.sha }}
