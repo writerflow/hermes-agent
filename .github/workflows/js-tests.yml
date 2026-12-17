@@ -174,7 +174,7 @@ jobs:
       - name: Run all workspace checks
         env:
           OXLINT_WARN_BASE: ${{ steps.lint-base.outputs.base }}
-        run: just check-js-ci --shard "${{ matrix.shard }}/${{ strategy.job-total }}"
+        run: just check-js-ci --shard "${{ matrix.shard }}/${{ strategy.job-total }}" ${{ matrix.shard == 2 && '--concurrency 1' || '' }}
       - name: Check the checkout is clean
         # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
         # leaves an untracked or modified file in the checkout is reported here. Runs only when
