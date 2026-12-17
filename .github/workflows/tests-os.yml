@@ -90,12 +90,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # One job on the standard macOS runner (3 workers, one per vCPU; 3 vCPU assumed); the 30-minute
-          # limit is unchanged and not yet measured on this runner (OPS-620).
+          # One job on the standard macOS runner (3 workers, one per vCPU; 3 vCPU assumed). The first
+          # hosted run was cancelled at 30 minutes, 95.6% through the suite, so the limit is 60 (OPS-620).
           - name: macOS-only tests
             runner: macos-latest
             marker: macos
             workers: '3'
+            timeout: 60
           # Standard 4-vCPU Windows runner, 2 workers: these files spawn nested
           # PowerShell trees, and more workers starve cold child startup before the
           # fixture's idle deadline. The lower parallelism needs the longer limit.
