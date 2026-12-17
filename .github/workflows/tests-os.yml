@@ -325,8 +325,10 @@ jobs:
         env:
           # Per row: see the matrix comments.
           HERMES_TEST_WORKERS: ${{ matrix.workers }}
-          # Never empty: an empty value crashes the float parse. macOS keeps the default.
-          HERMES_TEST_FILE_TIMEOUT: ${{ matrix.marker == 'windows' && '600' || '300' }}
+          # Never empty: an empty value crashes the float parse. 600 on both: the hosted 3-vCPU macOS
+          # runner took 280.1 s then 304.8 s on tests/hermes_cli/test_plugin_identity_property.py
+          # against the 300 s default (OPS-620; table 4a deviation, approved by Adrian).
+          HERMES_TEST_FILE_TIMEOUT: '600'
           # Belt-and-suspenders with tests/conftest.py's env blanking: no
           # test may reach a real provider API.
           OPENROUTER_API_KEY: ''
