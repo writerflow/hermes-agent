@@ -1,12 +1,7 @@
 """The workflow expression evaluator models format() and object filters as Actions does."""
-from pathlib import Path
-
 import pytest
-from ruamel.yaml import YAML
 
 from tests.ci import _gha_expr as gha
-
-DOCKER = Path(__file__).resolve().parents[2] / ".github/workflows/docker.yml"
 
 
 def test_format_substitutes_positional_values():
@@ -95,11 +90,15 @@ def test_format_refuses_a_brace_that_is_neither_escaped_nor_a_placeholder(templa
         gha.evaluate(f"format('{template}', 'a')", {})
 
 
+# The cache-key expression docker.yml used to pass to its Docker builder setup step (that
+# input belonged to the removed third-party action). Kept as a literal so the evaluator is
+# still exercised on a `format()` + `&&`/`||` expression with a matrix reference.
+_CACHE_KEY = ("${{ github.event_name == 'pull_request' && "
+              "format('hermes-agent/pr-{0}-{1}', matrix.variant, matrix.arch) || '' }}")
+
+
 def _cache_keys() -> list:
-    steps = YAML(typ="base").load(DOCKER.read_text(encoding="utf-8"))["jobs"]["build"]["steps"]
-    keys = [step["with"]["cache-key"] for step in steps if "cache-key" in step.get("with", {})]
-    assert keys
-    return keys
+    return [_CACHE_KEY]
 
 
 @pytest.mark.parametrize(("event", "expected"), [
