@@ -240,7 +240,10 @@ def test_unreadable_schema_without_cli_names_the_sqlite3_requirement(
 
     from persistence.sqlite.admin import _lost_and_found as laf
 
+    # The refusal is module state set by the import-time find_sqlite3_cli()
+    # probe, so pin it too; otherwise the message depends on the host's sqlite3.
     monkeypatch.setattr(laf, "find_sqlite3_cli", lambda: None)
+    monkeypatch.setattr(laf, "find_sqlite3_cli_refusal", lambda: {"reason": "missing"})
     with pytest.raises(SessionRecoverySourceError) as excinfo:
         recover_session_database(
             source,
@@ -252,6 +255,42 @@ def test_unreadable_schema_without_cli_names_the_sqlite3_requirement(
     assert "sessions" in message and "messages" in message
     assert "sqlite3" in message
     assert ".recover" in message
+    assert not output.exists()
+
+
+def test_unreadable_schema_with_wal_reset_vulnerable_cli_says_it_is_not_safe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refused WAL-reset-vulnerable sqlite3 CLI gets the "not safe" refusal, not the install hint."""
+    source = _store_file(tmp_path / "schemaless")
+    output = tmp_path / "schemaless-recovered.db"
+    _make_schema_unreadable_source(source)
+
+    from persistence.sqlite.admin import _lost_and_found as laf
+
+    monkeypatch.setattr(laf, "find_sqlite3_cli", lambda: None)
+    monkeypatch.setattr(
+        laf,
+        "find_sqlite3_cli_refusal",
+        lambda: {
+            "reason": "wal_reset_vulnerable",
+            "binary": "/usr/bin/sqlite3",
+            "version": "3.45.1",
+            "detail": "reports version 3.45.1, which has the WAL-reset bug",
+        },
+    )
+    with pytest.raises(SessionRecoverySourceError) as excinfo:
+        recover_session_database(
+            source,
+            output,
+            work_dir=tmp_path,
+            allow_partial=True,
+        )
+    message = str(excinfo.value)
+    assert "not safe to use" in message
+    assert "reports version 3.45.1" in message
+    assert "sessions" in message and "messages" in message
     assert not output.exists()
 
 
