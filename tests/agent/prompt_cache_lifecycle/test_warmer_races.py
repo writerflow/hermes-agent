@@ -272,6 +272,8 @@ def test_a_reset_never_lands_between_the_epoch_check_and_the_add(tmp_path):
                 sys.settrace(None)
 
         worker = threading.Thread(target=traced, args=(warmer._refresh, worker_trace, run))
+        from hermes_cli.lifecycle import has_hook
+        has_hook("pre_auxiliary_call")  # untraced: warm plugin discovery so the traced window holds only the race
         worker.start()
         assert paused.wait(5)
         reset = threading.Thread(target=traced, args=(AIAgent.reset_session_state, reset_trace, agent))
