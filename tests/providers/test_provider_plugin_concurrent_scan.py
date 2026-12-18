@@ -15,6 +15,7 @@ import threading
 import types
 
 import pytest
+from tests._fixtures.provider_registry_isolation import isolated_provider_registry
 
 # The import holds until every other thread's lookup has returned (the bug: they return at once, having
 # published an empty layer) or, bounded, while they wait on this import (the fix). Never a timing guess.
@@ -39,6 +40,17 @@ def _reset_providers():
     providers._discovered = False
     for mod in [m for m in sys.modules if m.startswith("_hermes_user_provider")]:
         del sys.modules[mod]
+
+
+@pytest.fixture(autouse=True)
+def _restore_provider_registry():
+    """Run every test in this file against its own provider tables and put the worker's back afterwards.
+
+    ``_reset_providers`` empties the registry, but the bundled ``plugins.model_providers.*`` modules stay in
+    ``sys.modules``, so the next discovery skips them and registers nothing: later files then find no profiles.
+    """
+    with isolated_provider_registry():
+        yield
 
 
 @pytest.fixture
