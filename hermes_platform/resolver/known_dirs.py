@@ -68,6 +68,10 @@ def system_gateway_service_definition_globs() -> tuple[str, ...]:
     return ("/etc/systemd/system/hermes-gateway*.service",) if _POSIX and sys.platform != "darwin" else ()
 
 
+def systemd_tool_dirs() -> tuple[str, ...]:
+    return ("/usr/bin", "/bin", "/run/current-system/sw/bin") if sys.platform == "linux" else ()
+
+
 def mac_privacy_protected_dirs() -> tuple[str, ...]:
     """Folders macOS guards with a permission prompt (TCC); opening anything inside raises it."""
     if sys.platform != "darwin":

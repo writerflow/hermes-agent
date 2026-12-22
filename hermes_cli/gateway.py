@@ -20,14 +20,10 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from hermes_cli import _startup_fast, gateway_service_owner, gateway_service_writes, setup_platforms, version_info
+from hermes_cli import gateway_service_inputs
 
 # UV's bundled Python ships a minimal PATH; ensure launchctl/systemctl are discoverable.
-if os.name == "posix":
-    _sys_dirs = {"/bin", "/usr/bin", "/usr/sbin", "/sbin"}
-    _path_dirs = set(os.environ.get("PATH", "").split(os.pathsep))
-    _missing = _sys_dirs - _path_dirs
-    if _missing:
-        os.environ["PATH"] = os.environ.get("PATH", "") + os.pathsep + os.pathsep.join(sorted(_missing))
+gateway_service_inputs.complete_posix_path()
 
 PROJECT_ROOT = Path(_startup_fast.project_root_str())
 
@@ -2079,14 +2075,7 @@ _SYSTEM_UNIT_DIR = Path("/etc/systemd/system")
 
 def _profile_name_from_home(home: Path, default: Path) -> str | None:
     """Profile name when ``home`` is ``<default>/profiles/<name>`` with a service-safe name, else None."""
-    from hermes_constants import PROFILE_ID_RE
-    try:
-        parts = home.relative_to((default / "profiles").resolve()).parts
-    except ValueError:
-        return None
-    if len(parts) == 1 and PROFILE_ID_RE.match(parts[0]):
-        return parts[0]
-    return None
+    return gateway_service_inputs.profile_name_from_home(home, default)
 
 
 def _native_service_homes() -> set[Path]:
@@ -2177,13 +2166,7 @@ def _current_profile_name() -> str:
 def _profile_arg(hermes_home: str | None = None, default_root: str | Path | None = None) -> str:
     """``--profile <name>`` for ``<root>/profiles/<name>``, else "". *hermes_home*/*default_root* let a
     sudo/root process generate a unit for another user (the defaults would refer to root)."""
-    from hermes_constants import get_default_hermes_root
-    home = Path(hermes_home or str(get_hermes_home())).resolve()
-    default = Path(default_root).resolve() if default_root else get_default_hermes_root().resolve()
-    if home == default:
-        return ""
-    name = _profile_name_from_home(home, default)
-    return f"--profile {name}" if name else ""
+    return gateway_service_inputs.profile_arg(hermes_home or get_hermes_home(), default_root)
 
 
 def get_service_name() -> str:
@@ -2205,10 +2188,7 @@ def user_systemd_unit_dir() -> Path:
     ``enable`` failed with "Unit ... does not exist" (#98699). ``systemctl --user`` targets the login
     user's session, so the unit dir follows the account home like ``get_launchd_plist_path()`` does.
     """
-    from hermes_constants import get_real_home
-    config_home = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    base = Path(config_home) if config_home else Path(get_real_home()) / ".config"
-    return base / "systemd" / "user"
+    return gateway_service_inputs.user_systemd_unit_dir()
 
 
 def get_systemd_unit_path(system: bool = False) -> Path:
@@ -2256,18 +2236,12 @@ def _path_exists_safe(path: Path) -> bool:
     ``PermissionError`` that escapes the systemd preflight as a raw traceback (#86558). An unreadable path
     is, for our purposes, not reachable.
     """
-    try:
-        return path.exists()
-    except OSError:  # e.g. EACCES on another user's runtime dir
-        return False
+    return gateway_service_inputs.path_exists_safe(path)
 
 
 def _runtime_dir_is_ours(runtime_dir: str) -> bool:
     """True when *runtime_dir* exists and is owned by our uid (a leaked foreign XDG_RUNTIME_DIR must not be trusted)."""
-    try:
-        return Path(runtime_dir).stat().st_uid == os.getuid()  # windows-footgun: ok — POSIX systemd helper, never invoked on Windows
-    except OSError:
-        return False
+    return gateway_service_inputs.runtime_dir_is_ours(runtime_dir)
 
 
 def _user_systemd_socket_ready() -> bool:
@@ -2284,15 +2258,7 @@ def _ensure_user_systemd_env() -> None:
     points at ``/run/user/0``) is dropped in favour of our own ``/run/user/{uid}`` so ``systemctl --user``
     targets the right instance instead of an unreadable foreign socket (#86558).
     """
-    uid = os.getuid()  # windows-footgun: ok — POSIX systemd helper, never invoked on Windows
-    xdg = os.environ.get("XDG_RUNTIME_DIR")
-    if (not xdg or not _runtime_dir_is_ours(xdg)) and _runtime_dir_is_ours(f"/run/user/{uid}"):
-        os.environ["XDG_RUNTIME_DIR"] = f"/run/user/{uid}"
-
-    if "DBUS_SESSION_BUS_ADDRESS" not in os.environ:
-        bus_path = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{uid}")) / "bus"
-        if _path_exists_safe(bus_path):
-            os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus_path}"
+    gateway_service_inputs.bind_user_systemd_env(owns_runtime=_runtime_dir_is_ours, path_exists=_path_exists_safe)
 
 
 def _wait_for_user_dbus_socket(timeout: float = 3.0) -> bool:
@@ -2398,9 +2364,7 @@ def _raise_user_systemd_unavailable(username: str, *, reason: str, fix_hint: str
 
 
 def _systemctl_cmd(system: bool = False) -> list[str]:
-    if not system:
-        _ensure_user_systemd_env()
-    return ["systemctl"] if system else ["systemctl", "--user"]
+    return gateway_service_inputs.systemctl_command(system, bind_user_env=_ensure_user_systemd_env)
 
 
 def _run_systemctl(args: list[str], *, system: bool = False, **kwargs) -> subprocess.CompletedProcess:
@@ -2788,9 +2752,7 @@ def legacy_launchd_labels_for_install(exclude=()) -> list[str]:
 
 
 def get_python_path() -> str:
-    from hermes_cli._launchers import resolve_store_python
-
-    return str(resolve_store_python(PROJECT_ROOT) or sys.executable)
+    return gateway_service_inputs.python_path(PROJECT_ROOT)
 
 
 # =============================================================================

@@ -18,7 +18,7 @@ def _stamp_probe(tmp_path, shell):
     for relative in (
         "scripts/write_install_stamp.py", "hermes_cli/__init__.py",
         "hermes_cli/update_channel.py", "hermes_cli/release_channels.py",
-        "pm/paths.py", "pm/environments.py",
+        "pm/paths.py", "pm/environments.py", "pm/runtime_store.py",
         "hermes_cli/steward.py", "hermes_constants.py",
     ):
         dest = repo / relative

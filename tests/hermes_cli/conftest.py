@@ -227,3 +227,18 @@ def install_memory_provider():
             _DECLARING_MEMORY_PROVIDER.format(declared=[str(p) for p in declared]), encoding="utf-8")
         return plugin
     return install
+
+
+@pytest.fixture
+def loaded_command(monkeypatch):
+    """The legacy unit tests use an inert systemctl and a fixed manager snapshot."""
+    from hermes_cli import gateway_runtime_service as service
+
+    def install(unit, argv):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(unit.parents[2]))
+        monkeypatch.setattr(service, "systemd_tool", lambda name: f"/usr/bin/{name}")
+        def read(name, command, show, initial, environment, deadline):
+            assert name == unit.name
+            return argv
+        monkeypatch.setattr(service, "_user_manager_command", read)
+    return install

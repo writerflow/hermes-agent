@@ -340,6 +340,8 @@ _UPDATE_PIPELINE = (
     "hermes_cli/venv_sync.py",  # completion obligation + launch-time tail
     "hermes_cli/source_",  # source_completion/_build/_releases/_check/_stamp
     "hermes_cli/_launchers.py",
+    "hermes_cli/_inline_launcher.py",
+    "pm/runtime_store.py",
     "hermes_cli/release_channels.py",
     "hermes_cli/gitlock.py",  # git self-heal + partial-clone fetch
     "hermes_cli/git_commit_graph.py",  # every update starts the install checkout's graph refresh
@@ -616,6 +618,8 @@ _E2E_LANES: dict[str, tuple[str, ...]] = {
         "scripts/msix-shared.mjs",
         # The launchers the Desktop relaunches through reach the launch-time repair first.
         "hermes_cli/_launchers.py",
+        "hermes_cli/_inline_launcher.py",
+        "pm/runtime_store.py",
         # The backend's /api/health `commit`, which the Desktop compares to the checkout
         # before attaching to a running backend after an update.
         "hermes_cli/web_routers/status.py",

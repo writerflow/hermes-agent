@@ -16,13 +16,14 @@ import json
 import logging
 import time
 from datetime import date, datetime, timezone, UTC
-from typing import Any, Dict, List, Optional, Tuple
-
-import requests
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from tools.registry import tool_error
 from hermes_cli.auth_xai import resolve_xai_http_credentials
 from hermes_cli.version_info import hermes_user_agent
+
+if TYPE_CHECKING:
+    import requests
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +171,8 @@ def _error_json(error: str, exc: BaseException) -> str:
 
 def _post_with_retries(url: str, headers: dict[str, str], payload: dict[str, Any]) -> requests.Response:
     """POST with retries on 5xx / timeout / connection errors; re-raises the last failure."""
+    import requests
+
     timeout_seconds = _get_x_search_int("timeout_seconds", DEFAULT_X_SEARCH_TIMEOUT_SECONDS, 30)
     max_retries = _get_x_search_int("retries", DEFAULT_X_SEARCH_RETRIES, 0)
     for attempt in range(max_retries + 1):
@@ -240,6 +243,8 @@ def x_search_tool(
         reasoning_effort = _get_x_search_reasoning_effort()
     except ValueError as exc:
         return tool_error(str(exc))
+
+    import requests
 
     try:
         payload = {

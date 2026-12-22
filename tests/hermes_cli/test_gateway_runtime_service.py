@@ -20,8 +20,9 @@ import pytest
     ("wrong_command", "service_identity_unverified"), ("command_profile", "profile_mismatch"),
     ("dropin_home", "profile_mismatch"), ("manager_home", "profile_mismatch"),
 ])
-def test_ensure_checks_effective_service_binding_before_start(tmp_path, monkeypatch, case, reason):
+def test_ensure_checks_effective_service_binding_before_start(tmp_path, monkeypatch, case, reason, loaded_command):
     from hermes_cli import gateway_runtime as runtime
+    from hermes_cli import gateway_service_inputs
     from hermes_cli.gateway_runtime_service import service_suffix
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -55,7 +56,8 @@ def test_ensure_checks_effective_service_binding_before_start(tmp_path, monkeypa
         command += " --profile stranger"
     if case == "wrong_command":
         command = '/bin/echo hermes_cli.main gateway run'
-    props = dict(LoadState="loaded", ActiveState="inactive", SubState="dead", UnitFileState="enabled",
+    loaded_command(unit, command.split())
+    props = dict(Id=unit.name, NeedDaemonReload="no", LoadState="loaded", ActiveState="inactive", SubState="dead", UnitFileState="enabled",
                  User=str(os.getuid()), DynamicUser="no", Environment=f'"HERMES_HOME={configured}" "HERMES_SUPERVISED_CHILD=1"',
                  EnvironmentFiles="", PassEnvironment="", UnsetEnvironment="", PAMName="",
                  RootDirectory="", RootImage="", ExecStartPre="", ExecCondition="",
@@ -98,8 +100,8 @@ def test_ensure_checks_effective_service_binding_before_start(tmp_path, monkeypa
         + 'elif "start" not in sys.argv: sys.exit(91)\n', encoding='utf-8')
     executable.chmod(0o700)
     monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
-    from hermes_cli import gateway as gw
-    monkeypatch.setattr(gw, "_systemctl_cmd", lambda system=False: [str(executable)] + ([] if system else ["--user"]))
+    monkeypatch.setattr(gateway_service_inputs, "systemctl_command",
+                        lambda system=False: [str(executable)] + ([] if system else ["--user"]))
     result = runtime.ensure_gateway_runtime(home, timeout=3.0)
     assert result.reason_code == reason
     commands = [json.loads(line) for line in calls.read_text().splitlines()]
@@ -514,7 +516,7 @@ def test_s6_runtime_ensure_starts_the_registered_gateway_slot(tmp_path, monkeypa
         def start(self, name):
             started.append(name)
 
-    monkeypatch.setattr(service_manager, "_s6_running", lambda: True)
+    monkeypatch.setattr(service.gateway_service_inputs, "_s6_running", lambda: True)
     monkeypatch.setattr(service_manager, "S6ServiceManager", FakeS6ServiceManager)
     read_text = Path.read_text
     monkeypatch.setattr(Path, "read_text", lambda path, *args, **kwargs: (
@@ -542,7 +544,7 @@ def test_s6_command_timeout_ends_at_the_runtime_deadline(tmp_path, monkeypatch):
     def hang(cmd, *_args, timeout=5, **_kwargs):
         raise subprocess.TimeoutExpired(cmd, timeout)
 
-    monkeypatch.setattr(service_manager, "_s6_running", lambda: True)
+    monkeypatch.setattr(service.gateway_service_inputs, "_s6_running", lambda: True)
     monkeypatch.setattr(service_manager, "_s6_run", hang)
     monkeypatch.setattr(service_manager.S6ServiceManager, "__init__",
                         lambda self: setattr(self, "scandir", scandir))
@@ -617,3 +619,455 @@ def test_task_discovery_reads_localized_schtasks_output(tmp_path, monkeypatch):
     monkeypatch.setattr(service, "_run", run)
     found = service.discover_existing_gateway_service(home, deadline=time.monotonic() + 5)
     assert found is not None and found.start_argv == ("schtasks.exe", "/Run", "/TN", name)
+
+
+def _generated_installer(tmp_path, monkeypatch, home):
+    import shlex
+    from hermes_cli import _launchers, gateway, gateway_service_inputs
+
+    home.mkdir(parents=True, exist_ok=True)
+    root = tmp_path / "checkout"
+    root.mkdir(exist_ok=True)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(gateway, "PROJECT_ROOT", root)
+    monkeypatch.setattr(gateway_service_inputs, "project_root", lambda: root)
+    monkeypatch.setattr(gateway, "get_hermes_home", lambda: home)
+    monkeypatch.setattr(gateway, "get_python_path", lambda: sys.executable)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    assert _launchers.resolve_store_python(root) is None
+    assert _launchers.sealed_service_launcher(root) is None
+    args = [*shlex.split(gateway._profile_arg(str(home))), "gateway", "run"]
+    argv = _launchers.installation_command(root, args, python=sys.executable, home=str(home.resolve()))
+    assert "ExecStart=" + gateway._systemd_command(argv) in gateway.generate_systemd_unit().splitlines()
+    return argv
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("suffix", ["root", "root with spaces", "root/profiles/worker"])
+def test_systemd_installer_identity_from_exec_record(tmp_path, monkeypatch, suffix):
+    """Generated installer-array check. Actual exec evidence requires the isolated manager drill."""
+    import inspect
+    from hermes_cli import _launchers, gateway
+    from hermes_cli.gateway_runtime_service_identity import Unverified, verify_gateway_argv
+
+    home = tmp_path / suffix
+    argv = _generated_installer(tmp_path, monkeypatch, home)
+    default = _launchers.installation_command(gateway.PROJECT_ROOT, argv[4:], python=sys.executable)
+    context = {"user_systemd": True} if "user_systemd" in inspect.signature(verify_gateway_argv).parameters else {}
+    verify_gateway_argv(default, home, **context)
+    verify_gateway_argv(argv, home, **context)
+    with pytest.raises(Unverified):
+        verify_gateway_argv(argv, home)
+    for other in (
+        _launchers.installation_command(gateway.PROJECT_ROOT, argv[4:], python=sys.executable, home=str(tmp_path)),
+        _launchers.installation_command(tmp_path, argv[4:], python=sys.executable, home=str(home)),
+        [str(tmp_path / Path(sys.executable).name), *argv[1:]],
+        [*argv[:3], argv[3] + " ", *argv[4:]],
+        [*argv[:3], argv[3].replace("hermes_cli.main", "other"), *argv[4:]],
+        [*argv[:4], "--quiet", *argv[4:]],
+        [*argv, "--quiet"],
+        [*argv, "--profile", "other"],
+        [*argv, "--profile", "worker", "--profile", "worker"],
+        [sys.executable, "-m", "hermes_cli.stderr_timestamp", "--error-log", "file", "--", *argv],
+    ):
+        with pytest.raises(ValueError):
+            verify_gateway_argv(other, home, **context)
+
+
+def _inert_bus(argv, args, case="", repeated=False):
+    if "GetNameOwner" in args:
+        return {"type": "s", "data": [":1.21" if repeated and case == "owner" else ":1.20"]}
+    if "GetUnit" in args or "LoadUnit" in args:
+        name = args[-1].replace("_", "_5f").replace("-", "_2d").replace(".", "_2e")
+        if case == "wrong_object" or (repeated and case == "object"):
+            name = "other_2eservice"
+        return {"type": "o", "data": ["/org/freedesktop/systemd1/unit/" + name]}
+    assert "get-property" in args
+    extended = args[-1] == "ExecStartEx"
+    flags = ["no-env-expand"] if case == "prefix" else []
+    if case == "wrong":
+        argv = ["/bin/echo", *argv[1:]]
+    if case == "empty":
+        argv = [*argv, ""]
+    if case == "split":
+        argv = [*argv[:3], *argv[3].split(), *argv[4:]]
+    if case == "disagree" and extended:
+        argv = [*argv, "--quiet"]
+    row = [argv[0], argv, flags if extended else False, 0, 0, 0, 0, 0, 0, 0]
+    return {"type": "a(sasasttttuii)" if extended else "a(sasbttttuii)",
+            "data": [row, row] if case == "duplicate" else [row]}
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("user_reply", ["absent", "loaded", "unavailable", "installed", "appeared", "duplicate"])
+def test_system_discovery_without_trusted_user_tool(tmp_path, monkeypatch, user_reply):
+    from hermes_cli import gateway_runtime_service as svc, gateway_service_inputs
+
+    home = tmp_path / ".hermes"
+    unit = "hermes-gateway.service"
+    monkeypatch.setattr("hermes_constants.get_real_home", lambda: tmp_path)
+    monkeypatch.setattr(svc, "service_suffix", lambda _: "")
+    monkeypatch.setattr(gateway_service_inputs, "_s6_running", lambda: False)
+    monkeypatch.setattr(svc, "systemd_tool", lambda _: None, raising=False)
+    legacy = "/opt/systemd/bin/systemctl"
+    monkeypatch.setattr(gateway_service_inputs, "systemctl_command",
+                        lambda system: [legacy] if system else ["systemctl", "--user"])
+    paths = {Path("/etc/systemd/system") / unit}
+    if user_reply == "installed":
+        paths.add(gateway_service_inputs.user_systemd_unit_dir() / unit)
+    monkeypatch.setattr(svc, "_exists", paths.__contains__)
+    calls = []
+
+    def run(args, deadline, **kwargs):
+        calls.append(args)
+        if args[0] == "/usr/bin/systemctl":
+            raise FileNotFoundError(args[0])
+        if "--user" in args:
+            assert args[:3] == ["systemctl", "--user", "show"]
+            if user_reply == "unavailable":
+                return subprocess.CompletedProcess(args, 1, "", "manager unavailable")
+            if user_reply == "appeared":
+                paths.add(gateway_service_inputs.user_systemd_unit_dir() / unit)
+            if user_reply == "duplicate":
+                return subprocess.CompletedProcess(args, 0, "LoadState=loaded\nLoadState=not-found", "")
+            state = "not-found" if user_reply in ("absent", "appeared") else "loaded"
+            return subprocess.CompletedProcess(args, 0, f"LoadState={state}", "")
+        if "show-environment" in args:
+            return subprocess.CompletedProcess(args, 0, "", "")
+        assert args[:2] == [legacy, "show"]
+        props = dict.fromkeys(svc.SYSTEMD_IDENTITY_PROPERTIES, "")
+        props.update(LoadState="loaded", ActiveState="inactive", UnitFileState="enabled",
+                     DynamicUser="no", User=str(os.getuid()), Environment=f"HERMES_HOME={home}",
+                     ExecStart=f"{{ path={sys.executable} ; argv[]={sys.executable} -m hermes_cli.main gateway run ; ignore_errors=no ; }}")
+        return subprocess.CompletedProcess(args, 0, "\n".join(f"{k}={v}" for k, v in props.items()), "")
+
+    monkeypatch.setattr(svc, "_run", run)
+    if user_reply == "absent":
+        service = svc.discover_existing_gateway_service(home, deadline=time.monotonic() + 5)
+        assert service is not None and service.start_argv == (legacy, "--no-ask-password", "start", unit)
+        assert [args[0] for args in calls] == ["systemctl", legacy, legacy]
+    else:
+        with pytest.raises(svc.RuntimeStartError, match="service_manager_unavailable"):
+            svc.discover_existing_gateway_service(home, deadline=time.monotonic() + 5)
+        assert [args[0] for args in calls] == ([] if user_reply == "installed" else ["systemctl"])
+
+
+@pytest.mark.platforms("linux")
+def test_typed_discovery_requires_a_trusted_busctl(monkeypatch):
+    from hermes_cli import gateway_runtime_service as svc
+
+    runtime = f"/run/user/{os.getuid()}"
+    monkeypatch.setenv("XDG_RUNTIME_DIR", runtime)
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=" + runtime + "/bus")
+    monkeypatch.setattr(svc, "systemd_tool", lambda _: None, raising=False)
+    monkeypatch.setattr(svc, "_run", lambda *args, **kwargs: pytest.fail("started an unbound command"))
+    with pytest.raises(svc.Unverified):
+        svc._user_manager_command("hermes-gateway.service", [], [], "", "", time.monotonic() + 5)
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("case", ["inactive", "active", "collected", "load_failure", "prefix", "wrong",
+                                  "duplicate", "empty",
+                                  "split", "disagree", "missing", "owner", "object", "reload", "env",
+                                  "path", "bus", "timeout", "dual", "absent", "unset", "empty_home", "foreign",
+                                  "wrong_object", "xdg", "account", "hidden_account", "hidden_legacy"])
+def test_systemd_loaded_identity_roundtrip(tmp_path, monkeypatch, case):
+    from hermes_cli import gateway as gw, gateway_runtime as rt, gateway_runtime_service as svc
+    from hermes_cli import gateway_runtime_start as start, gateway_runtime_multiplex as multiplex
+    from hermes_cli import gateway_service_inputs
+
+    monkeypatch.setattr(svc, "systemd_tool", lambda name: f"/usr/bin/{name}")
+    home = tmp_path / "root" / "profiles" / "worker"
+    configured = tmp_path / "elsewhere/profiles/worker" if case == "foreign" else home
+    argv = _generated_installer(tmp_path, monkeypatch, configured)
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    unit = "hermes-gateway-" + svc.service_suffix(home) + ".service"
+    config = tmp_path / ("config-xdg" if case == "xdg" else ".config")
+    monkeypatch.setattr("hermes_constants.get_real_home", lambda: tmp_path / "account")
+    monkeypatch.setattr(svc, "_exists", lambda p: p.is_relative_to(tmp_path) and p.exists())
+    if case in ("hidden_account", "hidden_legacy"):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty"))
+        config = tmp_path / ("account/.config" if case == "hidden_account" else ".config")
+    elif case == "account":
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        config = tmp_path / "account/.config"
+    else:
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+    path = config / "systemd/user" / unit
+    if case != "absent":
+        path.parent.mkdir(parents=True)
+        path.write_text(gw.generate_systemd_unit())
+    monkeypatch.setattr(gateway_service_inputs, "systemctl_command",
+                        lambda system=False: ["systemctl"] + ([] if system else ["--user"]))
+    local = f"/run/user/{os.getuid()}"
+    monkeypatch.setenv("XDG_RUNTIME_DIR", local)
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=" + ("/tmp/other" if case == "bus" else local + "/bus"))
+    monkeypatch.setattr(multiplex, "implied_host_root", lambda _: tmp_path / "root")
+    monkeypatch.setattr(multiplex, "multiplexer_serves_home", lambda _: None)
+    calls, spawned = [], []
+    monkeypatch.setattr(start, "spawn_unmanaged_gateway", lambda target, **kw: spawned.append(target))
+
+    def run(args, deadline, **kw):
+        repeated = any(cmd[-1] == args[-1] and cmd[0] == args[0] for cmd in calls)
+        calls.append(list(args))
+        output = ""
+        if "show" in args:
+            if case.startswith("hidden_") and "--user" in args:
+                return subprocess.CompletedProcess(args, 1, "", "no manager")
+            if "--user" not in args and case != "dual":
+                return subprocess.CompletedProcess(args, 0, "LoadState=not-found", "")
+            display = " ".join(argv) if case != "wrong" else f"{sys.executable} -m hermes_cli.main gateway run"
+            if "--user" not in args:
+                display = f"{sys.executable} -m hermes_cli.main gateway run"
+            props = dict(Id=unit, NeedDaemonReload="yes" if case == "reload" else "no",
+                         LoadState="loaded", ActiveState="active" if case == "active" else "inactive",
+                         SubState="dead", UnitFileState="enabled", DynamicUser="no", User=str(os.getuid()),
+                         Environment=f"HERMES_HOME={home}", PassEnvironment="", UnsetEnvironment="",
+                         PAMName="", RootDirectory="", RootImage="", DropInPaths="",
+                         ExecStart=f"{{ path={'/bin/false' if case == 'path' else argv[0]} ; argv[]={display} ; ignore_errors=no ; }}")
+            if case in ("unset", "empty_home"):
+                props["Environment"] = f"HOME={tmp_path} HERMES_HOME={home if case == 'unset' else ''}"
+                if case == "unset":
+                    props["UnsetEnvironment"] = "HERMES_HOME"
+            elif case == "foreign":
+                props["Environment"] = f"HERMES_HOME={configured}"
+            output = "\n".join(k+"="+v for k,v in props.items())
+        elif "show-environment" in args:
+            output = "HOME=/other" if case == "env" and repeated else ""
+        elif "start" not in args:
+            assert args[0] == "/usr/bin/busctl"
+            if case == "timeout":
+                raise subprocess.TimeoutExpired(args, 1)
+            if case == "collected" and "GetUnit" in args:
+                # This inactive unit leaves the manager's loaded map between commands.
+                return subprocess.CompletedProcess(args, 1, "", "unit is not loaded")
+            if case == "load_failure" and "LoadUnit" in args:
+                return subprocess.CompletedProcess(args, 1, "", "definition unavailable")
+            if case == "missing" and args[-1] == "ExecStartEx":
+                return subprocess.CompletedProcess(args, 1, "", "unavailable")
+            output = json.dumps(_inert_bus(argv, args, case, repeated))
+        return subprocess.CompletedProcess(args, 0, output, "")
+
+    monkeypatch.setattr(svc, "_run", run)
+    valid = case in ("inactive", "active", "collected", "absent", "foreign", "xdg", "account")
+    reason = "service_scope_conflict" if case == "dual" else "service_identity_unverified"
+    if case.startswith("hidden_"):
+        reason = "service_manager_unavailable"
+    if valid:
+        service = svc.discover_existing_gateway_service(home, deadline=time.monotonic()+5)
+        if case in ("absent", "foreign"):
+            assert service is None
+        else:
+            assert service.running == (case == "active")
+            assert service.start_argv[-1] == unit and "--user" in service.start_argv
+    elif case not in ("unset", "empty_home"):
+        with pytest.raises(TimeoutError if case == "timeout" else svc.RuntimeStartError) as exc:
+            svc.discover_existing_gateway_service(home, deadline=time.monotonic()+5)
+        if case != "timeout":
+            assert exc.value.reason == reason
+    assert not any("start" in c for c in calls)
+    if case in ("collected", "load_failure"):
+        lookup = ["/usr/bin/busctl", "--user", "--json=short", "call", ":1.20",
+                  "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "LoadUnit", "s", unit]
+        assert [call for call in calls if "LoadUnit" in call] == [lookup] * (2 if valid else 1)
+        assert all("GetUnit" not in call for call in calls)
+        if not valid:
+            assert calls[-1] == lookup
+    calls.clear()
+    observations = iter(["absent", "ready"])
+    monkeypatch.setattr(rt, "_observe_replacing_stale", lambda *a: rt.GatewayDiscovery(next(observations)))
+    monkeypatch.setattr(rt, "discover_gateway_endpoint", lambda *a, **kw: rt.GatewayDiscovery("absent"))
+    result = rt.ensure_gateway_runtime(home, timeout=2.0)
+    if valid:
+        assert result.state == "ready"
+    else:
+        assert result.reason_code == ("deadline" if case == "timeout" else reason)
+    assert len([c for c in calls if "start" in c]) == int(case in ("inactive", "collected", "xdg", "account"))
+    assert len(spawned) == int(case in ("absent", "foreign"))
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("entry", ["discover", "ensure"])
+@pytest.mark.parametrize("case,expected_budgets", [
+    ("before_show", []), ("before_environment", [12]), ("before_bus", [12, 11]),
+    ("between_bus_reads", [12, 11, 10]), ("before_conflict_check", list(range(12, 2, -1))),
+    ("missing_manager", [12]), ("os_timeout", [12]), ("in_flight", [12]),
+])
+def test_installed_user_discovery_deadline(tmp_path, monkeypatch, entry, case, expected_budgets):
+    """Spend one explicit budget at the subprocess boundary, including gaps between reads."""
+    from types import SimpleNamespace
+    from hermes_cli import gateway as gw, gateway_runtime as rt, gateway_runtime_service as svc
+    from hermes_cli import gateway_runtime_start as start, gateway_runtime_multiplex as multiplex
+    from hermes_cli import gateway_runtime_progress as progress, gateway_service_inputs
+
+    monkeypatch.setattr(svc, "systemd_tool", lambda name: f"/usr/bin/{name}")
+    home = tmp_path / "root/profiles/worker"
+    argv = _generated_installer(tmp_path, monkeypatch, home)
+    unit = f"hermes-gateway-{svc.service_suffix(home)}.service"
+    path = tmp_path / ".config/systemd/user" / unit
+    path.parent.mkdir(parents=True)
+    path.write_text(gw.generate_systemd_unit())
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+    monkeypatch.setattr(gateway_service_inputs, "_s6_running", lambda: False)
+    monkeypatch.setattr(svc, "_exists", lambda p: p == path and p.exists())
+    monkeypatch.setattr(multiplex, "multiplexer_serves_home", lambda _: None)
+    monkeypatch.setattr(multiplex, "implied_host_root", lambda _: home.parent.parent)
+    monkeypatch.setattr(rt, "_observe_replacing_stale", lambda *a: rt.GatewayDiscovery("absent"))
+    monkeypatch.setattr(rt, "discover_gateway_endpoint", lambda *a, **kw: rt.GatewayDiscovery("absent"))
+    monkeypatch.setattr(start, "spawn_unmanaged_gateway", lambda *a, **kw: pytest.fail("unmanaged start"))
+    monkeypatch.setattr(svc, "start_existing_gateway_service", lambda *a, **kw: pytest.fail("manager start"))
+
+    now = 0
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(progress, "time", clock)
+    monkeypatch.setattr(svc, "time", clock)
+    budgets = []
+
+    def command(system):
+        nonlocal now
+        if system:
+            if case == "before_conflict_check":
+                now = 12
+            return ["systemctl"]
+        if case == "before_show":
+            now = 12
+        return ["systemctl", "--user"]
+
+    def run(args, *, timeout, **kwargs):
+        nonlocal now
+        assert "start" not in args
+        budgets.append(timeout)
+        if case == "missing_manager":
+            raise FileNotFoundError(args[0])
+        if case == "os_timeout":
+            raise TimeoutError("OS timeout with budget left")
+        if case == "in_flight":
+            raise subprocess.TimeoutExpired(args, timeout)
+        if "show" in args:
+            props = dict(Id=unit, NeedDaemonReload="no", LoadState="loaded", ActiveState="active",
+                         UnitFileState="enabled", DynamicUser="no", User=str(os.getuid()),
+                         Environment=f"HERMES_HOME={home}", PassEnvironment="", UnsetEnvironment="",
+                         PAMName="", RootDirectory="", RootImage="", DropInPaths="",
+                         ExecStart=f"{{ path={argv[0]} ; argv[]={' '.join(argv)} ; ignore_errors=no ; }}")
+            output = "\n".join(f"{k}={v}" for k, v in props.items())
+        elif "show-environment" in args:
+            output = ""
+        else:
+            assert args[0] == "/usr/bin/busctl"
+            output = json.dumps(_inert_bus(argv, args))
+        now += 1
+        if ((case == "before_environment" and "show" in args)
+                or (case == "before_bus" and "show-environment" in args)
+                or (case == "between_bus_reads" and "GetNameOwner" in args)):
+            now = 12
+        return subprocess.CompletedProcess(args, 0, output, "")
+
+    monkeypatch.setattr(gateway_service_inputs, "systemctl_command", command)
+    monkeypatch.setattr(svc, "subprocess", SimpleNamespace(run=run, DEVNULL=subprocess.DEVNULL,
+                                                          TimeoutExpired=subprocess.TimeoutExpired))
+    unavailable = case in {"missing_manager", "os_timeout"}
+    if entry == "discover":
+        with pytest.raises(svc.RuntimeStartError if unavailable else TimeoutError) as exc:
+            svc.discover_existing_gateway_service(home, deadline=12)
+        if unavailable:
+            assert exc.value.reason == "service_manager_unavailable"
+    else:
+        result = rt.ensure_gateway_runtime(home, timeout=12)
+        assert (result.state, result.reason_code) == (
+            ("inaccessible", "service_manager_unavailable") if unavailable else ("starting", "deadline"))
+    assert budgets == expected_budgets
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("configured,managed,watchdog", [(0, None, 0), (37, None, 37), (0, 52, 52)])
+def test_unit_generation_defers_browser_transport(tmp_path, configured, managed, watchdog):
+    """An installer can render the unit before the bundled providers open transport."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    (home / "config.yaml").write_text(
+        f"gateway:\n  systemd_watchdog_seconds: {configured}\n", encoding="utf-8",
+    )
+    managed_dir = tmp_path / "managed"
+    managed_dir.mkdir()
+    if managed is not None:
+        (managed_dir / "config.yaml").write_text(
+            f"gateway:\n  systemd_watchdog_seconds: {managed}\n", encoding="utf-8",
+        )
+    root = Path(__file__).resolve().parents[2]
+    script = """
+import os
+import shlex
+import sys
+
+root, mode, watchdog = sys.argv[1:]
+sys.path.insert(0, root)
+http_clients = {"requests", "urllib3"}
+assert http_clients.isdisjoint(sys.modules)
+imports = set()
+refused = []
+external = {
+    "os.exec", "os.fork", "os.posix_spawn", "os.posix_spawnp", "os.system",
+    "socket.bind", "socket.connect", "socket.getaddrinfo", "socket.sendto", "subprocess.Popen",
+}
+
+def observe(event, args):
+    if event == "import" and args[0] in http_clients:
+        imports.add(args[0])
+    if event in external:
+        refused.append(event)
+        raise RuntimeError("unexpected external work during unit generation")
+
+sys.addaudithook(observe)
+if mode == "control":
+    import requests
+    assert "requests" in imports
+    sys.exit(0)
+
+from hermes_cli import gateway
+from hermes_cli._launchers import installation_command
+
+unit = gateway.generate_systemd_unit().splitlines()
+assert gateway.__file__.startswith(root + os.sep)
+assert not imports, f"unit generation loaded HTTP clients: {sorted(imports)}"
+assert not refused, f"unit generation attempted external work: {refused}"
+home = os.environ["HERMES_HOME"]
+command = installation_command(
+    gateway.PROJECT_ROOT,
+    [*shlex.split(gateway._profile_arg(home)), "gateway", "run"],
+    python=gateway.get_python_path(),
+    home=home,
+)
+assert unit.count("ExecStart=" + gateway._systemd_command(command)) == 1
+if watchdog == "0":
+    assert "Type=simple" in unit
+    assert not any(line.startswith("WatchdogSec=") for line in unit)
+else:
+    assert "Type=notify" in unit
+    assert f"WatchdogSec={watchdog}s" in unit
+
+from agent import browser_registry, image_gen_registry
+from tools.registry import registry
+
+assert browser_registry.get_provider("browser-use") is not None
+assert image_gen_registry.get_provider("krea") is not None
+assert image_gen_registry.get_provider("xai") is not None
+assert registry.get_entry("x_search") is not None
+"""
+    env = {
+        "HOME": str(tmp_path),
+        "HERMES_HOME": str(home),
+        "HERMES_MANAGED_DIR": str(managed_dir),
+        "HERMES_DISABLE_LAZY_INSTALLS": "1",
+        "PATH": os.defpath,
+        "LANG": "C.UTF-8",
+    }
+    for mode in ("control", "generate"):
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", script, str(root), mode, str(watchdog)],
+            cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, timeout=30, check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr

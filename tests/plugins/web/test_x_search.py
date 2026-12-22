@@ -10,7 +10,10 @@ Covers:
 """
 
 import json
+from types import SimpleNamespace
+from unittest.mock import Mock
 
+import pytest
 import requests
 
 class _FakeResponse:
@@ -139,6 +142,33 @@ def test_x_search_extracts_inline_url_citations(monkeypatch):
             "end_index": 3,
         }
     ]
+
+@pytest.mark.parametrize("first_failure", [
+    _FakeResponse({"error": "service unavailable"}, status_code=503),
+    requests.ReadTimeout("synthetic deadline"),
+])
+def test_x_search_retries_transient_transport_failure(monkeypatch, first_failure):
+    from plugins.web.xai import x_search
+
+    post = Mock(side_effect=[first_failure, _FakeResponse({"output_text": "Recovered"})])
+    pause = Mock()
+    monkeypatch.setenv("XAI_API_KEY", "xai-test-key")
+    monkeypatch.setattr("requests.post", post)
+    monkeypatch.setattr(x_search, "time", SimpleNamespace(sleep=pause))
+    monkeypatch.setattr(x_search, "_load_x_search_config", lambda: {"retries": 1, "timeout_seconds": 42})
+
+    result = json.loads(x_search.x_search_tool(query="latest xai discussion"))
+
+    assert result["success"] is True
+    assert result["answer"] == "Recovered"
+    first, second = post.call_args_list
+    assert first == second
+    assert first.args == ("https://api.x.ai/v1/responses",)
+    assert first.kwargs["timeout"] == 42
+    assert first.kwargs["headers"]["Authorization"] == "Bearer xai-test-key"
+    assert first.kwargs["json"]["input"][0]["content"] == "latest xai discussion"
+    pause.assert_called_once_with(1.5)
+
 
 def test_x_search_returns_structured_http_error(monkeypatch):
     from plugins.web.xai.x_search import x_search_tool

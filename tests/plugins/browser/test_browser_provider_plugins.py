@@ -187,3 +187,29 @@ class TestPickerIntegration:
         assert names and names == expected
 
 
+
+
+@pytest.mark.parametrize("managed_mode", [False, True])
+def test_browser_use_preserves_create_transport_errors(monkeypatch, managed_mode):
+    import requests
+
+    from plugins.browser.browser_use.provider import BrowserUseBrowserProvider
+
+    provider = BrowserUseBrowserProvider()
+    monkeypatch.setattr(provider, "_get_config", lambda: {
+        "api_key": "test-key", "base_url": "https://browser.example", "managed_mode": managed_mode,
+    })
+    failure = requests.ConnectionError("disconnected")
+
+    def fail(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(requests, "post", fail)
+    if managed_mode:
+        with pytest.raises(requests.ConnectionError) as raised:
+            provider.create_session("managed-transport-error")
+        assert raised.value is failure
+    else:
+        with pytest.raises(RuntimeError, match="Browser Use API connection failed") as raised:
+            provider.create_session("direct-transport-error")
+        assert raised.value.__cause__ is failure

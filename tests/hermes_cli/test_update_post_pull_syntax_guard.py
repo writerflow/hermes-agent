@@ -84,6 +84,17 @@ def test_this_tree_declares_its_startup_files_and_has_every_one():
     assert update_cmd_commit.tree_syntax_error(root, ()) is None
 
 
+@pytest.mark.parametrize("helper", ("hermes_cli/_inline_launcher.py", "pm/runtime_store.py"))
+def test_this_tree_refuses_a_missing_launcher_dependency(tmp_path, helper):
+    root = Path(update_cmd.__file__).resolve().parents[1]
+    declared, required = update_cmd_commit.startup_files((root / "pyproject.toml").read_bytes(), ())
+    assert required and helper in declared
+    _declared_tree(tmp_path, declared)
+    assert update_cmd_commit.tree_syntax_error(tmp_path, ()) is None
+    (tmp_path / helper).unlink()
+    assert update_cmd_commit.tree_syntax_error(tmp_path, ()) == (helper, update_cmd_commit.MISSING_STARTUP_FILE)
+
+
 def test_pull_rolls_back_broken_critical_file_and_accepts_corrected_retry(tmp_path, monkeypatch, capsys):
     def git(*args):
         return subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True, encoding="utf-8").stdout.strip()

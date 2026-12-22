@@ -109,3 +109,21 @@ def test_known_dir_tables_match_the_host_os():
     else:
         assert not any("%" in d for d in every)
         assert bool(kd.homebrew_dirs()) == (sys.platform == "darwin")
+@pytest.mark.platforms("linux")
+def test_systemd_lookup_skips_path_and_uses_known_system_directory(tmp_path, monkeypatch):
+    from hermes_platform.resolver import core, known_dirs
+
+    ambient = tmp_path / "ambient"
+    alternate_system = tmp_path / "system"
+    for directory in (ambient, alternate_system):
+        directory.mkdir()
+        tool = directory / "systemctl"
+        tool.write_text("", encoding="utf-8")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(ambient))
+    monkeypatch.setattr(known_dirs, "systemd_tool_dirs", lambda: (str(tmp_path / "absent"), str(alternate_system)),
+                        raising=False)
+    resolve = getattr(core, "systemd_tool", lambda _: None)
+    assert resolve("systemctl") == str(alternate_system / "systemctl")
+    (alternate_system / "systemctl").unlink()
+    assert resolve("systemctl") is None

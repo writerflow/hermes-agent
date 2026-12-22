@@ -88,8 +88,8 @@ def test_ensure_waits_for_real_control_owner_without_claiming_pending_is_ready(t
 
 
 @pytest.mark.platforms("linux")
-def test_installed_service_start_is_nonmutating_and_failed_manager_never_spawns(tmp_path, monkeypatch):
-    from hermes_cli import gateway as gw, gateway_runtime as runtime
+def test_installed_service_start_is_nonmutating_and_failed_manager_never_spawns(tmp_path, monkeypatch, loaded_command):
+    from hermes_cli import gateway_runtime as runtime, gateway_service_inputs
 
     assert callable(getattr(runtime, "ensure_gateway_runtime", None))
     from hermes_cli.gateway_runtime_service import service_suffix
@@ -105,7 +105,8 @@ def test_installed_service_start_is_nonmutating_and_failed_manager_never_spawns(
     helper = tmp_path / "inert-supervisor"
     from hermes_cli.gateway_runtime_service_identity import SYSTEMD_IDENTITY_PROPERTIES
     identity = {key: "" for key in SYSTEMD_IDENTITY_PROPERTIES}
-    identity.update(User=str(os.getuid()), DynamicUser="no",
+    loaded_command(unit, [sys.executable, "-m", "hermes_cli.main", "gateway", "run"])
+    identity.update(Id=unit.name, NeedDaemonReload="no", User=str(os.getuid()), DynamicUser="no",
                     Environment=f'"HERMES_HOME={home}"',
                     ExecStart=f'{{ path={sys.executable} ; argv[]={sys.executable} -m hermes_cli.main gateway run ; ignore_errors=no ; }}')
     effective = "\n".join(f"{key}={value}" for key, value in identity.items())
@@ -120,7 +121,8 @@ def test_installed_service_start_is_nonmutating_and_failed_manager_never_spawns(
                       + 'elif "start" in sys.argv: sys.exit(0)\n'
                       + 'else: sys.exit(91)\n', encoding="utf-8")
     helper.chmod(0o700)
-    monkeypatch.setattr(gw, "_systemctl_cmd", lambda system=False: [str(helper), "system" if system else "user"])
+    monkeypatch.setattr(gateway_service_inputs, "systemctl_command",
+                        lambda system=False: [str(helper), "system" if system else "user"])
     result = runtime.ensure_gateway_runtime(home, timeout=3.0)
     # Both scopes claiming this name is a conflict, never permission to choose one.
     assert result.state == "conflict"

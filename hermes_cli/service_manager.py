@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
+from hermes_cli.gateway_service_inputs import _s6_running
 from hermes_constants import profile_layout_root
 
 ServiceManagerKind = Literal["systemd", "launchd", "windows", "s6", "none"]
@@ -80,27 +81,6 @@ def detect_service_manager() -> ServiceManagerKind:
     if supports_systemd_services():
         return "systemd"
     return "none"
-
-
-def _s6_running() -> bool:
-    """True when s6-svscan is PID 1 in this container.
-
-    Must work for the unprivileged hermes user too: ``/proc/1/exe`` is unreadable for other UIDs
-    (``resolve()`` silently yields the literal ``exe``), which made runtime registration inert in
-    production. Probe the world-readable ``/proc/1/comm`` AND ``/run/s6/basedir`` — either alone
-    can false-positive.
-
-    The obvious probe — ``Path('/proc/1/exe').resolve()`` — only works as root: for any other UID, the
-    symlink at ``/proc/1/exe`` is unreadable and ``resolve()`` silently returns the path unchanged, so the
-    resolved name is the literal ``"exe"`` and detection always fails. Since every Hermes runtime call
-    inside the container drops to hermes via ``s6-setuidgid``, that silent failure made the entire
-    service-manager runtime-registration path inert in production (PR #30136 review).
-    """
-    try:
-        comm = Path("/proc/1/comm").read_text(encoding="utf-8").strip()
-    except OSError:
-        return False
-    return comm == "s6-svscan" and Path("/run/s6/basedir").is_dir()
 
 
 # ---------------------------------------------------------------------------

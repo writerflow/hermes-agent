@@ -8,12 +8,13 @@ from __future__ import annotations
 import logging
 import threading
 import uuid
-from typing import Any, Dict, Optional
-
-import requests
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from agent.secret_scope import get_secret
 from plugins.browser._common import CloudBrowserProvider
+
+if TYPE_CHECKING:
+    import requests
 
 logger = logging.getLogger(__name__)
 

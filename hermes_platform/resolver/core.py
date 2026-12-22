@@ -141,6 +141,14 @@ def locate_command(name: str, ctx: LookupContext | None = None, *, known_dirs: t
     return Resolution(kind, tuple(candidates))
 
 
+def systemd_tool(name: Literal["systemctl", "busctl"]) -> str | None:
+    """Resolve a typed manager client from the operating system's directories."""
+    from hermes_platform.resolver.known_dirs import systemd_tool_dirs
+
+    command = locate_command(name, LookupContext(path=""), known_dirs=systemd_tool_dirs()).command
+    return command[0] if command else None
+
+
 def _known_dir_variants(base: str) -> tuple[str, ...]:
     """On Windows a bare name in a known dir may carry any PATHEXT suffix; one candidate is recorded per dir."""
     if os.name != "nt":

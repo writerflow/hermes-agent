@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import logging
 import uuid
-from typing import Any, Dict, List, Optional
-
-import requests
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.browser_provider import BrowserProvider
 from agent.ssl_verify import requests_verify
+
+if TYPE_CHECKING:
+    import requests
 
 _CLOSE_OK = {200, 201, 204}
 
@@ -66,6 +67,8 @@ class CloudBrowserProvider(BrowserProvider):
         return None
 
     def _release(self, config: dict[str, Any], session_id: str, timeout: int) -> requests.Response:
+        import requests
+
         # requests resolves verify=True through a bundle path frozen at its own import,
         # which a replaced install environment leaves dangling; hand it a live one.
         kwargs: dict[str, Any] = {
@@ -88,6 +91,9 @@ class CloudBrowserProvider(BrowserProvider):
     ) -> requests.Response:
         """POST the create request; network failures → RuntimeError unless the managed gateway
         caller needs the raw exception to retry."""
+        # Provider registration also runs during gateway unit generation.
+        import requests
+
         try:
             return requests.post(url, headers=headers, json=payload, timeout=30, verify=requests_verify())
         except requests.RequestException as exc:

@@ -10,8 +10,6 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import requests
-
 from agent.image_gen_provider import DEFAULT_ASPECT_RATIO, resolve_aspect_ratio, success_response
 from plugins.image_gen._common import (
     StaticImageGenProvider, catalog_rows, collect_source_images, error_factory,
@@ -76,6 +74,8 @@ def _fetch_live_models(creds: Optional[dict[str, Any]] = None) -> dict[str, dict
     api_key = str(creds.get("api_key") or "").strip()
     if not api_key:
         raise RuntimeError("no xAI credentials")
+    import requests
+
     response = requests.get(
         f"{_base_url(creds)}/image-generation-models",
         headers={"Authorization": f"Bearer {api_key}", "User-Agent": hermes_user_agent("Hermes-Agent")},

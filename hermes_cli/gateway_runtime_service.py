@@ -18,8 +18,11 @@ import time
 from xml.parsers.expat import ExpatError
 
 from gateway.runtime_contract import RuntimeState
+from hermes_cli import gateway_service_inputs
 from hermes_cli._subprocess_compat import windows_hide_flags
+from hermes_cli.gateway_service_inputs import ForeignRoot, SYSTEMD_IDENTITY_PROPERTIES, Unverified
 from hermes_platform.resolver import system_tool
+from hermes_platform.resolver.core import systemd_tool
 
 
 class RuntimeStartError(RuntimeError):
@@ -51,7 +54,6 @@ def service_suffix(home: Path) -> str:
     custom root can never resolve to the production ``hermes-gateway`` unit.
     """
     from hermes_constants import account_default_hermes_home
-    from hermes_cli.gateway import _profile_name_from_home
     default = account_default_hermes_home().resolve()
     home = home.resolve()
     if home == default:
@@ -60,7 +62,7 @@ def service_suffix(home: Path) -> str:
     if not home.is_relative_to(default):
         root = home.parent.parent if home.parent.name == "profiles" else home
     if home != root:
-        name = _profile_name_from_home(home, root)
+        name = gateway_service_inputs.profile_name_from_home(home, root)
         if name:
             return name
     return hashlib.sha256(str(home).encode()).hexdigest()[:8]
@@ -73,12 +75,29 @@ class ExistingService:
     running: bool = False
 
 
+class _UserDiscoveryDeadline(Exception):
+    """The read budget expired before invocation, distinct from an OS error during the call."""
+
+
+class _UnsupportedLoadedCommand(Unverified):
+    """Identify the fixed diagnostic for a rejected typed command property."""
+
+    def __init__(self, extended: bool):
+        super().__init__("unsupported loaded ExecStartEx" if extended else "unsupported loaded ExecStart")
+
+
 def _run(argv: list[str] | tuple[str, ...], deadline: float, *, encoding: str | None = "utf-8",
-         executable: str | None = None):
+         executable: str | None = None, user_discovery: bool = False):
     # *executable*: the program to start, so argv[0] (and the failure detail) keeps the name users know.
+    try:
+        timeout = remaining(deadline)
+    except TimeoutError:
+        if user_discovery:
+            raise _UserDiscoveryDeadline from None
+        raise
     return subprocess.run(argv, executable=executable, stdin=subprocess.DEVNULL, capture_output=True,
                           text=encoding is not None, encoding=encoding, errors="strict" if encoding else None,
-                          creationflags=windows_hide_flags(), timeout=remaining(deadline), check=False)
+                          creationflags=windows_hide_flags(), timeout=timeout, check=False)
 
 
 def _verify_binding(verify, *args, **kwargs):
@@ -108,35 +127,136 @@ def _exists(path: Path) -> bool:
         return False
 
 
+def _user_manager_command(unit: str, command: list[str], show: list[str], initial: str,
+                          environment: str, deadline: float) -> list[str]:
+    """Sample the user manager's argv without splitting its display representation."""
+    import json
+    import re
+
+    busctl = systemd_tool("busctl")
+    if busctl is None:
+        raise Unverified("unavailable typed user service manager")
+    runtime = f"/run/user/{os.getuid()}"  # windows-footgun: ok — native systemd only
+    address = "unix:path=" + runtime + "/bus"
+
+    def check_bus():
+        if (os.environ.get("XDG_RUNTIME_DIR") != runtime
+                or os.environ.get("DBUS_SESSION_BUS_ADDRESS", address) != address):
+            raise Unverified("unexpected user service bus")
+
+    def query(signature, *args):
+        check_bus()
+        result = _run([busctl, "--user", "--json=short", *args], deadline, user_discovery=True)
+        if result.returncode:
+            raise Unverified("unavailable loaded service identity")
+        try:
+            doc = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            raise Unverified("malformed loaded service identity") from None
+        if (not isinstance(doc, dict) or doc.get("type") != signature
+                or not isinstance(doc.get("data"), list) or len(doc["data"]) != 1):
+            raise Unverified("unexpected user manager reply")
+        return doc["data"][0]
+
+    def manager():
+        owner = query("s", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                      "org.freedesktop.DBus", "GetNameOwner", "s", "org.freedesktop.systemd1")
+        if not isinstance(owner, str) or not re.fullmatch(r":\d+\.\d+", owner):
+            raise Unverified("unidentified user manager")
+        # An inactive installed unit may be collected between manager reads.
+        path = query("o", "call", owner, "/org/freedesktop/systemd1",
+                     "org.freedesktop.systemd1.Manager", "LoadUnit", "s", unit)
+        # systemd escapes non-alphanumerics bytewise. Our names start with "hermes".
+        label = "".join(chr(b) if chr(b).isascii() and chr(b).isalnum() else f"_{b:02x}"
+                        for b in unit.encode())
+        if path != "/org/freedesktop/systemd1/unit/" + label:
+            raise Unverified("invalid user service object")
+        return owner, path
+
+    owner, path = manager()
+
+    def loaded(extended):
+        key = "ExecStartEx" if extended else "ExecStart"
+        row = query("a(sasasttttuii)" if extended else "a(sasbttttuii)", "get-property",
+                    owner, path, "org.freedesktop.systemd1.Service", key)
+        if (not isinstance(row, list) or len(row) != 10 or any(type(x) is not int for x in row[3:])
+                or not isinstance(row[1], list) or not row[1] or row[0] != row[1][0]
+                or any(not isinstance(x, str) or "\0" in x or "$" in x for x in row[1])
+                or (row[2] != [] if extended else row[2] is not False)):
+            raise _UnsupportedLoadedCommand(extended)
+        return row[1]
+
+    argv = loaded(False)
+    if loaded(True) != argv:
+        raise Unverified("loaded command properties disagree")
+    after = _run(show, deadline, user_discovery=True)
+    env = _run([*command, "show-environment"], deadline, user_discovery=True)
+    if (after.returncode or env.returncode or after.stdout != initial or env.stdout != environment
+            or manager() != (owner, path)):
+        raise Unverified("user service changed during discovery")
+    return argv
+
+
+def _systemd_scope_properties(result, *, installed: bool, trusted_probe: bool) -> dict[str, str] | None:
+    lines = result.stdout.splitlines()
+    if not trusted_probe:
+        # The legacy optional probe can report an empty scope. A loaded user
+        # unit still needs the trusted client before it can be verified.
+        load_states = [line for line in lines if line.startswith("LoadState=")]
+        if not installed and result.returncode == 0 and load_states == ["LoadState=not-found"]:
+            return None
+        raise RuntimeStartError("service_manager_unavailable")
+    props = dict(line.split("=", 1) for line in lines if "=" in line)
+    state = props.get("LoadState")
+    if not installed and (result.returncode or state == "not-found"):
+        return None
+    if result.returncode or state != "loaded":
+        raise RuntimeStartError("service_manager_unavailable")
+    return props
+
+
 def _systemd(home: Path, deadline: float) -> ExistingService | None:
-    from hermes_cli import gateway as gw
-    from hermes_cli.service_manager import _s6_running
-    from hermes_cli.gateway_runtime_service_identity import ForeignRoot, SYSTEMD_IDENTITY_PROPERTIES, verify_systemd
-    if _s6_running():
+    gateway_service_inputs.complete_posix_path()
+    if gateway_service_inputs._s6_running():
         raise RuntimeStartError("external_supervisor")
     suffix = service_suffix(home)
     unit = f"hermes-gateway{'-' + suffix if suffix else ''}.service"
-    paths = (Path.home() / ".config/systemd/user" / unit, Path("/etc/systemd/system") / unit)
+    from hermes_constants import get_real_home
+
+    # Installation follows XDG, but a later caller can have different XDG and
+    # profile-local HOME values. Keep the account and legacy locations visible.
+    user_paths = {gateway_service_inputs.user_systemd_unit_dir() / unit,
+                  Path(get_real_home()) / ".config/systemd/user" / unit,
+                  Path.home() / ".config/systemd/user" / unit}
+    system_paths = (Path("/etc/systemd/system") / unit, Path("/usr/lib/systemd/system") / unit,
+                    Path("/lib/systemd/system") / unit)
     # On non-systemd hosts there is no manager to own transient units. Installed
     # definitions still count: a broken manager is not permission to bypass one.
     # Every Hermes entrypoint ensures the gateway, so a host with no installed unit must not
     # touch the service manager at all (a headless runner has no user bus to answer it).
     # With a unit installed anywhere, both scopes are asked: two claiming the name is a conflict.
-    installed = (*paths, Path("/usr/lib/systemd/system") / unit, Path("/lib/systemd/system") / unit)
-    if not any(_exists(p) for p in installed):
+    user_installed = any(_exists(p) for p in user_paths)
+    if not user_installed and not any(_exists(p) for p in system_paths):
         return None
+    trusted_user_tool = systemd_tool("systemctl")
+    if user_installed and trusted_user_tool is None:
+        raise RuntimeStartError("service_manager_unavailable")
+    installation_root = gateway_service_inputs.project_root()
     found = []
     for system in (False, True):
-        command = gw._systemctl_cmd(system)
-        result = _run([*command, "show", unit, "--no-pager", "--all",
-                       "--property=LoadState,ActiveState,SubState,UnitFileState," + ",".join(SYSTEMD_IDENTITY_PROPERTIES)], deadline)
-        props = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
-        if not _exists(paths[int(system)]) and (result.returncode or props.get("LoadState") == "not-found"):
-            # Nothing installed in this scope: an unreachable or empty manager there has no
-            # unit that could serve or block this home.
+        command = gateway_service_inputs.systemctl_command(system)
+        if not system and trusted_user_tool is not None and command == ["systemctl", "--user"]:
+            command = [trusted_user_tool, "--user"]
+        properties = ["LoadState", "ActiveState", "SubState", "UnitFileState", *SYSTEMD_IDENTITY_PROPERTIES]
+        if not system:
+            properties.extend(("Id", "NeedDaemonReload"))
+        show = [*command, "show", unit, "--no-pager", "--all", "--property=" + ",".join(properties)]
+        result = _run(show, deadline, user_discovery=user_installed)
+        scope_paths = system_paths if system else user_paths
+        props = _systemd_scope_properties(result, installed=any(_exists(p) for p in scope_paths),
+                                         trusted_probe=system or trusted_user_tool is not None)
+        if props is None:
             continue
-        if result.returncode or props.get("LoadState") != "loaded":
-            raise RuntimeStartError("service_manager_unavailable")
         if props.get("UnitFileState") in {"masked", "masked-runtime"}:
             raise RuntimeStartError("service_masked")
         state = props.get("ActiveState")
@@ -146,17 +266,29 @@ def _systemd(home: Path, deadline: float) -> ExistingService | None:
             raise RuntimeStartError("service_state_unknown")
         if state == "failed":
             raise RuntimeStartError("service_failed")
-        environment = _run([*command, "show-environment"], deadline)
+        environment = _run([*command, "show-environment"], deadline, user_discovery=user_installed)
         if environment.returncode:
             raise RuntimeStartError("service_identity_unverified", detail=_child_failure(
                 [*command, "show-environment"], environment.returncode, environment.stderr or environment.stdout))
         try:
-            verify_systemd(props, environment.stdout, home, system=system)
+            loaded = None
+            if not system:
+                if props.get("Id") != unit or props.get("NeedDaemonReload") != "no":
+                    raise ValueError("unknown or stale user service")
+                loaded = _user_manager_command(unit, command, show, result.stdout, environment.stdout, deadline)
+            from hermes_cli.gateway_runtime_service_identity import verify_systemd
+
+            verify_systemd(props, environment.stdout, home, system=system, loaded=loaded,
+                           installation_root=installation_root)
         except ForeignRoot:
             # A unit named like ours but pinned to another HOME root belongs to a
             # different install (a sandbox HOME beside a real one); it neither serves
             # nor blocks this home.
             continue
+        except _UnsupportedLoadedCommand as exc:
+            refusal = RuntimeStartError("service_identity_unverified")
+            refusal.detail = exc.check
+            raise refusal from None
         except ValueError as exc:
             reason = str(exc)
             if reason in {"profile_mismatch", "service_account_mismatch"}:
@@ -206,6 +338,8 @@ def _s6(home: Path, deadline: float) -> ExistingService | None:
 
 def _launchd(home: Path, deadline: float) -> ExistingService | None:
     import pwd
+
+    gateway_service_inputs.complete_posix_path()
     suffix = service_suffix(home)
     label = f"ai.hermes.gateway{'-' + suffix if suffix else ''}"
     account = pwd.getpwuid(os.getuid())  # windows-footgun: ok — native launchd only
@@ -315,15 +449,14 @@ def _no_supervisor(home: Path, deadline: float) -> None:
 
 
 def discover_existing_gateway_service(home: Path, *, deadline: float) -> ExistingService | None:
-    from hermes_cli.service_manager import _s6_running
-
-    backend = _s6 if _s6_running() else {"linux": _systemd, "darwin": _launchd, "win32": _windows,
-                                         "android": _no_supervisor}.get(sys.platform)
+    backend = _s6 if gateway_service_inputs._s6_running() else {
+        "linux": _systemd, "darwin": _launchd, "win32": _windows, "android": _no_supervisor,
+    }.get(sys.platform)
     if backend is None:
         raise RuntimeStartError("unsupported_supervisor_platform")
     try:
         return backend(home, deadline)
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, _UserDiscoveryDeadline):
         raise TimeoutError from None
     except (OSError, ValueError) as exc:
         raise RuntimeStartError("service_manager_unavailable") from exc

@@ -135,15 +135,42 @@ def test_child_output_in_a_refusal_is_redacted(tmp_path, monkeypatch):
     assert _OPAQUE not in refused.detail, refused.detail
 
 
+@pytest.mark.parametrize("prop", ["ExecStart", "ExecStartEx"])
+def test_generic_detail_that_matches_a_typed_refusal_still_uses_the_sanitizer(prop, monkeypatch):
+    from agent import redact
+    from hermes_cli.gateway_runtime_service import RuntimeStartError
+
+    calls = []
+
+    def sanitize(detail, *, force, redact_url_credentials):
+        calls.append((detail, force, redact_url_credentials))
+        return "  sanitized diagnostic  "
+
+    monkeypatch.setattr(redact, "redact_sensitive_text", sanitize)
+    detail = f"unsupported loaded {prop}"
+    refused = RuntimeStartError("service_identity_unverified", detail=detail)
+    assert calls == [(detail, True, True)]
+    assert refused.detail == "sanitized diagnostic"
+
+
+def test_typed_refusal_lookalike_with_a_credential_is_redacted():
+    from hermes_cli.gateway_runtime_service import RuntimeStartError
+
+    refused = RuntimeStartError("service_identity_unverified",
+                                detail=f"unsupported loaded ExecStartEx\nHERMES_API_KEY={_OPAQUE}")
+    assert refused.detail.startswith("unsupported loaded ExecStartEx")
+    assert _OPAQUE not in refused.detail and "\n" not in refused.detail
+
+
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize("case,needles", [
     ("dynamic_user", ["DynamicUser"]),
     ("wrong_command", ["echo"]),
     ("environment_unreadable", ["show-environment exited 3", "Failed to connect to bus"]),
 ])
-def test_ensure_reports_which_unit_check_failed(case, needles, tmp_path, monkeypatch):
-    from hermes_cli import gateway as gw
+def test_ensure_reports_which_unit_check_failed(case, needles, tmp_path, monkeypatch, loaded_command):
     from hermes_cli import gateway_runtime as runtime
+    from hermes_cli import gateway_service_inputs
     from hermes_cli.gateway_runtime_service import service_suffix
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -155,7 +182,8 @@ def test_ensure_reports_which_unit_check_failed(case, needles, tmp_path, monkeyp
     unit.write_text("[Service]\n", encoding="utf-8")
     command = "/bin/echo hermes_cli.main gateway run" if case == "wrong_command" else (
         f"{sys.executable} -m hermes_cli.main gateway run")
-    props = dict(LoadState="loaded", ActiveState="inactive", SubState="dead", UnitFileState="enabled",
+    loaded_command(unit, command.split())
+    props = dict(Id=unit.name, NeedDaemonReload="no", LoadState="loaded", ActiveState="inactive", SubState="dead", UnitFileState="enabled",
                  User=str(os.getuid()), DynamicUser="yes" if case == "dynamic_user" else "no",
                  Environment=f'"HERMES_HOME={home}" "HERMES_SUPERVISED_CHILD=1"',
                  EnvironmentFiles="", PassEnvironment="", UnsetEnvironment="", PAMName="",
@@ -174,7 +202,8 @@ def test_ensure_reports_which_unit_check_failed(case, needles, tmp_path, monkeyp
         + " else: print('LoadState=not-found')\n"
         + "elif 'start' not in sys.argv: sys.exit(91)\n", encoding="utf-8")
     supervisor.chmod(0o700)
-    monkeypatch.setattr(gw, "_systemctl_cmd", lambda system=False: [str(supervisor)] + ([] if system else ["--user"]))
+    monkeypatch.setattr(gateway_service_inputs, "systemctl_command",
+                        lambda system=False: [str(supervisor)] + ([] if system else ["--user"]))
 
     result = runtime.ensure_gateway_runtime(home, timeout=3.0)
 

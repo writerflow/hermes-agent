@@ -69,7 +69,7 @@ def payload_tree(tmp_path: Path):
     for relative in ("hermes_bootstrap.py", "hermes_constants.py", "hermes_cli/__init__.py",
                      "hermes_agent/__init__.py", "hermes_agent/compat/__init__.py",
                      "hermes_agent/compat/finder.py", "hermes_agent/compat/moves.py",
-                     "pm/environments.py", "pm/filesystem.py", "hermes_cli/runtime_state.py",
+                     "pm/environments.py", "pm/runtime_store.py", "pm/filesystem.py", "hermes_cli/runtime_state.py",
                      "hermes_cli/_early_recovery.py", "hermes_cli/_parser.py",
                      # prepare_launch returns early for a fixture repo (no .git), but the bootstrap
                      # imports these two before it can tell.

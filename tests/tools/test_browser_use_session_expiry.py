@@ -36,11 +36,25 @@ def test_browser_use_preserves_provider_timeout(monkeypatch):
             "managed_mode": False,
         },
     )
-    monkeypatch.setattr(browser_use_provider.requests, "post", Mock(return_value=response))
+    create = Mock(return_value=response)
+    release = Mock(return_value=Mock(status_code=204))
+    monkeypatch.setattr("requests.post", create)
+    monkeypatch.setattr("requests.patch", release)
+    monkeypatch.setattr("plugins.browser._common.requests_verify", lambda: "test-ca-bundle")
 
     session = provider.create_session("task-1")
 
     assert session["expires_at"] == "2030-01-01T00:05:00Z"
+    headers = {"Content-Type": "application/json", "X-Browser-Use-API-Key": "test-key"}
+    create.assert_called_once_with(
+        "https://api.browser-use.example/api/v3/browsers",
+        headers=headers, json={}, timeout=30, verify="test-ca-bundle",
+    )
+    assert provider.close_session(session["bb_session_id"])
+    release.assert_called_once_with(
+        "https://api.browser-use.example/api/v3/browsers/browser-session-1",
+        headers=headers, json={"action": "stop"}, timeout=10, verify="test-ca-bundle",
+    )
 
 
 def test_live_cloud_session_is_reused(monkeypatch):
