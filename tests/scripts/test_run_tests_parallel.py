@@ -66,6 +66,22 @@ def test_rmtree_force_removes_unreadable_subtree(tmp_path):
                 directory.chmod(0o700)
 
 
+def test_rmtree_force_bounds_persistent_open_denial(tmp_path, monkeypatch):
+    from scripts.run_tests_parallel import _rmtree_force
+
+    attempts = []
+    denied = PermissionError("directory remains unreadable")
+
+    def rmtree(path, *, onerror):
+        attempts.append(path)
+        assert len(attempts) <= 2
+        onerror(os.open, path, (PermissionError, denied, None))
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+    _rmtree_force(str(tmp_path))
+    assert attempts == [str(tmp_path), str(tmp_path)]
+
+
 def _probe_root(tmp_path):
     root = tmp_path / "runner-root"
     scripts = root / "scripts"

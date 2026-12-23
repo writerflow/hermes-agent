@@ -82,12 +82,19 @@ def _sweep_killed_run_roots(root: str) -> None:
 
 
 def _rmtree_force(path: str) -> None:
+    retrying: set[str] = set()
+
     def _chmod_retry(fn, p, exc_info):
         try:
             if fn is os.open:
-                if isinstance(exc_info[1], PermissionError):
-                    os.chmod(p, 0o700)
+                if not isinstance(exc_info[1], PermissionError) or p in retrying:
+                    return
+                os.chmod(p, 0o700)
+                retrying.add(p)
+                try:
                     shutil.rmtree(p, onerror=_chmod_retry)
+                finally:
+                    retrying.remove(p)
                 return
             os.chmod(os.path.dirname(p) if fn is os.rmdir or fn is os.listdir else p, 0o700)
             os.chmod(p, 0o700)
