@@ -153,6 +153,16 @@ def test_both_content_and_source_path_are_rejected(owner):
     _assert_nothing_stored(tid)
 
 
+def test_expected_sha256_with_inline_content_is_rejected_not_ignored(owner):
+    """Theo advisory 1: a pin that is silently ignored reads as a verified attach."""
+    import base64
+    tid, _ = owner
+    d = _attach({"filename": "inline.bin", "content_base64": base64.b64encode(b"hello").decode(),
+                 "expected_sha256": "0" * 64})
+    assert "expected_sha256" in d.get("error", "") and "source_path" in d["error"], d
+    _assert_nothing_stored(tid)
+
+
 def test_inline_base64_attach_is_unchanged_and_now_records_the_attachment_id(owner):
     import base64
     tid, _ = owner
@@ -266,6 +276,64 @@ def test_workspace_of_another_board_is_rejected(monkeypatch, tmp_path, isolated_
     d = _attach({"filename": "x.bin", "source_path": "out.bin"})
     assert "belongs to board" in d.get("error", ""), d
     _assert_nothing_stored(tid)
+
+
+# --- 3b. Maya F1 / Theo must-fix 1: the dispatcher pins one board per worker ------------------
+
+
+@pytest.fixture
+def dispatched_on_alpha(monkeypatch, tmp_path, isolated_kanban_paths):
+    """What ``_default_spawn`` gives a worker on a non-default board: its board, its DB and its
+    workspaces root are all pinned (``kanban_db_dispatch.py``); the attachments root is not."""
+    from hermes_cli import kanban_db as kb
+    monkeypatch.setenv("HERMES_PROFILE", "test-worker")
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    kb.create_board("alpha")
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(kb.kanban_db_path(board="alpha")))
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACES_ROOT", str(kb.workspaces_root(board="alpha")))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "alpha")
+    tid, workspace = _make_worker(monkeypatch, tmp_path)
+    (workspace / "out.bin").write_bytes(PAYLOAD)
+    return tid, workspace
+
+
+def _tree_blobs(tid, board):
+    from hermes_cli import kanban_db as kb
+    d = kb.attachments_root(board=board) / tid
+    return sorted(p.name for p in d.iterdir()) if d.exists() else []
+
+
+def test_worker_on_a_non_default_board_can_attach_a_path(dispatched_on_alpha):
+    from hermes_cli import kanban_db as kb
+    tid, workspace = dispatched_on_alpha
+    assert os.environ["HERMES_KANBAN_WORKSPACES_ROOT"] == str(workspace.parent)
+    d = _attach({"filename": "x.bin", "source_path": "out.bin"})
+    assert d.get("ok") is True and d["sha256"] == PAYLOAD_SHA, d
+    (row,) = _rows(tid)
+    assert Path(row.stored_path).parent == kb.attachments_root(board="alpha") / tid
+    assert Path(row.stored_path).read_bytes() == PAYLOAD
+    assert _tree_blobs(tid, "default") == []
+
+
+def test_worker_on_a_non_default_board_may_name_its_own_board(dispatched_on_alpha):
+    tid, _ = dispatched_on_alpha
+    d = _attach({"filename": "x.bin", "source_path": "out.bin", "board": "alpha"})
+    assert d.get("ok") is True, d
+    assert len(_tree_blobs(tid, "alpha")) == 1 and _tree_blobs(tid, "default") == []
+
+
+@pytest.mark.parametrize("other", ["default", "beta"])
+def test_worker_cannot_redirect_a_path_attach_to_another_board(dispatched_on_alpha, other):
+    """Maya probe A2: ``board="default"`` used to store the blob in the default board's tree while
+    the row stayed in the worker's own board DB. Now it is refused and nothing is stored."""
+    tid, _ = dispatched_on_alpha
+    d = _attach({"filename": "x.bin", "source_path": "out.bin", "board": other})
+    err = d.get("error", "")
+    assert "alpha" in err and other in err, d
+    assert 'board="default"' not in err  # the refusal must not point at the redirect it forbids
+    assert _rows(tid) == []
+    assert _tree_blobs(tid, "alpha") == [] and _tree_blobs(tid, other) == []
 
 
 # --- 3a. F1: only the dispatcher-owned worker for the card may use source_path ------------------
@@ -430,6 +498,14 @@ def test_verify_reports_hash_presence_size_and_event_match(owner):
     assert entry["matches_attach_event"] is True
 
 
+def test_verify_rejects_a_misspelt_flag_instead_of_reading_it_as_false(owner):
+    """Theo advisory 2: ``"flase"`` must not quietly mean "do not verify"."""
+    _attach({"filename": "out.bin", "source_path": "out.bin"})
+    d = _attachments({"verify": "flase"})
+    assert "verify must be a boolean" in d.get("error", ""), d
+    assert "attachments" not in d
+
+
 def test_verify_accepts_the_string_form_of_the_flag(owner):
     _attach({"filename": "out.bin", "source_path": "out.bin"})
     assert _attachments({"verify": "true"})["attachments"][0]["sha256"] == PAYLOAD_SHA
@@ -485,11 +561,16 @@ def test_verify_caps_files_and_bytes_per_call(owner, monkeypatch):
     skipped = [a for a in out["attachments"] if a.get("hash_skipped") == "cap"]
     assert [a["filename"] for a in hashed] == ["a.bin", "b.bin"]  # oldest first
     assert [a["filename"] for a in skipped] == ["c.bin"]
+    # A file that was not hashed has no verdict: unknown is None, never False (False reads as tampering).
+    assert [a["matches_attach_event"] for a in skipped] == [None]
+    assert [a["matches_attach_event"] for a in hashed] == [True, True]
     monkeypatch.setattr(kt, "_VERIFY_MAX_FILES", 50)
     monkeypatch.setattr(kt, "_VERIFY_MAX_BYTES", len(PAYLOAD) * 2)
     out = _attachments({"verify": True})
     assert out["truncated"] is True
-    assert [a["filename"] for a in out["attachments"] if a.get("hash_skipped") == "cap"] == ["c.bin"]
+    capped = [a for a in out["attachments"] if a.get("hash_skipped") == "cap"]
+    assert [a["filename"] for a in capped] == ["c.bin"]
+    assert [a["matches_attach_event"] for a in capped] == [None]
 
 
 def test_matches_attach_event_follows_attachment_id_not_filename(owner):

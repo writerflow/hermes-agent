@@ -134,19 +134,31 @@ def test_rejects_board_mismatch(workspace):
         _read(workspace, "out.bin", board="other")
 
 
-def test_override_root_has_no_board_and_is_accepted_only_for_the_default_board(
-        tmp_path, monkeypatch, isolated_kanban_paths):
-    """Theo B1: ``_managed_scratch_path_info`` reports board ``None`` for an
-    ``HERMES_KANBAN_WORKSPACES_ROOT`` override root; only the default board may use it."""
+@pytest.mark.parametrize("board", ["default", "alpha"])
+def test_override_root_belongs_to_the_board_the_caller_is_pinned_to(
+        tmp_path, monkeypatch, isolated_kanban_paths, board):
+    """The dispatcher pins ``HERMES_KANBAN_WORKSPACES_ROOT`` for every board it serves, so an
+    override root carries no board of its own: it is the workspace root of the pinned board
+    (Maya F1). Only a named board's own root is checked against the task board."""
     override = tmp_path / "ws-override"
     task_dir = override / "t_demo"
     task_dir.mkdir(parents=True)
     (task_dir / "a.bin").write_bytes(PAYLOAD)
     monkeypatch.setenv("HERMES_KANBAN_WORKSPACES_ROOT", str(override))
     assert ws_mod._managed_scratch_path_info(task_dir) == (True, None)
-    assert _read(task_dir, "a.bin", board="default") == PAYLOAD
-    with pytest.raises(WorkspaceFileError, match="board"):
-        _read(task_dir, "a.bin", board="other")
+    assert _read(task_dir, "a.bin", board=board) == PAYLOAD
+
+
+def test_override_root_does_not_launder_another_boards_named_root(
+        tmp_path, monkeypatch, isolated_kanban_paths):
+    override = tmp_path / "ws-override"
+    override.mkdir()
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACES_ROOT", str(override))
+    foreign = tmp_path / ".hermes" / "kanban" / "boards" / "beta" / "workspaces" / "t_demo"
+    foreign.mkdir(parents=True)
+    (foreign / "a.bin").write_bytes(PAYLOAD)
+    with pytest.raises(WorkspaceFileError, match="belongs to board beta, not board alpha"):
+        _read(foreign, "a.bin", board="alpha")
 
 
 def test_fails_closed_without_dir_fd_support(workspace, monkeypatch):
