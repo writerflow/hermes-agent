@@ -8,9 +8,12 @@ shlex quoting of JSON metadata, structured-JSON failures). Humans use CLI/dashbo
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import logging
 import os
+import re
+import stat
 import time
 from contextlib import contextmanager
 from typing import Any, Callable, Optional
@@ -445,9 +448,6 @@ _COMMENT_FIELDS = ("author", "body", "created_at")
 _EVENT_FIELDS = ("kind", "payload", "created_at", "run_id")
 _ATTACHMENT_FIELDS = tuple(
     "id filename content_type size uploaded_by stored_path created_at".split())
-# OPS-780 test seam: ``kanban_attachments(verify=true)`` per-call caps (behavior lands next).
-_VERIFY_MAX_FILES = 50
-_VERIFY_MAX_BYTES = 256 * 1024 * 1024
 _CREATED_FIELDS = ("status", "workspace_kind", "workspace_path", "project_id")
 
 
@@ -1047,16 +1047,145 @@ def _store_attachment(board, tid, filename, data, content_type) -> str:
         return _ok(task_id=tid, attachment_id=att_id, size=len(data))
 
 
+_SHA256_HEX = re.compile(r"[0-9a-fA-F]{64}")
+_BLOB_CHUNK = 1024 * 1024
+# ``kanban_attachments(verify=true)`` is open to every caller, so one call hashes a bounded set.
+_VERIFY_MAX_FILES = 50
+_VERIFY_MAX_BYTES = 256 * 1024 * 1024
+
+
+def _read_own_workspace_file(args: dict, tid: str) -> bytes:
+    """Bytes of ``source_path`` inside the managed scratch workspace of the card this
+    dispatcher-owned worker owns. An inherited ``HERMES_KANBAN_TASK`` is not ownership, so a
+    cron run or delegate child never reaches the worker's files, whichever card it names."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_workspace import read_workspace_file
+    _check(owned_kanban_task() == tid,
+           "source_path is only available to the worker that owns this card; "
+           "pass content_base64 instead")
+    workspace = _own_task_env(tid, "HERMES_KANBAN_WORKSPACE")
+    _check(workspace, "source_path needs this worker's HERMES_KANBAN_WORKSPACE, which is not set")
+    with _board(args.get("board")) as (_, conn):
+        kind = _existing_task(kb, conn, tid).workspace_kind or "scratch"
+    _check(kind == "scratch", "source_path supports managed scratch workspaces only")
+    return read_workspace_file(
+        workspace, str(args["source_path"]),
+        task_board=args.get("board") or kb.get_current_board(),
+        max_bytes=kb.KANBAN_ATTACHMENT_MAX_BYTES)
+
+
+def _check_expected_sha256(expected: Any, digest: str) -> None:
+    if expected is None:
+        return
+    wanted = str(expected).strip()
+    _check(_SHA256_HEX.fullmatch(wanted), "expected_sha256 must be 64 hex characters")
+    _check(wanted.lower() == digest,
+           f"expected_sha256 does not match the file: its sha256 is {digest}. Nothing was attached.")
+
+
+def _open_stored_blob(path: str) -> Optional[int]:
+    """Read-only fd for a stored blob, or None when it is not a plain regular file there. Never
+    follows a link or waits on a pipe: any caller may ask for a hash."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return None
+    if stat.S_ISREG(os.fstat(fd).st_mode):
+        return fd
+    os.close(fd)
+    return None
+
+
+def _hash_stored_blob(path: str, budget: int) -> tuple[str, Optional[str], int]:
+    """``(state, sha256, size)``: state is ``ok``, ``missing``, ``unsafe`` (a link, pipe or
+    other non-regular file) or ``cap`` (bigger than the remaining *budget*)."""
+    if not os.path.lexists(path):
+        return "missing", None, 0
+    fd = _open_stored_blob(path)
+    if fd is None:
+        return "unsafe", None, 0
+    try:
+        size = os.fstat(fd).st_size
+        if size > budget:
+            return "cap", None, size
+        digest = hashlib.sha256()
+        while chunk := os.read(fd, _BLOB_CHUNK):
+            digest.update(chunk)
+        return "ok", digest.hexdigest(), size
+    finally:
+        os.close(fd)
+
+
+def _attach_workspace_file(args: dict, tid: str, filename: Any) -> str:
+    """``kanban_attach(source_path=...)``: store the worker's own file, then read the stored
+    blob back and compare hashes; a mismatch removes the row and blob again."""
+    data = _read_own_workspace_file(args, tid)
+    digest = hashlib.sha256(data).hexdigest()
+    _check_expected_sha256(args.get("expected_sha256"), digest)
+    with _board(args.get("board")) as (kb, conn):
+        att_id = kb.store_attachment_bytes(
+            conn, tid, str(filename), data, content_type=args.get("content_type"),
+            uploaded_by="agent", board=args.get("board"), sha256=digest)
+        stored = kb.get_attachment(conn, att_id).stored_path
+        if _hash_stored_blob(stored, len(data))[1] != digest:
+            kb.delete_attachment(conn, att_id)
+            raise ValueError(
+                f"read-back hash mismatch: the stored copy does not hash to {digest}; "
+                "the attachment was removed")
+        return _ok(task_id=tid, attachment_id=att_id, size=len(data), source_size=len(data),
+                   sha256=digest, stored_filename=os.path.basename(stored), readback_verified=True)
+
+
+def _parse_verify_flag(args: dict) -> bool:
+    raw = args.get("verify")
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("1", "true", "yes")
+    return bool(raw)
+
+
+def _verify_attachments(kb, conn, tid: str, rows: list) -> tuple[list[dict], bool]:
+    """Per-attachment hash report, oldest first, within the per-call file and byte caps.
+    ``matches_attach_event`` follows ``attachment_id`` (filenames can be reused) and is
+    None when no event recorded a hash for that attachment."""
+    recorded: dict[int, Optional[str]] = {}
+    for e in kb.list_events(conn, tid):
+        if e.kind == "attached" and isinstance(e.payload, dict):
+            if e.payload.get("attachment_id") is not None:
+                recorded[e.payload["attachment_id"]] = e.payload.get("sha256")
+    out, hashed, spent, truncated = [], 0, 0, False
+    for a in rows:
+        entry = _fields(a, _ATTACHMENT_FIELDS)
+        if hashed >= _VERIFY_MAX_FILES:
+            state, digest, size = "cap", None, 0
+        else:
+            state, digest, size = _hash_stored_blob(a.stored_path, _VERIFY_MAX_BYTES - spent)
+        entry.update(sha256=digest, blob_present=state != "missing",
+                     size_on_disk=size if state == "ok" else None)
+        if state in ("unsafe", "cap"):
+            entry["hash_skipped"] = state
+            truncated = truncated or state == "cap"
+        if state == "ok":
+            hashed += 1
+            spent += size
+        want = recorded.get(a.id)
+        entry["matches_attach_event"] = None if not want else digest == want
+        out.append(entry)
+    return out, truncated
+
+
 @_kanban_handler("kanban_attach")
 def _handle_attach(args: dict, **kw) -> str:
-    """Attach an inline (base64) file to a task."""
+    """Attach a file to a task: inline (base64), or ``source_path`` from the worker's own workspace."""
     tid = _worker_guard("kanban_attach", args)
     filename = _require_text(args, "filename")
-    content_b64 = _require_text(args, "content_base64")
+    _check(bool(args.get("source_path")) != bool(args.get("content_base64")),
+           "kanban_attach: provide exactly one of content_base64 or source_path")
+    if args.get("source_path"):
+        return _attach_workspace_file(args, tid, filename)
     import base64
     import binascii
     try:
-        data = base64.b64decode(str(content_b64), validate=True)
+        data = base64.b64decode(str(args["content_base64"]), validate=True)
     except (binascii.Error, ValueError) as e:
         raise _Reject(f"content_base64 is not valid base64: {e}")
     return _store_attachment(args.get("board"), tid, filename, data, args.get("content_type"))
@@ -1127,14 +1256,18 @@ def _handle_attach_url(args: dict, **kw) -> str:
 
 @_kanban_handler("kanban_attachments")
 def _handle_attachments(args: dict, **kw) -> str:
-    """List a task's attachments (read-only; no ownership restriction)."""
+    """List a task's attachments (read-only; no ownership restriction). ``verify=true`` adds
+    the sha256 of each stored blob, within per-call caps."""
     tid = _require_task_id(args)
     with _board(args.get("board")) as (kb, conn):
         _existing_task(kb, conn, tid)
-        return json.dumps({
-            "ok": True, "task_id": tid,
-            "attachments": [
-                _fields(a, _ATTACHMENT_FIELDS) for a in kb.list_attachments(conn, tid)]})
+        rows = kb.list_attachments(conn, tid)
+        if not _parse_verify_flag(args):
+            return json.dumps({
+                "ok": True, "task_id": tid,
+                "attachments": [_fields(a, _ATTACHMENT_FIELDS) for a in rows]})
+        entries, truncated = _verify_attachments(kb, conn, tid, rows)
+        return json.dumps({"ok": True, "task_id": tid, "attachments": entries, "truncated": truncated})
 
 
 def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:

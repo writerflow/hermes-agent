@@ -299,9 +299,9 @@ def test_inherited_run_cannot_attach_a_path_to_another_card(inherited):
 def test_inherited_run_cannot_attach_a_path_to_the_inherited_card(inherited):
     tid, _ = inherited
     d = _attach({"filename": "x.bin", "source_path": "out.bin"})
-    assert "does not own it" in d.get("error", ""), d
+    assert "does not own the inherited HERMES_KANBAN_TASK" in d.get("error", ""), d
     d = _attach({"task_id": tid, "filename": "x.bin", "source_path": "out.bin"})
-    assert "does not own it" in d.get("error", ""), d
+    assert "does not own it" in d.get("error", "") or "inherited" in d.get("error", ""), d
     _assert_nothing_stored(tid)
 
 
