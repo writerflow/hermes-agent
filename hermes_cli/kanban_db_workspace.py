@@ -836,6 +836,17 @@ def set_branch_name(conn: sqlite3.Connection, task_id: str, branch_name: str) ->
     _set_task_column(conn, task_id, "branch_name", str(branch_name))
 
 
+class WorkspaceFileError(ValueError):
+    """``source_path`` cannot be read safely from the workspace (message is tool-safe)."""
+
+
+def read_workspace_file(
+    workspace: Path | str, source_path: str, *, task_board: str, max_bytes: int
+) -> bytes:
+    # OPS-780 test seam: behavior lands in the next commit.
+    return b""
+
+
 # Late-bound origin namespace (see module docstring); imported LAST so this
 # module is fully populated before ``kanban_db`` imports from it.
 from hermes_cli import kanban_db as _kb

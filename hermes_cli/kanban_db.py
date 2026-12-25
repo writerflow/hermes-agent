@@ -1663,7 +1663,7 @@ def _collision_free_path(dest_dir: Path, safe_name: str) -> Path:
 def store_attachment_bytes(
     conn: sqlite3.Connection, task_id: str, filename: str, data: bytes, *,
     content_type: Optional[str] = None, uploaded_by: Optional[str] = None,
-    board: Optional[str] = None, max_bytes: Optional[int] = None,
+    board: Optional[str] = None, max_bytes: Optional[int] = None, sha256: Optional[str] = None,
 ) -> int:
     """Single attachment write path (dashboard, tools, CLI): size cap, safe
     basename, collision-free blob under :func:`task_attachments_dir`, then the
@@ -1694,6 +1694,7 @@ def store_attachment_bytes(
 def add_attachment(
     conn: sqlite3.Connection, task_id: str, *, filename: str, stored_path: str,
     content_type: Optional[str] = None, size: int = 0, uploaded_by: Optional[str] = None,
+    sha256: Optional[str] = None,
 ) -> int:
     """Record the metadata row (+ ``attached`` event) for a blob the caller already wrote."""
     if not filename or not filename.strip():

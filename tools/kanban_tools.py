@@ -445,6 +445,9 @@ _COMMENT_FIELDS = ("author", "body", "created_at")
 _EVENT_FIELDS = ("kind", "payload", "created_at", "run_id")
 _ATTACHMENT_FIELDS = tuple(
     "id filename content_type size uploaded_by stored_path created_at".split())
+# OPS-780 test seam: ``kanban_attachments(verify=true)`` per-call caps (behavior lands next).
+_VERIFY_MAX_FILES = 50
+_VERIFY_MAX_BYTES = 256 * 1024 * 1024
 _CREATED_FIELDS = ("status", "workspace_kind", "workspace_path", "project_id")
 
 

@@ -68,3 +68,20 @@ def test_undeclared_internal_keys_survive_the_strict_check():
     result = json.loads(registry.dispatch(
         'kanban_attach_url', {'task_id': 'x', 'url': 'https://example.invalid/y.pdf', 'title': 'spec'}))
     assert 'unknown parameter' not in result.get('error', ''), result
+
+
+def test_attach_tools_accept_the_ops780_arguments_and_still_reject_others():
+    """``source_path`` / ``expected_sha256`` (kanban_attach) and ``verify`` (kanban_attachments)
+    are declared; any other extra argument is still refused before the handler acts."""
+    from tools import kanban_tools  # noqa: F401  (registers the handlers)
+    from tools.registry import registry
+    accepted = (
+        ('kanban_attach', {'task_id': 'x', 'filename': 'f', 'source_path': 'p', 'expected_sha256': '0' * 64}),
+        ('kanban_attachments', {'task_id': 'x', 'verify': True}),
+    )
+    for name, args in accepted:
+        result = json.loads(registry.dispatch(name, args))
+        assert 'unknown parameter' not in result.get('error', ''), (name, result)
+    result = json.loads(registry.dispatch('kanban_attachments', {'task_id': 'x', 'verify': True, 'bogus': 1}))
+    assert 'unknown parameter(s): bogus.' in result['error'], result
+    assert 'verify' in result['error'].split('Valid parameters:')[1], result
