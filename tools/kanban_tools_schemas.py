@@ -340,14 +340,14 @@ KANBAN_COMMENT_SCHEMA = _schema(
 KANBAN_ATTACH_SCHEMA = _schema(
     "kanban_attach",
     (
-        "Attach a file to a task, either inline (content_base64) or from a file in your own "
-        "workspace (source_path). Use for genuine file artifacts the next worker or a human "
-        "should be able to download — generated reports, images, exports. The file is stored "
-        "as a real attachment (not a comment link) under the task's attachments dir, capped "
-        "at 25 MB. Give exactly one of content_base64 or source_path. source_path works only "
-        "for the worker that owns the card, only for a file inside its managed scratch "
-        "workspace on this host (relative to it, or absolute; no symlinks, no '..', one "
-        "hard link); the result carries the stored file's sha256 and size. Prefer "
+        "Attach a file to a task, inline or from your own workspace. "
+        "Give exactly one of content_base64 or source_path. Use for genuine file artifacts the "
+        "next worker or a human should be able to download — generated reports, images, "
+        "exports. The file is stored as a real attachment (not a comment link) under the "
+        "task's attachments dir, capped at 25 MB. source_path works only for the worker that "
+        "owns the card, only for a file inside its managed scratch workspace on this host "
+        "(relative to it, or absolute; no symlinks, no '..', one hard link); the result "
+        "carries the stored file's sha256 and size. Prefer "
         "kanban_attach_url when you only have a URL."
     ),
     {
