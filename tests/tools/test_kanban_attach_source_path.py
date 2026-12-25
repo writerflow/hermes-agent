@@ -120,7 +120,7 @@ def test_attach_from_source_path_stores_identical_bytes_and_reports_hashes(owner
 
 
 def test_attach_accepts_an_absolute_path_inside_the_workspace(owner):
-    tid, workspace = owner
+    _tid, workspace = owner
     d = _attach({"filename": "abs.bin", "source_path": str(workspace / "out.bin")})
     assert d.get("ok") is True, d
     assert d["sha256"] == PAYLOAD_SHA
@@ -419,7 +419,7 @@ def test_default_attachments_output_is_unchanged(owner):
 
 
 def test_verify_reports_hash_presence_size_and_event_match(owner):
-    tid, _ = owner
+    _tid, _ = owner
     _attach({"filename": "out.bin", "source_path": "out.bin"})
     out = _attachments({"verify": True})
     assert out["truncated"] is False
@@ -475,7 +475,7 @@ def test_verify_never_follows_a_planted_symlink_or_fifo(owner, tmp_path):
 
 def test_verify_caps_files_and_bytes_per_call(owner, monkeypatch):
     from tools import kanban_tools as kt
-    tid, _ = owner
+    _tid, _ = owner
     for name in ("a.bin", "b.bin", "c.bin"):
         _attach({"filename": name, "source_path": "out.bin"})
     monkeypatch.setattr(kt, "_VERIFY_MAX_FILES", 2)
