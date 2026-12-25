@@ -73,7 +73,7 @@ def test_undeclared_internal_keys_survive_the_strict_check():
 def test_attach_tools_accept_the_ops780_arguments_and_still_reject_others():
     """``source_path`` / ``expected_sha256`` (kanban_attach) and ``verify`` (kanban_attachments)
     are declared; any other extra argument is still refused before the handler acts."""
-    from tools import kanban_tools  # noqa: F401  (registers the handlers)
+    from tools import kanban_tools  # registers the handlers
     from tools.registry import registry
     accepted = (
         ('kanban_attach', {'task_id': 'x', 'filename': 'f', 'source_path': 'p', 'expected_sha256': '0' * 64}),
