@@ -1663,7 +1663,7 @@ def _collision_free_path(dest_dir: Path, safe_name: str) -> Path:
 def store_attachment_bytes(
     conn: sqlite3.Connection, task_id: str, filename: str, data: bytes, *,
     content_type: Optional[str] = None, uploaded_by: Optional[str] = None,
-    board: Optional[str] = None, max_bytes: Optional[int] = None,
+    board: Optional[str] = None, max_bytes: Optional[int] = None, sha256: Optional[str] = None,
 ) -> int:
     """Single attachment write path (dashboard, tools, CLI): size cap, safe
     basename, collision-free blob under :func:`task_attachments_dir`, then the
@@ -1681,7 +1681,7 @@ def store_attachment_bytes(
     try:
         return add_attachment(
             conn, task_id, filename=dest_path.name, stored_path=str(dest_path.resolve()),
-            content_type=content_type, size=len(data), uploaded_by=uploaded_by,
+            content_type=content_type, size=len(data), uploaded_by=uploaded_by, sha256=sha256,
         )
     except Exception:
         # Don't leave an orphan blob if the metadata insert fails (most
@@ -1694,6 +1694,7 @@ def store_attachment_bytes(
 def add_attachment(
     conn: sqlite3.Connection, task_id: str, *, filename: str, stored_path: str,
     content_type: Optional[str] = None, size: int = 0, uploaded_by: Optional[str] = None,
+    sha256: Optional[str] = None,
 ) -> int:
     """Record the metadata row (+ ``attached`` event) for a blob the caller already wrote."""
     if not filename or not filename.strip():
@@ -1709,11 +1710,10 @@ def add_attachment(
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (task_id, filename.strip(), stored_path, content_type, int(size), uploaded_by, now),
         )
-        _append_event(
-            conn, task_id, "attached",
-            {"filename": filename.strip(), "size": int(size), "by": uploaded_by},
-        )
-        return int(cur.lastrowid or 0)
+        att_id = int(cur.lastrowid or 0)
+        payload = {"filename": filename.strip(), "size": int(size), "by": uploaded_by, "attachment_id": att_id}
+        _append_event(conn, task_id, "attached", {**payload, "sha256": sha256} if sha256 else payload)
+        return att_id
 
 
 def list_attachments(conn: sqlite3.Connection, task_id: str) -> list[Attachment]:

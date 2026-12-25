@@ -7,9 +7,11 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import time
 import unicodedata
@@ -834,6 +836,175 @@ def set_workspace_path(conn: sqlite3.Connection, task_id: str, path: Path | str)
 
 def set_branch_name(conn: sqlite3.Connection, task_id: str, branch_name: str) -> None:
     _set_task_column(conn, task_id, "branch_name", str(branch_name))
+
+
+class WorkspaceFileError(ValueError):
+    """``source_path`` cannot be read safely from the workspace (message is tool-safe)."""
+
+
+_HOST_LOCAL = "only host-local paths under the workspace are supported"
+_MIB = 1024 * 1024
+
+
+def _require_fd_support() -> None:
+    # By name: ``os.supports_dir_fd`` holds the real functions, a patched ``os.open`` is not one.
+    if not any(getattr(f, "__name__", "") == "open" for f in os.supports_dir_fd):
+        raise WorkspaceFileError(
+            "source_path needs dir_fd support in os.open, which this host lacks; refusing "
+            "rather than falling back to a path check")
+    if not os.path.isdir("/proc/self/fd"):
+        raise WorkspaceFileError(
+            "source_path needs /proc/self/fd to confirm containment, which this host lacks; "
+            "refusing rather than falling back to a path check")
+
+
+def _require_managed_scratch(workspace: str, task_board: str) -> None:
+    """Managed scratch only: ``dir`` and ``worktree`` workspaces can be repo checkouts holding
+    credential files. An override root (``HERMES_KANBAN_WORKSPACES_ROOT``) carries no board
+    name: the dispatcher pins it to the workspaces root of the worker's own board, so it belongs
+    to *task_board*, which the caller takes from the worker's board pin. A named board's root
+    must be the task board's own."""
+    managed, board = _managed_scratch_path_info(Path(workspace))
+    if not managed:
+        raise WorkspaceFileError("source_path supports managed scratch workspaces only")
+    if board is not None and board != task_board:
+        raise WorkspaceFileError(f"source_path workspace belongs to board {board}, not board {task_board}")
+
+
+def _source_components(workspace: str, source_path: str) -> list[str]:
+    """Components of *source_path* below *workspace*, from the spelling alone (no filesystem)."""
+    if not source_path.strip() or "\x00" in source_path:
+        raise WorkspaceFileError("invalid source_path: it is empty or contains a NUL byte")
+    parts = source_path.split("/")
+    if os.path.isabs(source_path):
+        root = [p for p in workspace.split("/") if p]
+        parts = parts[1:]
+        if parts[: len(root)] != root:
+            raise WorkspaceFileError(
+                f"source_path is outside the workspace; {_HOST_LOCAL} (container and ssh paths do not resolve here)")
+        parts = parts[len(root):]
+    if ".." in parts:
+        raise WorkspaceFileError("invalid source_path: '..' components are not allowed")
+    if "" in parts:
+        raise WorkspaceFileError("invalid source_path: empty path component (double or trailing slash)")
+    parts = [p for p in parts if p != "."]
+    if not parts:
+        raise WorkspaceFileError("invalid source_path: it does not name a file")
+    return parts
+
+
+def _open_failure(err: OSError, name: str, parent_fd: int) -> WorkspaceFileError:
+    """Map an ``os.open`` failure to a tool-safe error; lstat only picks the message."""
+    if err.errno in (errno.ELOOP, errno.ENOTDIR):
+        try:
+            is_link = stat.S_ISLNK(os.stat(name, dir_fd=parent_fd, follow_symlinks=False).st_mode)
+        except OSError:
+            is_link = False
+        if is_link or err.errno == errno.ELOOP:
+            return WorkspaceFileError(f"source_path passes through a symbolic link ({name!r}); links are not followed")
+        return WorkspaceFileError(f"source_path component {name!r} is not a directory")
+    if err.errno == errno.ENOENT:
+        return WorkspaceFileError(f"source_path does not exist on this host ({_HOST_LOCAL})")
+    return WorkspaceFileError(f"source_path cannot be opened: {os.strerror(err.errno or 0)}")
+
+
+def _walk_to_file(root_fd: int, parts: list[str]) -> int:
+    """Open *parts* one component at a time from *root_fd* (never from a path string), refusing
+    symlinks at every step, so a component swapped for a link mid-walk fails instead of being
+    followed. The final component is opened ``O_NONBLOCK`` so a FIFO cannot block the open."""
+    base = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    cur = root_fd
+    for i, name in enumerate(parts):
+        flags = base | (os.O_NONBLOCK if i == len(parts) - 1 else os.O_DIRECTORY)
+        try:
+            nxt = os.open(name, flags, dir_fd=cur)
+        except OSError as err:
+            failure = _open_failure(err, name, cur)
+            if cur != root_fd:
+                os.close(cur)
+            raise failure from None
+        if cur != root_fd:
+            os.close(cur)
+        cur = nxt
+    return cur
+
+
+def _check_regular_file(fd: int, max_bytes: int) -> os.stat_result:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise WorkspaceFileError("source_path is not a regular file")
+    if st.st_nlink != 1:
+        raise WorkspaceFileError(
+            "source_path has multiple hard links (common for uv/pnpm-installed files); "
+            "copy the file to a new path in the workspace first")
+    if st.st_size > max_bytes:
+        raise WorkspaceFileError(f"source_path exceeds the attachment limit of {max_bytes} bytes")
+    return st
+
+
+def _confirm_anchor(fd: int, root_fd: int, workspace_real: str) -> None:
+    """Second opinion on the fd walk: the open file lies under the open root, and that root is
+    still the directory the workspace path names."""
+    real_root = os.path.realpath(f"/proc/self/fd/{root_fd}")
+    if not os.path.realpath(f"/proc/self/fd/{fd}").startswith(real_root + os.sep):
+        raise WorkspaceFileError(f"source_path resolved outside the workspace; {_HOST_LOCAL}")
+    root = os.fstat(root_fd)
+    try:
+        named = os.stat(workspace_real)
+    except OSError:
+        named = None
+    if named is None or (root.st_dev, root.st_ino) != (named.st_dev, named.st_ino):
+        raise WorkspaceFileError("the workspace changed while the file was being opened")
+
+
+def _read_exactly(fd: int, st: os.stat_result) -> bytes:
+    """Read the file from *fd*, one byte past its size to notice growth, and reject any change."""
+    chunks: list[bytes] = []
+    total = 0
+    while total <= st.st_size:
+        chunk = os.read(fd, min(_MIB, st.st_size + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    after = os.fstat(fd)
+    if total != st.st_size or (after.st_size, after.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
+        raise WorkspaceFileError("source_path changed while it was being read")
+    return b"".join(chunks)
+
+
+def read_workspace_file(
+    workspace: Path | str, source_path: str, *, task_board: str, max_bytes: int
+) -> bytes:
+    """Bytes of one regular file inside a managed scratch *workspace*, read through open file
+    descriptors; raises :class:`WorkspaceFileError` for anything it cannot prove safe.
+
+    Containment is anchored to descriptors, not to a path checked beforehand (a directory
+    swapped for a symlink between a check and the open cannot redirect the read): the workspace
+    root is opened once and the path is walked from it with ``O_NOFOLLOW`` on every component.
+    The file must be a regular, single-link file within *max_bytes* that does not change while
+    it is read. Paths are host-local; where ``dir_fd`` or ``/proc/self/fd`` is unavailable the
+    call is refused instead of degrading to a path check.
+    """
+    _require_fd_support()
+    ws = os.path.abspath(os.fspath(workspace))
+    _require_managed_scratch(ws, task_board)
+    parts = _source_components(ws, source_path)
+    ws_real = os.path.realpath(ws)
+    try:
+        root_fd = os.open(ws, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+    except OSError as err:
+        raise WorkspaceFileError(f"the workspace cannot be opened: {os.strerror(err.errno or 0)}") from None
+    fd = -1
+    try:
+        fd = _walk_to_file(root_fd, parts)
+        st = _check_regular_file(fd, max_bytes)
+        _confirm_anchor(fd, root_fd, ws_real)
+        return _read_exactly(fd, st)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        os.close(root_fd)
 
 
 # Late-bound origin namespace (see module docstring); imported LAST so this

@@ -513,7 +513,7 @@ Dispatcher-owned workers receive their task lifecycle tools automatically.
 | `kanban_block` | Stop work and route by why: `kind=dependency` requires the exact ID of an open direct parent and waits in `todo` until all open parents finish; invalid or closed parent identities are refused. `needs_input`/`capability`/`transient` surface to a human. Repeated same-identity re-blocks auto-escalate to `triage`. | `reason`, `kind`, `subject` |
 | `kanban_heartbeat` | Signal liveness during long operations. Pure side-effect. | — |
 | `kanban_comment` | Append a durable note to the task thread. | `task_id`, `body` |
-| `kanban_attach` | Attach a file to a task by passing its bytes inline (base64); stored under the task's attachments dir (25 MB cap). | file bytes + name |
+| `kanban_attach` | Attach a file to a task: inline bytes (base64), or `source_path` for a file in your own scratch workspace; stored under the task's attachments dir (25 MB cap). | file bytes or `source_path`, + name |
 | `kanban_attach_url` | Attach a file to a task by URL. | `url` |
 | `kanban_attachments` | List a task's attachments. | — |
 | `kanban_create` | (Orchestrators) fan out into child tasks with an `assignee`, optional `parents`, `skills`, etc. Returns `gated: true` + `gated_by` when an open parent parked the new card in `todo`. | `title`, `assignee` |

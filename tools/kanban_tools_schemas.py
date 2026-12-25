@@ -340,11 +340,14 @@ KANBAN_COMMENT_SCHEMA = _schema(
 KANBAN_ATTACH_SCHEMA = _schema(
     "kanban_attach",
     (
-        "Attach a file to a task by passing its bytes inline (base64). "
-        "Use for genuine file artifacts the next worker or a human should "
-        "be able to download — generated reports, images, exports. The "
-        "file is stored as a real attachment (not a comment link) under "
-        "the task's attachments dir, capped at 25 MB. Prefer "
+        "Attach a file to a task, inline or from your own workspace. "
+        "Give exactly one of content_base64 or source_path. Use for genuine file artifacts the "
+        "next worker or a human should be able to download — generated reports, images, "
+        "exports. The file is stored as a real attachment (not a comment link) under the "
+        "task's attachments dir, capped at 25 MB. source_path works only for the worker that "
+        "owns the card, only for a file inside its managed scratch workspace on this host "
+        "(relative to it, or absolute; no symlinks, no '..', one hard link); the result "
+        "carries the stored file's sha256 and size. Prefer "
         "kanban_attach_url when you only have a URL."
     ),
     {
@@ -357,9 +360,17 @@ KANBAN_ATTACH_SCHEMA = _schema(
             "type": "string",
             "description": "The file contents, base64-encoded. Max 25 MB decoded.",
         },
+        "source_path": _prop("string", (
+                "Path of an existing file in your own workspace, instead of content_base64. "
+                "Max 25 MB. Needs no base64: the file is read and stored for you."
+        )),
+        "expected_sha256": _prop("string", (
+                "Optional with source_path: 64 hex characters. The attach is refused, with "
+                "nothing stored, unless the file's sha256 matches."
+        )),
         "content_type": _prop("string", "Optional MIME type (e.g. 'application/pdf')."),
     },
-    ["filename", "content_base64"],
+    ["filename"],
 )
 
 KANBAN_ATTACH_URL_SCHEMA = _schema(
@@ -388,10 +399,16 @@ KANBAN_ATTACHMENTS_SCHEMA = _schema(
     "kanban_attachments",
     (
         "List a task's attached files, with the absolute on-disk path you can read. "
-        "Rows carry id, filename, content_type, size and uploader."
+        "Rows carry id, filename, content_type, size and uploader. With verify=true each row "
+        "also carries the sha256 and size of the stored file as it is now, whether the file is "
+        "present, and whether it matches the hash recorded when it was attached (null when "
+        "none was recorded or the file was skipped for the cap). A call hashes at most 50 "
+        "files and 256 MB; the rest are marked "
+        "hash_skipped and 'truncated' is true."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
+        "verify": _prop("boolean", "Add stored-file hashes and checks to each row. Default false."),
     },
     [],
 )

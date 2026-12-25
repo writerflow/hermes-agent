@@ -16,6 +16,7 @@ with it":
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import tarfile
@@ -221,6 +222,32 @@ def test_attachment_blob_travels_and_is_readable(kanban_root, tmp_path):
     # Re-anchored under the importing machine's board, not the exporter's.
     assert target_root in stored.parents
     assert stored.read_bytes() == b"hello attachment"
+
+
+def test_attached_event_ids_and_hashes_survive_the_round_trip(kanban_root, tmp_path):
+    """OPS-780: ``attached`` events carry ``attachment_id`` and ``sha256``; import must leave
+    each event pointing at the imported row it describes."""
+    _seed_board()
+    digest = hashlib.sha256(b"hashed").hexdigest()
+    with kbc.connect_closing(board="alpha") as conn:
+        task_id = conn.execute("SELECT task_id FROM task_attachments").fetchone()["task_id"]
+        kb.store_attachment_bytes(
+            conn, task_id, "hashed.bin", b"hashed", board="alpha", sha256=digest)
+    archive = kt.export_board("alpha", str(tmp_path / "alpha"))["archive"]
+
+    kanban_root("target")
+    result = kt.import_board(archive)
+
+    with kbc.connect_closing(board=result["board"]) as conn:
+        ids = {r["filename"]: r["id"] for r in conn.execute(
+            "SELECT id, filename FROM task_attachments").fetchall()}
+        events = [json.loads(r["payload"]) for r in conn.execute(
+            "SELECT payload FROM task_events WHERE kind = 'attached'").fetchall()]
+    by_name = {e["filename"]: e for e in events}
+    assert by_name["hashed.bin"]["sha256"] == digest
+    assert by_name["hashed.bin"]["attachment_id"] == ids["hashed.bin"]
+    assert by_name["notes.txt"]["attachment_id"] == ids["notes.txt"]
+    assert "sha256" not in by_name["notes.txt"]
 
 
 def test_export_without_attachments_drops_the_rows(kanban_root, tmp_path):
