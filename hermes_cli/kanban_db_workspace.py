@@ -860,13 +860,15 @@ def _require_fd_support() -> None:
 
 def _require_managed_scratch(workspace: str, task_board: str) -> None:
     """Managed scratch only: ``dir`` and ``worktree`` workspaces can be repo checkouts holding
-    credential files. An override root carries no board, so only the default board may use it."""
+    credential files. An override root (``HERMES_KANBAN_WORKSPACES_ROOT``) carries no board
+    name: the dispatcher pins it to the workspaces root of the worker's own board, so it belongs
+    to *task_board*, which the caller takes from the worker's board pin. A named board's root
+    must be the task board's own."""
     managed, board = _managed_scratch_path_info(Path(workspace))
     if not managed:
         raise WorkspaceFileError("source_path supports managed scratch workspaces only")
-    if (board if board is not None else _kb.DEFAULT_BOARD) != task_board:
-        owner = f"board {board}" if board else "the HERMES_KANBAN_WORKSPACES_ROOT override (default board only)"
-        raise WorkspaceFileError(f"source_path workspace belongs to {owner}, not board {task_board}")
+    if board is not None and board != task_board:
+        raise WorkspaceFileError(f"source_path workspace belongs to board {board}, not board {task_board}")
 
 
 def _source_components(workspace: str, source_path: str) -> list[str]:

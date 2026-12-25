@@ -153,6 +153,16 @@ def test_both_content_and_source_path_are_rejected(owner):
     _assert_nothing_stored(tid)
 
 
+def test_worker_guidance_and_docs_tell_workers_about_source_path():
+    """Theo advisory 3: workers keep sending base64 until the guidance they read names source_path."""
+    from agent.prompt_builder import KANBAN_GUIDANCE
+    assert "source_path" in KANBAN_GUIDANCE
+    root = Path(__file__).resolve().parents[2]
+    for doc in ("website/docs/reference/tools-reference.md", "website/docs/user-guide/features/kanban.md"):
+        row = next(ln for ln in (root / doc).read_text().splitlines() if ln.startswith("| `kanban_attach` "))
+        assert "source_path" in row, doc
+
+
 def test_expected_sha256_with_inline_content_is_rejected_not_ignored(owner):
     """Theo advisory 1: a pin that is silently ignored reads as a verified attach."""
     import base64

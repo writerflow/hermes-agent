@@ -1054,23 +1054,33 @@ _VERIFY_MAX_FILES = 50
 _VERIFY_MAX_BYTES = 256 * 1024 * 1024
 
 
-def _read_own_workspace_file(args: dict, tid: str) -> bytes:
+def _own_board(args: dict) -> str:
+    """The board this dispatched worker serves: its ``HERMES_KANBAN_BOARD`` pin (the dispatcher
+    always sets it). A ``board`` argument naming any other board is refused, so a path attach
+    can never put its blob in one board's tree and its row in another's."""
+    from hermes_cli import kanban_db as kb
+    pinned = kb._normalize_board_slug(os.environ.get("HERMES_KANBAN_BOARD")) or kb.get_current_board()
+    given = args.get("board")
+    if given is not None and str(given).strip():
+        named = kb._normalize_board_slug(given)
+        _check(named == pinned,
+               f"source_path attaches on this worker's own board ({pinned}); board {named!r} "
+               "was refused and nothing was attached. Omit board.")
+    return pinned
+
+
+def _read_own_workspace_file(args: dict, tid: str, board: str) -> bytes:
     """Bytes of ``source_path`` inside the managed scratch workspace of the card this
-    dispatcher-owned worker owns. An inherited ``HERMES_KANBAN_TASK`` is not ownership, so a
-    cron run or delegate child never reaches the worker's files, whichever card it names."""
+    dispatcher-owned worker owns, on *board* (ownership is checked by the caller first)."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_workspace import read_workspace_file
-    _check(owned_kanban_task() == tid,
-           "source_path is only available to the worker that owns this card; "
-           "pass content_base64 instead")
     workspace = _own_task_env(tid, "HERMES_KANBAN_WORKSPACE")
     _check(workspace, "source_path needs this worker's HERMES_KANBAN_WORKSPACE, which is not set")
-    with _board(args.get("board")) as (_, conn):
+    with _board(board) as (_, conn):
         kind = _existing_task(kb, conn, tid).workspace_kind or "scratch"
     _check(kind == "scratch", "source_path supports managed scratch workspaces only")
     return read_workspace_file(
-        workspace, str(args["source_path"]),
-        task_board=args.get("board") or kb.get_current_board(),
+        workspace, str(args["source_path"]), task_board=board,
         max_bytes=kb.KANBAN_ATTACHMENT_MAX_BYTES)
 
 
@@ -1118,14 +1128,20 @@ def _hash_stored_blob(path: str, budget: int) -> tuple[str, Optional[str], int]:
 
 def _attach_workspace_file(args: dict, tid: str, filename: Any) -> str:
     """``kanban_attach(source_path=...)``: store the worker's own file, then read the stored
-    blob back and compare hashes; a mismatch removes the row and blob again."""
-    data = _read_own_workspace_file(args, tid)
+    blob back and compare hashes; a mismatch removes the row and blob again. An inherited
+    ``HERMES_KANBAN_TASK`` is not ownership, so a cron run or delegate child never reaches the
+    worker's files, whichever card it names."""
+    _check(owned_kanban_task() == tid,
+           "source_path is only available to the worker that owns this card; "
+           "pass content_base64 instead")
+    board = _own_board(args)
+    data = _read_own_workspace_file(args, tid, board)
     digest = hashlib.sha256(data).hexdigest()
     _check_expected_sha256(args.get("expected_sha256"), digest)
-    with _board(args.get("board")) as (kb, conn):
+    with _board(board) as (kb, conn):
         att_id = kb.store_attachment_bytes(
             conn, tid, str(filename), data, content_type=args.get("content_type"),
-            uploaded_by="agent", board=args.get("board"), sha256=digest)
+            uploaded_by="agent", board=board, sha256=digest)
         stored = kb.get_attachment(conn, att_id).stored_path
         if _hash_stored_blob(stored, len(data))[1] != digest:
             kb.delete_attachment(conn, att_id)
@@ -1136,17 +1152,12 @@ def _attach_workspace_file(args: dict, tid: str, filename: Any) -> str:
                    sha256=digest, stored_filename=os.path.basename(stored), readback_verified=True)
 
 
-def _parse_verify_flag(args: dict) -> bool:
-    raw = args.get("verify")
-    if isinstance(raw, str):
-        return raw.strip().lower() in ("1", "true", "yes")
-    return bool(raw)
-
-
 def _verify_attachments(kb, conn, tid: str, rows: list) -> tuple[list[dict], bool]:
     """Per-attachment hash report, oldest first, within the per-call file and byte caps.
-    ``matches_attach_event`` follows ``attachment_id`` (filenames can be reused) and is
-    None when no event recorded a hash for that attachment."""
+    ``matches_attach_event`` follows ``attachment_id`` (filenames can be reused). It is None
+    when there is nothing to compare: no event recorded a hash for that attachment, or the file
+    was skipped for the per-call cap and so never examined. A missing blob and an unsafe one (a
+    link or pipe in place of the stored file) are False: what is stored is not what was attached."""
     recorded: dict[int, Optional[str]] = {}
     for e in kb.list_events(conn, tid):
         if e.kind == "attached" and isinstance(e.payload, dict):
@@ -1168,7 +1179,7 @@ def _verify_attachments(kb, conn, tid: str, rows: list) -> tuple[list[dict], boo
             hashed += 1
             spent += size
         want = recorded.get(a.id)
-        entry["matches_attach_event"] = None if not want else digest == want
+        entry["matches_attach_event"] = None if state == "cap" or not want else digest == want
         out.append(entry)
     return out, truncated
 
@@ -1182,6 +1193,8 @@ def _handle_attach(args: dict, **kw) -> str:
            "kanban_attach: provide exactly one of content_base64 or source_path")
     if args.get("source_path"):
         return _attach_workspace_file(args, tid, filename)
+    _check(args.get("expected_sha256") is None,
+           "expected_sha256 applies to source_path only; it would be ignored with content_base64")
     import base64
     import binascii
     try:
@@ -1262,7 +1275,7 @@ def _handle_attachments(args: dict, **kw) -> str:
     with _board(args.get("board")) as (kb, conn):
         _existing_task(kb, conn, tid)
         rows = kb.list_attachments(conn, tid)
-        if not _parse_verify_flag(args):
+        if not _parse_bool_arg(args, "verify"):
             return json.dumps({
                 "ok": True, "task_id": tid,
                 "attachments": [_fields(a, _ATTACHMENT_FIELDS) for a in rows]})

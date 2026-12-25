@@ -402,7 +402,8 @@ KANBAN_ATTACHMENTS_SCHEMA = _schema(
         "Rows carry id, filename, content_type, size and uploader. With verify=true each row "
         "also carries the sha256 and size of the stored file as it is now, whether the file is "
         "present, and whether it matches the hash recorded when it was attached (null when "
-        "none was recorded). A call hashes at most 50 files and 256 MB; the rest are marked "
+        "none was recorded or the file was skipped for the cap). A call hashes at most 50 "
+        "files and 256 MB; the rest are marked "
         "hash_skipped and 'truncated' is true."
     ),
     {
